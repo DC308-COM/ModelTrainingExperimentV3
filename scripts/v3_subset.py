@@ -1,20 +1,101 @@
-import json, random, hashlib, os
-SRC='/NAS/Dropbox/Training Corpora/Qwen4-35B-2026-12-13/combined_qwen4_corpus.jsonl'
-REPLAY='/NAS/Dropbox/Training Corpora/Qwen3.8-27B-2026-11-12/combined_corpus.jsonl'
-OUT=os.path.expanduser('~/corpus-work/v3-subset'); os.makedirs(OUT,exist_ok=True)
-HOLD={'satellite','2600'}
-rows=[]
-for line in open(SRC):
-    try: o=json.loads(line)
-    except Exception: continue
-    if o.get('source') in HOLD: continue
-    rows.append(line)
-random.seed(42); random.shuffle(rows)
-val=rows[:2000]; train=rows[2000:42000]
-rep=[line for line in open(REPLAY)]
-random.seed(42); random.shuffle(rep); rep=rep[:8000]
-for name,data in [('train',train),('val',val),('replay',rep)]:
-    p=f'{OUT}/v3_{name}.jsonl'
-    open(p,'w').writelines(data)
-    print(name, len(data), hashlib.sha256(open(p,'rb').read()).hexdigest()[:16], flush=True)
-print('SUBSET_DONE', flush=True)
+"""N6/N7: STREAMING reservoir subset (no full-file RAM load). Produces train/val/
+replay with holdout + pre-cutoff filters, replay dedup vs train/val, MERGE_QWEN4_DONE
+gate, --val-corpus handoff, and the canonical selection_hash for audit binding.
+
+Replay source = Wikipedia general (v3_replay_general.jsonl), NOT the security corpus.
+Reservoir sampling (Algorithm R) keeps memory O(sample size), not O(corpus)."""
+import json, random, hashlib, os, re, argparse
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--src", default="/NAS/Dropbox/Training Corpora/Qwen4-35B-2026-12-13/combined_qwen4_corpus.jsonl")
+ap.add_argument("--replay", default=os.path.expanduser("~/corpus-work/v3_replay_general.jsonl"))
+ap.add_argument("--pre-cutoff-ids", default=None)
+ap.add_argument("--val-corpus", default=None)
+ap.add_argument("--out", default=os.path.expanduser("~/corpus-work/v3-subset"))
+ap.add_argument("--train-n", type=int, default=40000)
+ap.add_argument("--val-n", type=int, default=2000)
+ap.add_argument("--replay-n", type=int, default=8000)
+ap.add_argument("--seed", type=int, default=42)
+args = ap.parse_args()
+os.makedirs(args.out, exist_ok=True)
+HOLD = {"satellite", "2600"}
+cve_re = re.compile(r"CVE-\d{4}-\d+")
+pre_ids = set(json.load(open(args.pre_cutoff_ids))) if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids) else set()
+
+# N6: MERGE_QWEN4_DONE gate — abort if merge incomplete.
+marker = os.path.join(os.path.dirname(args.src), "MERGE_QWEN4_DONE")
+if not os.path.exists(marker):
+    raise SystemExit("MERGE GATE ABORT: %s missing — merge incomplete" % marker)
+
+def passes(o):
+    if o.get("source") in HOLD:
+        return False
+    if pre_ids and any(c in pre_ids for c in cve_re.findall(o.get("text", ""))):
+        return False
+    return True
+
+def reservoir(path, k, seed, filt=None):
+    """Algorithm R reservoir sample of k lines from a stream (O(k) memory)."""
+    rng = random.Random(seed)
+    res, n = [], 0
+    for line in open(path):
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if filt and not filt(o):
+            continue
+        n += 1
+        if len(res) < k:
+            res.append(o)
+        else:
+            j = rng.randrange(n)
+            if j < k:
+                res[j] = o
+    return res, n
+
+# train+val reservoir from filtered src (val handoff overrides val).
+pool, n_src = reservoir(args.src, args.train_n + args.val_n, args.seed, passes)
+random.Random(args.seed).shuffle(pool)
+val = pool[:args.val_n]
+train = pool[args.val_n:args.val_n + args.train_n]
+if args.val_corpus and os.path.exists(args.val_corpus):
+    val = [json.loads(l) for l in open(args.val_corpus) if l.strip()]
+    print("VAL_CORPUS handoff:", len(val))
+
+# replay reservoir from Wikipedia, DEDUP vs train/val text (sha1).
+seen = {hashlib.sha1(o["text"].encode()).hexdigest() for o in train + val}
+rep_pool, n_rep = reservoir(args.replay, args.replay_n * 3, args.seed)  # oversample for dedup
+rep, dropped_dup = [], 0
+for o in rep_pool:
+    h = hashlib.sha1(o["text"].encode()).hexdigest()
+    if h in seen:
+        dropped_dup += 1; continue
+    seen.add(h); rep.append(o)
+    if len(rep) >= args.replay_n:
+        break
+
+def sha(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+
+def selection_hash(texts):
+    h = hashlib.sha256()
+    for t in sorted(texts):
+        h.update(t.encode()); h.update(b"\n")
+    return h.hexdigest()
+
+for name, data in [("train", train), ("val", val), ("replay", rep)]:
+    p = f"{args.out}/v3_{name}.jsonl"
+    with open(p, "w") as f:
+        for o in data:
+            f.write(json.dumps(o) + "\n")
+    print(name, len(data), sha(p)[:16], flush=True)
+
+sel_hash = selection_hash([o["text"] for o in train + rep])
+meta = {"n_src_scanned": n_src, "n_train": len(train), "n_val": len(val),
+        "n_replay": len(rep), "replay_dedup_dropped": dropped_dup,
+        "holdout": sorted(HOLD), "pre_cutoff_ids": len(pre_ids),
+        "replay_source": args.replay, "selection_hash": sel_hash, "seed": args.seed}
+json.dump(meta, open(f"{args.out}/selection_meta.json", "w"), indent=1)
+print("SELECTION_HASH", sel_hash, flush=True)
+print("SUBSET_DONE", flush=True)

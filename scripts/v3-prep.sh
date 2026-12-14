@@ -10,7 +10,7 @@ uv pip install --python ~/venv-v3/bin/python transformers==5.27.1 peft==0.22.0 t
 uv pip install --python ~/venv-v3/bin/python causal-conv1d || echo "causal-conv1d install failed (non-fatal, fla may fall back)"
 echo "=== KERNEL SMOKE sm70 GPU2 $(date -Is)"
 CUDA_VISIBLE_DEVICES=2 ~/venv-v3/bin/python - << "PY"
-import torch, triton
+import torch, triton, sys
 print("torch", torch.__version__, "triton", triton.__version__, "cap", torch.cuda.get_device_capability(0))
 try:
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -24,5 +24,8 @@ try:
     print("FLA_GATED_DELTA_SM70_OK", o.shape, q.grad is not None)
 except Exception as e:
     print("FLA_GATED_DELTA_SM70_FAIL", type(e).__name__, str(e)[:300])
+    sys.exit(1)  # N16: propagate kernel-smoke failure
 PY
+smoke_rc=$?
+if [ "$smoke_rc" -ne 0 ]; then echo "=== KERNEL SMOKE FAILED (rc=$smoke_rc) — aborting prep"; exit "$smoke_rc"; fi
 echo "=== PREP DONE $(date -Is)"
