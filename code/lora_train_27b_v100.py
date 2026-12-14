@@ -134,20 +134,23 @@ class LoRAPlusWSDTrainer(SFTTrainer):
     wsd_steps = 1000
 
     def create_optimizer(self):
-        # F1 OPTIMIZER UNIFICATION: route ALL arms (ratio<=1 too) through NON-PAGED
-        # bnb AdamW8bit. Previously ratio<=1 fell through to adamw_torch (fp32 states)
-        # — vanilla arm empirically FIT at r32 with fp32, but unify so the --time-step
-        # gate exercises the ACTUAL winner optimizer (8bit). ratio1.0 = symmetric.
-        # sm70 paging fix: PagedAdamW8bit illegal-access (ops.cu:181) -> non-paged.
-        if self.optimizer is None:
+        # G1 WINNER FIDELITY (reverts F1 for ratio<=1): the vanilla arm WON with
+        # adamw_torch (fp32 states, empirically fit ~28.5GiB at r32). Full smoke must
+        # run the EXACT winner config -> ratio<=1 uses adamw_torch VERBATIM (super).
+        # 8bit unification applies ONLY to ratio>1 arms (NoRA). optimizer_decision=
+        # winner-verbatim (no re-run needed; pilot evidence covers launch config exactly).
+        # sm70 paging fix retained for ratio>1: PagedAdamW8bit illegal-access -> non-paged.
+        if self.optimizer is None and self.loraplus_ratio > 1.0:
             import bitsandbytes as bnb
             self.optimizer = create_loraplus_optimizer(
                 model=self.model, optimizer_cls=bnb.optim.AdamW8bit,
                 lr=self.args.learning_rate, loraplus_lr_ratio=self.loraplus_ratio,
                 weight_decay=self.args.weight_decay)
-            rprint("OPTIMIZER UNIFIED LoRA+ NON-PAGED AdamW8bit ratio=%.1f lr=%.2e (F1; sm70 paging fix)"
+            rprint("OPTIMIZER LoRA+ NON-PAGED AdamW8bit ratio=%.1f lr=%.2e (ratio>1; sm70 fix)"
                    % (self.loraplus_ratio, self.args.learning_rate))
             return self.optimizer
+        rprint("OPTIMIZER winner-VERBATIM adamw_torch (fp32) ratio=%.1f lr=%.2e (G1 vanilla winner config)"
+               % (self.loraplus_ratio, self.args.learning_rate))
         return super().create_optimizer()
 
     def _load_best_model(self):
@@ -321,7 +324,9 @@ def main():
         hold_src, t2s = (_shared.resolve_holdout_sources(args.holdout_shelves)
                          if args.holdout_shelves else (set(), {}))
         if hold_src:
-            ds, _ = _shared.filter_holdout(ds, hold_src, t2s, "main", abort_on_zero=not args.corpus_prefiltered)
+            ds, _ = _shared.filter_holdout(ds, hold_src, t2s, "main",
+                                           abort_on_zero=not args.corpus_prefiltered,
+                                           prefiltered=args.corpus_prefiltered)
         if args.pre_cutoff_ids:
             if not os.path.exists(args.pre_cutoff_ids):
                 raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but missing: %s" % args.pre_cutoff_ids)
@@ -503,9 +508,11 @@ def main():
         cooldown_start = (int(best.rsplit("-", 1)[1]) if best
                           else trainer.state.global_step)
         trainer.args.max_steps = cooldown_start + num_decay
-        # F2: cooldown save cadence max(1, num_decay//3) so >=3 cooldown ckpts for soup
-        # (vacuous-gate fix: save_steps=50 could save 0-1 ckpts if num_decay<50).
+        # F2/G2: cooldown save cadence max(1, num_decay//3) so >=3 cooldown ckpts for
+        # soup; G2 eval_steps=save_steps so best is refreshed AT each save (was save 24
+        # vs eval 50 -> best never refreshed at saves; rotation could delete best).
         trainer.args.save_steps = max(1, num_decay // 3)
+        trainer.args.eval_steps = trainer.args.save_steps
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
         trainer.args.warmup_steps = 0  # cooldown: no warmup (transformers 5.27.1 warmup_steps)
@@ -515,6 +522,12 @@ def main():
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
+        # G2: best checkpoint must survive rotation. transformers rotate_checkpoints
+        # (trainer_utils.py:330) moves best_model_checkpoint to second-to-last to
+        # protect it from deletion; assert it is still set + exists after cooldown.
+        if trainer.state.best_model_checkpoint is None or not os.path.isdir(trainer.state.best_model_checkpoint):
+            raise RuntimeError("G2 BEST LOST: best_model_checkpoint missing/deleted after "
+                               "cooldown rotation (save_total_limit too aggressive?)")
         # C6: cooldown resume re-restored callbacks (trainer=None) — re-attach BEFORE
         # cooldown-phase eval/soup uses them (Y9 ordering).
         for _cb in trainer.callback_handler.callbacks:

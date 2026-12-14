@@ -848,5 +848,20 @@
   "seq_len": 768,
   "vram_peak_gib": 25.11,
   "matched_seq_comparison": "base general_val PPL 6.176 (seq768) vs vanilla arm general_512 5.098 (IMPROVED/general preserved) vs NoRA 12.41 best (DEGRADED). Vanilla winner validated against matched-seq base. Note: N10 general_val 64 items vs arm general_512 512 items (same source/seq, different subset size)."
+ },
+ "optimizer_decision": {
+  "G1": "winner-VERBATIM. Vanilla arm WON with adamw_torch (fp32 states, empirically fit ~28.5GiB at r32). Full smoke runs EXACT winner config: ratio<=1 -> adamw_torch (super); 8bit unification ONLY ratio>1 (NoRA). F1 unification REVERTED for ratio<=1. No re-run needed; pilot evidence covers launch config exactly.",
+  "full_smoke_optimizer": "adamw_torch fp32 (vanilla winner verbatim)",
+  "ratio_gt_1_optimizer": "non-paged bnb AdamW8bit (sm70 paging fix)"
+ },
+ "batch19_G_fixes": {
+  "G1": "winner-verbatim optimizer (revert F1 ratio<=1)",
+  "G2": "cooldown eval_steps=save_steps + best rotation protection (transformers trainer_utils:330 verified) + assert",
+  "G3": "holdout source-less raw HARD ABORT (prefiltered passthrough)",
+  "G4": "soup independent coverage (matched==expected) + full_ft gates + fp16",
+  "G5": "preflight +per-rank 13-gram index (2GiB x W)",
+  "G6": "soup_delta_w fp16 deltas (consistent merge)",
+  "G7": "gate-time proofs in setup-only (router counts>0, master roundtrip, fused-head co_name)",
+  "G8": "smoke_avail RAM hard stop wired + disk hard stop"
  }
 }

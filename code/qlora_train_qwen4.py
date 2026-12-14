@@ -151,6 +151,8 @@ RAM_PREFLIGHT_GIB = 113.0  # NEW-3: rank0 bf16 whole-model load (~113GiB) + fp32
 PLE_RECEIVE_GIB = 38.0     # T6/F5: per-rank HOST PLE CPU broadcast table (~38 GiB).
 SENDER_PICKLE_GIB = 38.0   # V8/F5: rank0 SENDER-side pickle buffer for the PLE CPU
                            # broadcast_object_list (pickles the ~38 GiB table).
+DECONTAM_INDEX_GIB = 2.0   # G5: per-rank 13-gram decontam index host budget (~1-2 GiB),
+                           # built in main() before PLE broadcast (x WORLD ranks).
 
 # Decision A: invariant is TOKENS per optimizer step (v2-equivalent), not
 # sequence counts. seq/batch/accum resolved to hit this across rank counts.
@@ -245,14 +247,16 @@ def ram_preflight():
     # aggregate = WORLD*PLE_RECEIVE (all ranks hold the table) + SENDER_PICKLE (rank0
     # pickle buffer). need0 = max(phase1, phase2). Was A3 sum 113+(W-1)*40=233 > 192
     # box; rebased max(113, 4*38+38=190) = 190 <= 192. SOURCE /proc/meminfo MemAvailable.
-    _phase1 = RAM_PREFLIGHT_GIB
+    # G5: per-rank 13-gram decontam index (~2GiB x W) built in main() BEFORE PLE
+    # broadcast, coexists with the load phase -> add to load_phase budget.
+    _phase1 = RAM_PREFLIGHT_GIB + WORLD * DECONTAM_INDEX_GIB
     _phase2 = WORLD * PLE_RECEIVE_GIB + SENDER_PICKLE_GIB
     need0 = max(_phase1, _phase2)
     rprint("RAM_PREFLIGHT rank0: MemAvailable=%s GiB [source /proc/meminfo] need=%.1f GiB "
-           "= max(load_phase %.1f, PLE_phase %.1f = W%d*%.1f + sender_pickle %.1f) "
-           "(F5 non-overlapping; del original_sd precedes PLE)"
-           % (avail if avail is not None else "UNKNOWN", need0, _phase1, _phase2,
-              WORLD, PLE_RECEIVE_GIB, SENDER_PICKLE_GIB))
+           "= max(load_phase %.1f = %.1f + W%d*index %.1f, PLE_phase %.1f = W%d*%.1f + pickle %.1f) "
+           "(F5/G5 non-overlapping; del original_sd precedes PLE)"
+           % (avail if avail is not None else "UNKNOWN", need0, _phase1, RAM_PREFLIGHT_GIB,
+              WORLD, DECONTAM_INDEX_GIB, _phase2, WORLD, PLE_RECEIVE_GIB, SENDER_PICKLE_GIB))
     if avail is None or avail < need0:
         raise RuntimeError(
             "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB (source /proc/meminfo) < %.1f GiB "
@@ -425,11 +429,25 @@ def soup_delta_w(checkpoint_dirs, lora=True):
     if not lora:
         # S4: full_ft soup WIRED — average trainable weights across cooldown ckpts
         # (linear, no bilinear issue). Used for Run A full_ft delivery.
+        # G4: gates apply to full_ft TOO (was returning before gates); empty
+        # trainable_weights.pt impossible.
+        if not checkpoint_dirs:
+            raise RuntimeError("G4 SOUP VACUOUS (full_ft): no cooldown checkpoint dirs")
         sds = [_load(d) for d in checkpoint_dirs]
-        keys = sds[0].keys()
-        return {k: sum(sd[k].float() for sd in sds) / len(sds) for k in keys}
+        keys = set(sds[0].keys())
+        if not keys:
+            raise RuntimeError("G4 SOUP VACUOUS (full_ft): first ckpt has 0 trainable keys")
+        for sd in sds[1:]:
+            if set(sd.keys()) != keys:
+                raise RuntimeError("G4 SOUP COVERAGE (full_ft): trainable key set differs "
+                                   "across cooldown ckpts (incomplete coverage)")
+        # G6: fp16 deltas (halve footprint; consistent with merge_lora_27b fp16).
+        return {k: (sum(sd[k].float() for sd in sds) / len(sds)).half() for k in keys}
     # LoRA: pair lora_A/lora_B by base module, compute (alpha/r)*B@A, average DeltaW.
+    if not checkpoint_dirs:
+        raise RuntimeError("G4 SOUP VACUOUS (lora): no cooldown checkpoint dirs")
     delta_sum, count = {}, {}
+    expected_targets = None  # G4: independent expected count from FIRST ckpt's A keys
     for d in checkpoint_dirs:
         sd = _load(d)
         # R7: LoRA effective update is (alpha/r)*B@A — omitting the scaling
@@ -441,6 +459,8 @@ def soup_delta_w(checkpoint_dirs, lora=True):
             r = cfg.get("r", 64) or 64
             scaling = cfg.get("lora_alpha", 2 * r) / r
         a_keys = [k for k in sd if k.endswith("lora_A.weight")]
+        if expected_targets is None:
+            expected_targets = len(a_keys)  # independent of delta_sum accumulation
         for ak in a_keys:
             base = ak[:-len("lora_A.weight")]
             bk = base + "lora_B.weight"
@@ -450,14 +470,20 @@ def soup_delta_w(checkpoint_dirs, lora=True):
             dw = scaling * (B @ A)  # R7: (alpha/r)*B@A
             delta_sum[base] = delta_sum.get(base, 0) + dw
             count[base] = count.get(base, 0) + 1
-    # F2: vacuous-gate fix — soup must be NON-EMPTY with full per-target coverage
-    # (each target averaged over >=1 cooldown ckpt); empty soup = no cooldown ckpts.
+    # F2/G4: vacuous-gate — NON-EMPTY + INDEPENDENT full coverage (matched == expected
+    # targets from first ckpt; each target averaged over ALL cooldown ckpts). The old
+    # count[b]<1 check was tautological (count increments with delta_sum).
     if not delta_sum:
-        raise RuntimeError("F2 SOUP VACUOUS: 0 DeltaW targets averaged — no cooldown "
+        raise RuntimeError("G4 SOUP VACUOUS (lora): 0 DeltaW targets averaged — no cooldown "
                            "checkpoints with adapters (save cadence too coarse?)")
-    if any(count[b] < 1 for b in delta_sum):
-        raise RuntimeError("F2 SOUP COVERAGE: some target has 0 cooldown ckpts")
-    return {base: delta_sum[base] / count[base] for base in delta_sum}
+    if len(delta_sum) != expected_targets:
+        raise RuntimeError("G4 SOUP COVERAGE (lora): matched %d targets != expected %d "
+                           "(missing lora_B pairs?)" % (len(delta_sum), expected_targets))
+    if any(count[b] != len(checkpoint_dirs) for b in delta_sum):
+        raise RuntimeError("G4 SOUP COVERAGE (lora): some target not averaged over all "
+                           "%d cooldown ckpts" % len(checkpoint_dirs))
+    # G6: materialize fp16 DeltaW (halve footprint; consistent with merge_lora_27b fp16).
+    return {base: (delta_sum[base] / count[base]).half() for base in delta_sum}
 
 
 def ple_wrapper_modules(model):
@@ -683,18 +709,22 @@ def resolve_holdout_sources(spec):
     return set(token_to_source.values()), token_to_source
 
 
-def filter_holdout(ds, source_set, token_to_source, label, abort_on_zero=True):
+def filter_holdout(ds, source_set, token_to_source, label, abort_on_zero=True, prefiltered=False):
     """Drop rows whose 'source' is a holdout shelf. D10-ii: whole shelves
     excluded from training so novel-reasoning probes synthesized from them are
     genuinely unseen. Arrow-efficient (unique + batched filter, no full-column
     Python materialization). Returns (filtered_ds, per_source_presence)."""
     if "source" not in ds.column_names:
-        # F4: source-column-less tolerance (parity v3_subset.passes which uses
-        # o.get("source") -> None not in HOLD -> keeps). No source column -> cannot
-        # shelf-filter; warn + pass through (audited path is pre-filtered anyway).
-        rprint("HOLDOUT %s: no 'source' column — source-column-less tolerance, "
-               "passing through (F4)" % label)
-        return ds, {}
+        # G3: source-less AND NOT prefiltered -> HARD ABORT (fail-CLOSED; a raw
+        # source-less corpus cannot be shelf-filtered, holdout would be silent/leak).
+        # Prefiltered audited path passes through (asserts selection_hash instead).
+        if prefiltered:
+            rprint("HOLDOUT %s: no 'source' column but --corpus-prefiltered (audited "
+                   "path asserts selection_hash) — passing through (G3)" % label)
+            return ds, {}
+        raise RuntimeError("G3 HOLDOUT FAIL-CLOSED: %s corpus has no 'source' column and "
+                           "is NOT --corpus-prefiltered — cannot verify holdout exclusion; "
+                           "hard abort (use audited --train-texts or add source tags)" % label)
     present = set(ds.unique("source"))
     presence = {s: (s in present) for s in source_set}
     if abort_on_zero:
@@ -2083,7 +2113,7 @@ def main():
             # raw-corpus path keeps abort_on_zero=True. Record input sha either way.
             ds, holdout_counts_main = filter_holdout(
                 ds, holdout_sources, token_to_source, "main",
-                abort_on_zero=not args.corpus_prefiltered)
+                abort_on_zero=not args.corpus_prefiltered, prefiltered=args.corpus_prefiltered)
         if args.corpus_prefiltered:
             import hashlib as _hl
             rprint("T1 corpus-prefiltered: %s sha256=%s (holdout re-filter abort skipped)"
@@ -2435,6 +2465,37 @@ def main():
             trainer.lr_scheduler.step()
             trainer.model.zero_grad(set_to_none=True)
         rprint("GATE optimizer.step()+lr_scheduler.step() x2 exercised (optimizer-path crash gate)")
+        # G7 GATE-TIME PROOFS (before any paid step):
+        # (a) router counts captured >0 AT GATE (E6 assert here, not first paid eval).
+        _gate_router = RouterLoadHook()
+        _gate_router.attach(trainer.model)
+        if _gate_router._handles:  # Experts modules present (MoE)
+            trainer.training_step(trainer.model, batch)  # forward fires router hook
+            if not _gate_router.counts:
+                raise RuntimeError("G7 ROUTER GATE FAIL: %d Experts hooked but 0 routing "
+                                   "counts captured at gate (top_k_index location?)"
+                                   % len(_gate_router._handles))
+            rprint("G7 ROUTER GATE OK: %d Experts, routing counts captured at gate"
+                   % len(_gate_router._handles))
+            for _h in _gate_router._handles:
+                _h.remove()
+        else:
+            rprint("G7 ROUTER GATE: no Experts modules (dense path) — documented exemption")
+        # (b) full_ft fp32-master state_dict/load_state_dict roundtrip at gate
+        # (optimizer+masters resume proof; scheduler exercised above).
+        if getattr(trainer, "_full_ft", False) and isinstance(trainer.optimizer, Fp32MasterOptimizer):
+            _sd = trainer.optimizer.state_dict()
+            _pre = [m.clone() for m in trainer.optimizer.masters]
+            trainer.optimizer.load_state_dict(_sd)
+            if not all(torch.equal(a, b) for a, b in zip(trainer.optimizer.masters, _pre)):
+                raise RuntimeError("G7 MASTER ROUNDTRIP GATE FAIL: masters != pre-save")
+            rprint("G7 MASTER ROUNDTRIP GATE OK: fp32 masters state_dict/load_state_dict roundtrip")
+        # (c) fused-head co_name evidence on FSDP root for full_ft (fused_head_gate
+        # above verifies no-logits; print root forward co_name as gate proof).
+        if getattr(trainer, "_full_ft", False):
+            _co = getattr(getattr(trainer.model, "forward", None), "__code__", None)
+            rprint("G7 FUSED-HEAD co_name gate evidence: root forward co_name=%s"
+                   % getattr(_co, "co_name", "n/a"))
         peak, avail = host_ram_gib()
         rprint("SETUP host_rss_peak=%.1f GiB MemAvailable=%.1f GiB"
                % (peak, avail if avail is not None else -1))
@@ -2550,8 +2611,10 @@ def main():
         cooldown_start = (int(best.rsplit("-", 1)[1]) if best
                           else trainer.state.global_step)
         trainer.args.max_steps = cooldown_start + num_decay
-        # F2: cooldown save cadence max(1, num_decay//3) so >=3 cooldown ckpts for soup.
+        # F2/G2: cooldown save cadence max(1, num_decay//3) >=3 ckpts; G2 eval_steps=
+        # save_steps so best refreshed AT each save (rotation could delete best otherwise).
         trainer.args.save_steps = max(1, num_decay // 3)
+        trainer.args.eval_steps = trainer.args.save_steps
         trainer.args.lr_scheduler_type = "warmup_stable_decay"
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
@@ -2562,6 +2625,11 @@ def main():
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
+        # G2: best checkpoint must survive rotation (transformers rotate_checkpoints
+        # trainer_utils.py:330 protects best_model_checkpoint); assert set + exists.
+        if trainer.state.best_model_checkpoint is None or not os.path.isdir(trainer.state.best_model_checkpoint):
+            raise RuntimeError("G2 BEST LOST: best_model_checkpoint missing/deleted after "
+                               "cooldown rotation (save_total_limit too aggressive?)")
         # C6: cooldown resume re-restored callbacks (trainer=None) — re-attach BEFORE
         # cooldown-phase eval/soup uses them (Y9 ordering).
         for _cb in trainer.callback_handler.callbacks:

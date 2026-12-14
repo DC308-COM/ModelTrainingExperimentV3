@@ -75,9 +75,12 @@ echo "=== FULL SMOKE ~600 + cooldown-from-best + soup (VANILLA winner config) ==
 # soup of cooldown ckpts; delivery at best-general (NEVER final when guard regresses).
 WINNER_FLAGS="${WINNER_FLAGS:---no-nora --loraplus-ratio 1.0}"
 # Disk config (coordinator): save_total_limit=3 (~9GB) fits 19G avail; HARD STOP if <3G.
+# G8: wire smoke_avail (host RAM) into hard stop (was computed unused) + disk hard stop.
 smoke_avail=$(( $(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1048576 ))
+[ "$smoke_avail" -ge 70 ] || { echo "HARD STOP: host MemAvailable ${smoke_avail}G < 70G for smoke"; exit 1; }
 disk_avail_gib=$(df -BG --output=avail "$OUT" 2>/dev/null | tail -1 | tr -dc '0-9')
 [ "${disk_avail_gib:-0}" -ge 12 ] || { echo "HARD STOP: disk avail ${disk_avail_gib}G < 12G for smoke (no silent prune)"; exit 1; }
+echo "SMOKE resources OK: host RAM ${smoke_avail}G >= 70, disk ${disk_avail_gib}G >= 12"
 CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29504 \
   "$TRAIN" $COMMON $WINNER_FLAGS --lr 2e-4 --output-dir "$OUT/smoke" --max-steps 600 --cooldown \
   --patience 3 --save-total-limit 3 --hourly-rate 0.0
