@@ -498,7 +498,8 @@
   "pin_updated": "triton==3.5.0 in requirements-qwen4.txt:29 + v3-prep.sh:10 (3.4.0 lacks gluon.language.extra fla 0.6.0 imports)",
   "pure_torch_fallback": "NOT needed",
   "pluto_path": "VIABLE \u2014 NF4-fp16 DDP 3xV100; fp16 => unpacked seq1024 (FA2 absent on sm70)",
-  "fp16_overflow_smoke": "FP16_27B_SMOKE_OK loss=2.6929 (finite) vram_peak=23.57GiB on pluto GPU2 (r16 smoke, AutoModelForCausalLM text-only, triton 3.5.0); fwd+bwd finite loss+grads"
+  "fp16_overflow_smoke": "FP16_27B_SMOKE_OK loss=2.6929 (finite) vram_peak=23.57GiB on pluto GPU2 (r16 smoke, AutoModelForCausalLM text-only, triton 3.5.0); fwd+bwd finite loss+grads",
+  "fp16_overflow_smoke_T4": "FP16_27B_SMOKE_OK loss=2.6929 vram_peak=23.57GiB on pluto GPU2 with AutoModelForCausalLM + prefix-optional regex (matches launch path); HF_TOKEN authenticated (unauthenticated 429 rate-limit on kernel download resolved)"
  },
  "27b_base_arch": {
   "model": "Heretic Qwen3.8-27B-Abliterated-Uncensored (v3-base)",
