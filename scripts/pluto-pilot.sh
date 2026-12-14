@@ -1,0 +1,48 @@
+#!/bin/bash
+# Pluto Lamarck v3 27B smoke PILOT sequence (PREPARED — do NOT run until closure 3
+# closes clean + audit_v2 data commit lands + CJ compute gate). NF4-fp16 DDP 3xV100,
+# text-only Qwen3_5ForCausalLM (AutoModelForCausalLM), unpacked seq1024.
+# Mandatory pre-launch gates enforced here; nothing launches before all gates.
+set -euo pipefail
+
+CORPUS="${CORPUS:-$HOME/corpus-work/v3-subset/v3_train.jsonl}"        # from audit_v2 (telesto)
+VAL="${VAL:-$HOME/corpus-work/v3-subset/v3_val.jsonl}"
+GENERAL_VAL="${GENERAL_VAL:-$HOME/corpus-work/v3_replay_general.jsonl}"  # Wikipedia 512 general guard
+REPLAY="${REPLAY:-$HOME/corpus-work/v3-subset/v3_replay.jsonl}"
+SEL_HASH="${SEL_HASH:-}"                                            # audit_v2 selection_hash (REQUIRED)
+BASE="$HOME/models/v3-base"
+OUT="$HOME/corpus-work/v3-lora-out"
+PY="$HOME/venv-v3/bin/python"
+TRAIN="$(dirname "$0")/../code/lora_train_27b_v100.py"
+
+echo "=== PRE-LAUNCH GATES $(date -Is) ==="
+systemctl is-active --quiet earlyoom || { echo "FAIL earlyoom not active"; exit 1; }
+avail_gib=$(( $(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1048576 ))
+[ "$avail_gib" -ge 70 ] || { echo "FAIL MemAvailable ${avail_gib}GiB < 70 (HOLD; do NOT touch win11 VM)"; exit 1; }
+systemctl --user is-active --quiet strata-flashnext && { echo "FAIL strata running (stop approved)"; exit 1; } || true
+[ -n "$SEL_HASH" ] || { echo "FAIL SEL_HASH empty — audit_v2 selection_hash required"; exit 1; }
+[ -f "$CORPUS" ] || { echo "FAIL corpus missing (audit_v2 data commit pending)"; exit 1; }
+grep -q "dataloader_num_workers=0" "$TRAIN" || { echo "FAIL workers!=0"; exit 1; }
+echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, corpus present, workers=0)"
+
+COMMON="--corpus $CORPUS --val-corpus $VAL --general-val-corpus $GENERAL_VAL \
+  --replay-corpus $REPLAY --replay-fraction 0.2 --model-path $BASE \
+  --audited-selection-hash $SEL_HASH --seq-len 1024 --batch-size 1 --grad-accum 3 \
+  --eval-steps 50 --save-steps 50 --seed 42"
+
+echo "=== N10 HERETIC BASE RE-BASELINE (before arms) ==="
+# TODO: base eval (val PPL + OOD subset + GSM8K) on the Heretic base, record baseline.
+
+echo "=== --time-step 100-step PILOT (tok/s + VRAM, expect 25-29 GiB/card) ==="
+CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29500 \
+  "$TRAIN" $COMMON --output-dir "$OUT/timestep" --max-steps 100 --time-step --hourly-rate 0.0
+
+echo "=== PAIRED PILOT: NoRA vs vanilla (50-100 steps, seed 42) ==="
+CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29501 \
+  "$TRAIN" $COMMON --output-dir "$OUT/nora" --max-steps 100 --nora --loraplus-ratio 4.0
+CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29502 \
+  "$TRAIN" $COMMON --output-dir "$OUT/vanilla" --max-steps 100 --no-nora --loraplus-ratio 1.0
+
+echo "=== FULL SMOKE ~600 + cooldown (winner config) ==="
+# TODO: pick NoRA-vs-vanilla winner from paired pilot; run --max-steps 600 --cooldown.
+echo "PILOT SCRIPT READY (not launched — gated on closure 3 + audit_v2 + CJ)"

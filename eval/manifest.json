@@ -516,5 +516,16 @@
   "kernel_gates": "CLOSED sm70: fla triton==3.5.0 + NF4 bnb 0.51.0 fp16; pure-torch fallback NOT needed",
   "verified_by": "coordinator akclark-fd config read 2026-12-14",
   "fp16_smoke_vram_gib": 23.57
+ },
+ "pluto_prelaunch_check": {
+  "earlyoom": "active",
+  "MemAvailable_gib": 119.6,
+  "strata": "inactive (stopped)",
+  "V100s": "3x idle 0MiB/32768MiB",
+  "v3_base": "present",
+  "win11_vm": "stopped by coordinator (CJ-authorized)",
+  "resource_gate": "SATISFIED",
+  "checked": "2026-12-14 akclark-72",
+  "pilot_script": "scripts/pluto-pilot.sh (prepared, syntax-OK, gated)"
  }
 }
