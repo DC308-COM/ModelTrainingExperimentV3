@@ -410,6 +410,11 @@ def main():
 
     if args.time_step:
         import statistics
+        # transformers 5.27.1 training_step needs current_gradient_accumulation_steps
+        # (normally set by the train() loop) + an instantiated optimizer. Set both
+        # before calling training_step directly at the gate.
+        trainer.create_optimizer()
+        trainer.current_gradient_accumulation_steps = args.grad_accum
         batch = next(iter(trainer.get_train_dataloader()))
         batch = {k: v.to(LOCAL_RANK) for k, v in batch.items() if torch.is_tensor(v)}
         for _ in range(2):

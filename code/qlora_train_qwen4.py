@@ -2296,6 +2296,9 @@ def main():
         # V9: INSTANTIATE optimizer at the gate so T7/fp32-master claims are
         # gate-checked here (not first contact at paid step 1).
         trainer.create_optimizer()
+        # transformers 5.27.1 training_step needs current_gradient_accumulation_steps
+        # (normally set by train() loop); set it before direct gate training_step.
+        trainer.current_gradient_accumulation_steps = grad_accum
         if getattr(trainer, "_full_ft", False):
             rprint("V9 GATE optimizer instantiated: %s master_dtype=%s"
                    % (type(trainer.optimizer).__name__,

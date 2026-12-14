@@ -719,5 +719,24 @@
   "seq_len": 256,
   "vram_peak_gib": 25.11,
   "note": "N10 base reference BEFORE arms (seq256 standalone eval; fla fp32 states OOM at seq512/1024 on single V100). GSM8K 0/50 = abliterated Heretic base baseline (general guard primary = general_val PPL 6.58). Training pilot uses DDP+grad-checkpointing seq1024 (fit 23.57GiB smoke)."
+ },
+ "pilot_time_step": {
+  "status": "PASS",
+  "trainable": 466911232,
+  "micro_s": 6.194,
+  "step_s": 18.582,
+  "tok_per_s": 496,
+  "vram_gib_per_card": 26.74,
+  "seq_len": 1024,
+  "batch": 1,
+  "grad_accum": 3,
+  "ranks": 3,
+  "selection_hash_bound": "588604dc...",
+  "general_guard": "held-out 512 disjoint",
+  "merge_gate": "ok",
+  "steps_600_hours": 3.1,
+  "hard_stops": "no NaN/Inf; VRAM 26.74<30; hash bound; disjoint ok",
+  "kernel_note": "causal_conv1d reference fallback (conv1d kernel, sm70, correct-but-slower) \u2014 NOT the packed fla pure-torch hard-stop; pilot unpacked seq1024",
+  "env": "HF_HUB_OFFLINE=1 cached kernels; warmup_steps + current_gradient_accumulation_steps fixes (batch 12/13)"
  }
 }
