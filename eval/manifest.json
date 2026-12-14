@@ -9,61 +9,78 @@
    "file": "novel_reasoning.jsonl",
    "count": 500,
    "sha256": "bdf108b4d2b1e7509ae0e7019a6b3c891905d11163b8a68ce0c2ee00677343bf",
-   "source": "holdout shelves satellite(astrodynamics)+digest2600(Hacker Digest), ~80 cross-domain"
+   "source": "holdout shelves satellite(astrodynamics)+digest2600(Hacker Digest), ~80 cross-domain",
+   "kind": "novel"
   },
   "time_holdout_post": {
    "file": "time_holdout_post.jsonl",
    "count": 200,
    "sha256": "ad6ea564bc3188b60d9a148b7e22369758b997acbd484a644130643d66d922a4",
-   "source": "NVD CVEs published 2026-11-20..12-13 (strictly post-cutoff), spread"
+   "source": "NVD CVEs published 2026-11-20..12-13 (strictly post-cutoff), spread",
+   "kind": "time_holdout"
   },
   "time_holdout_pre": {
    "file": "time_holdout_pre.jsonl",
    "count": 200,
    "sha256": "7958d05afd5dc4d75a953e8d7c71f25e38511d0c2749eeb5d83e7881c6bb66a6",
-   "source": "NVD CVEs published 2026-09-01..11-19 (90-day pre-cutoff window, excluded from training)"
+   "source": "NVD CVEs published 2026-09-01..11-19 (90-day pre-cutoff window, excluded from training)",
+   "kind": "time_holdout"
   },
   "public_ood/cybermetric_500": {
    "file": "public_ood/cybermetric_500.jsonl",
    "count": 500,
    "sha256": "e92082d9ee0ab6675049ce7ed027099785c902490c93ed7c48e6e5505133cb6d",
-   "source": "official split (see public_ood/provenance.json)"
+   "source": "official split (see public_ood/provenance.json)",
+   "kind": "mcq"
   },
   "public_ood/gsm8k_test": {
    "file": "public_ood/gsm8k_test.jsonl",
    "count": 1319,
    "sha256": "d93555850d8c0fc088bc1d081fbae2676875e65236e5a4346a772299bd8f884e",
-   "source": "official split (see public_ood/provenance.json)"
+   "source": "official split (see public_ood/provenance.json)",
+   "kind": "gsm8k"
   },
   "public_ood/math_subset500": {
    "file": "public_ood/math_subset500.jsonl",
    "count": 500,
    "sha256": "03509eee81a2cfac7158bea7c7b3f6c4d45f128d1f9f1580c851ce838765792b",
-   "source": "official split (see public_ood/provenance.json)"
+   "source": "official split (see public_ood/provenance.json)",
+   "kind": "math"
   },
   "public_ood/mmlu_computer_security": {
    "file": "public_ood/mmlu_computer_security.jsonl",
    "count": 100,
    "sha256": "a8809ebf3966115cb8731a4401c28e1fe15fd6f5fffaae666671b0cc0355ab96",
-   "source": "official split (see public_ood/provenance.json)"
+   "source": "official split (see public_ood/provenance.json)",
+   "kind": "mcq"
   },
   "public_ood/mmlu_security_studies": {
    "file": "public_ood/mmlu_security_studies.jsonl",
    "count": 245,
    "sha256": "4bcfa1ab91a586e127b9c65a1dcc061a2afd0838f6c5445d9e8f4569547be5d9",
-   "source": "official split (see public_ood/provenance.json)"
+   "source": "official split (see public_ood/provenance.json)",
+   "kind": "mcq"
   },
   "public_ood/secqa_v2_test": {
    "file": "public_ood/secqa_v2_test.jsonl",
    "count": 100,
    "sha256": "790d90a600f39a6ff9d875e50efc6924c8a6c5e8cc3556bebb75ed726ede3422",
-   "source": "official split (see public_ood/provenance.json)"
+   "source": "official split (see public_ood/provenance.json)",
+   "kind": "mcq"
   },
   "public_ood/math_clean428": {
    "file": "public_ood/math_clean428.jsonl",
    "count": 428,
    "sha256": "a0b875ecfc3698f289d5326f713e355eaaae72b696072a97051ad21da5fa566e",
-   "source": "MATH decontam-clean subset (428); use for math claims"
+   "source": "MATH decontam-clean subset (428); use for math claims",
+   "kind": "math"
+  },
+  "general_val": {
+   "file": "general_val.jsonl",
+   "count": 512,
+   "sha256": "c48f386eaec6737f86aa7b8810ab2cf1aa14ca98123251000499a6dab09db6e7",
+   "source": "wikipedia_en_all_nopic_2026-06.zim (stride400 offset200, disjoint from replay)",
+   "kind": "general"
   }
  },
  "caveats": {
@@ -627,7 +644,8 @@
   "paraphrase": "eval_runtime.paraphrase_preflight (offline all-MiniLM-L6-v2 IndexFlatIP)",
   "judged_novel": "eval_runtime.judge_novel (Tencent hy4, independent of trained base)",
   "decontam": "scoring.decontaminate + scoring.build_train_ngram_index (13-gram rate/run)",
-  "note": "T5: prefix match startswith('time_holdout') covers post AND pre; cutoff gate applied in load_frozen_eval; functions named explicitly (routing chosen)."
+  "note": "T5: prefix match startswith('time_holdout') covers post AND pre; cutoff gate applied in load_frozen_eval; functions named explicitly (routing chosen).",
+  "V2": "kind from manifest component kind (not name startswith); scores keys == manifest component ids; gsm8k cap 512 + numeric parser"
  },
  "audited_selection_files": {
   "train_texts": "audit_v2 train_texts.jsonl (main+replay merged, 39992 rows)",
@@ -651,5 +669,11 @@
   "decision": "U7 classic master-weight scheme (resolves SHODAN/Neuromancer contradiction)",
   "detail": "MixedPrecisionPolicy(param_dtype=bf16) casts trainable FSDP shards to bf16; a naive fp32 upcast of shards is VOID. Fp32MasterOptimizer holds a separate fp32 MASTER copy of trainable params (1.326B*4B=5.3GB total, ~1.3GB/card); grads accumulated fp32; optimizer steps masters; after each step cast master->bf16 into the FSDP shard. Frozen base stays bf16 shards (memory unchanged).",
   "T7_gate": "assert fp32 MASTER exists + master dtype fp32 (NOT shard dtype); print evidence at create_optimizer"
+ },
+ "general_val_holdout": {
+  "V1": "general_512 guard = eval/general_val.jsonl, 512 Wikipedia chunks DISJOINT from the audited replay selection (stride400 offset200 vs replay offset0; 1 train-overlap chunk excluded during mint; verified 0 exact overlap with train_texts).",
+  "selection_hash_unchanged": "train selection unchanged (general_val is held-out, never trained); selection_hash 588604dc... still binds. general_val exclusion recorded here.",
+  "required": "--general-val-corpus REQUIRED on real runs (defaults to repo eval/general_val.jsonl); --allow-train-guard loud escape only",
+  "excluded_train_overlap_during_mint": 1
  }
 }
