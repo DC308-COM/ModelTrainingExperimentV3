@@ -335,5 +335,117 @@
    "note": "GSM8K numeric final (####); math_clean428 boxed/final normalized equality. Use math_clean428 (428) for math claims."
   },
   "judge_protocol": "frontier judge teacher-independent of trained base; prompt=scoring.judge_prompt; log verdict+rationale per item"
+ },
+ "audit_v1": {
+  "selection_hash": "d0328b9f62de87bff171faaeb7463ba183c49397402f887cba1d8b97c78234f3",
+  "selection_definition": "prefix-select 32k main (holdout+pre-cutoff filtered) + 8k SECURITY replay (combined_corpus.jsonl), seed-42; SUPERSEDED by weighted sampler + Wikipedia replay",
+  "n_train": 40000,
+  "decontam": {
+   "eval_total": 3664,
+   "kept": 3117,
+   "quarantined": 21,
+   "hard_dropped": 526,
+   "ngram": 13,
+   "index_grams": 16576358,
+   "overlap_rate_dist": {
+    "min": 0.0,
+    "p50": 0.0,
+    "p90": 0.0,
+    "max": 0.7273
+   },
+   "max_run_dist": {
+    "min": 0,
+    "p50": 0,
+    "p90": 0,
+    "max": 23
+   },
+   "thresholds": {
+    "drop_rate": 0.5,
+    "drop_run": 100,
+    "quar_rate": 0.1,
+    "quar_run": 50
+   }
+  },
+  "paraphrase": {
+   "model": "all-MiniLM-L6-v2",
+   "window_truncation": 256,
+   "checked": 3117,
+   "kept": 3116,
+   "quarantined": 1,
+   "dropped": 0,
+   "cos_dist": {
+    "min": 0.2322,
+    "max": 0.8578
+   }
+  },
+  "per_component": {
+   "novel_reasoning": {
+    "total": 500,
+    "keep": 500,
+    "quarantine": 0,
+    "hard_drop": 0
+   },
+   "time_holdout_post": {
+    "total": 200,
+    "keep": 182,
+    "quarantine": 18,
+    "hard_drop": 0
+   },
+   "time_holdout_pre": {
+    "total": 200,
+    "keep": 195,
+    "quarantine": 3,
+    "hard_drop": 2
+   },
+   "public/cybermetric_500": {
+    "total": 500,
+    "keep": 309,
+    "quarantine": 0,
+    "hard_drop": 191
+   },
+   "public/gsm8k_test": {
+    "total": 1319,
+    "keep": 1319,
+    "quarantine": 0,
+    "hard_drop": 0
+   },
+   "public/math_subset500": {
+    "total": 500,
+    "keep": 428,
+    "quarantine": 0,
+    "hard_drop": 72
+   },
+   "public/mmlu_computer_security": {
+    "total": 100,
+    "keep": 50,
+    "quarantine": 0,
+    "hard_drop": 50
+   },
+   "public/mmlu_security_studies": {
+    "total": 245,
+    "keep": 134,
+    "quarantine": 0,
+    "hard_drop": 111
+   },
+   "public/secqa_v2_test": {
+    "total": 100,
+    "keep": 0,
+    "quarantine": 0,
+    "hard_drop": 100
+   }
+  },
+  "status": "SUPERSEDED \u2014 bound to old prefix-select+security-replay mixture"
+ },
+ "selection_gate": {
+  "hard_gate": "NO training launch until audit_v2.selection_hash == loaded selection hash",
+  "mechanism": "trainer computes selection_hash over loaded train+replay texts (canonical sorted-text sha256, order-independent), aborts if != audited hash",
+  "gate_list": [
+   "MERGE_QWEN4_DONE",
+   "fused-head GO",
+   "host-RAM>=76.3GiB",
+   "fla CUDA kernel",
+   "selection_hash==audit_v2"
+  ],
+  "audit_v2": "PENDING \u2014 re-run decontam+paraphrase on REAL selection (weighted-sampled main + Wikipedia replay) once sampler+replay land; record old+new per-component rates (shift measured)"
  }
 }

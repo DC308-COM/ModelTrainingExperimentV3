@@ -394,9 +394,10 @@ ADOPTED: Run A = FULL-FT freeze-mask of self_attn+linear_attn+shared_expert
 option. Run B = ESFT top-K (8–16) security-active experts/layer + shared,
 router frozen (arXiv:2407.01906), bypasses peft#4161, 2+ cards, gated on the
 factual probe. CPT ceiling raised to ~4000 steps (~33M tokens) re-priced from
-measured pilot; long-context moved into CPT with intra-doc masking; stage-2
-long-context capped ≤1000 pairs ≤8k. Cosine T_max sized to expected stop (or
-WSD); eval every 100 steps on 512-val subset, full 2000 at saves; router-load +
+measured pilot; CPT seq ≤2048 (F13: long-context-in-CPT claim DROPPED — no 8–32k
+in CPT); stage-2 long-context capped ≤1000 pairs ≤8k (enforced in stage-2 prep).
+WSD schedule (F8; cosine T_max withdrawn — re-inflation); eval every 100 steps on
+512-val subset, full 2000 at saves; router-load +
 PPL curves logged; forgetting signal in early stop. Frozen suite adds: base
 baselines, RULER 8/16/32k, tool-execution eval, Wilson CIs/3 seeds, teacher-SFT
 decontam, and a 90-day PRE-cutoff window holdout (exclude 2026-09-01..cutoff

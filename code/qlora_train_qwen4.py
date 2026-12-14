@@ -263,7 +263,7 @@ def report_expert_params(model, lora_r):
 def apply_full_ft_mask(model):
     """Roundtable Run A: FULL-FT of self_attn + linear_attn + shared_expert via
     freeze-mask (NO peft). Freeze ALL params, unfreeze the targeted modules'
-    weights. Returns (per_module_counts, total_trainable). codex expects ~132M;
+    weights. Returns (per_module_counts, total_trainable). codex expects 1.326B;
     verified from dims (sum in*out) at startup. LR 2e-5 (range 1e-5..3e-5),
     optimizer ~1 GB → keeps 1xA100 feasible. The peft r64 path stays as a flag.
     Run B = ESFT-style top-K selective expert full-FT (arXiv:2407.01906): one
@@ -287,8 +287,14 @@ def apply_full_ft_mask(model):
             cnt += p.numel()
         per_module[n] = cnt
         total += cnt
-    dim_total = sum(mods[n].in_features * mods[n].out_features for n in targets
-                    if hasattr(mods[n], "in_features") and hasattr(mods[n], "out_features"))
+    # F16: bias-consistent dim assert (include bias numel when present).
+    dim_total = 0
+    for n in targets:
+        m = mods[n]
+        if hasattr(m, "in_features") and hasattr(m, "out_features"):
+            dim_total += m.in_features * m.out_features
+            if getattr(m, "bias", None) is not None:
+                dim_total += m.out_features
     fam = {"self_attn": 0, "linear_attn": 0, "shared_expert": 0}
     for n, c in per_module.items():
         if ".self_attn." in n:
@@ -298,9 +304,13 @@ def apply_full_ft_mask(model):
         elif ".shared_expert." in n:
             fam["shared_expert"] += c
     rprint("FULL_FT_MASK modules=%d trainable=%d dim_check(in*out)=%d per_family=%s "
-           "(codex expects ~132M total)" % (len(targets), total, dim_total, json.dumps(fam)))
+           "(codex expects 1.326B total)" % (len(targets), total, dim_total, json.dumps(fam)))
     if total == 0 or total != dim_total:
         raise RuntimeError("full_ft trainable mismatch: mask=%d dims=%d — abort" % (total, dim_total))
+    # NEW-5: assert against the audited constant (1.326B, NOT the stale ~132M).
+    if total != FULL_FT_TRAINABLE_EXPECTED:
+        raise RuntimeError("full_ft trainable %d != expected %d (codex dim audit) — "
+                           "layout drift; abort" % (total, FULL_FT_TRAINABLE_EXPECTED))
     # Recurrent-state params (A_log/dt_bias/conv1d) must stay frozen (SSM
     # stability) — they are outside LORA_TARGETS, assert none got unfrozen.
     recurrent_trainable = [n for n, p in model.named_parameters()
@@ -404,6 +414,36 @@ def assert_merge_complete(corpus_path, marker=None):
             "must wait. Place the sentinel in the corpus channel after MERGE_QWEN4 DONE."
             % (corpus_path, cands))
     rprint("MERGE_GATE ok marker=%s" % found)
+
+
+def selection_hash(texts):
+    """Canonical order-independent hash of selected train+replay texts (sorted-text
+    sha256). Matches eval/scoring.py selection_hash. Shuffle-invariant."""
+    import hashlib
+    h = hashlib.sha256()
+    for t in sorted(texts):
+        h.update(t.encode("utf-8")); h.update(b"\n")
+    return h.hexdigest()
+
+
+def assert_selection_hash(train_texts, audited_hash):
+    """HARD GATE (coordinator): the frozen audit must bind to the EXACT training
+    selection. Abort if the loaded train+replay hash != the audited hash. No
+    launch until audit_v2 matches the real (weighted-sampler + Wikipedia-replay)
+    selection."""
+    actual = selection_hash(train_texts)
+    if not audited_hash:
+        rprint("SELECTION_GATE WARNING: no --audited-selection-hash; audit not bound "
+               "to selection (actual=%s). Set it before launch." % actual)
+        return actual
+    if actual != audited_hash:
+        raise RuntimeError(
+            "SELECTION GATE ABORT: loaded selection hash %s != audited %s. The frozen "
+            "audit does not match the training data (sampler/replay changed?). Re-run "
+            "decontam+paraphrase on the real selection (audit_v2) and bind its hash "
+            "before launch." % (actual, audited_hash))
+    rprint("SELECTION_GATE ok hash=%s (audit bound to selection)" % actual)
+    return actual
 
 
 def fsdp2_wrap(model, ignored_params):
@@ -541,6 +581,37 @@ def filter_pre_cutoff_ids(ds, id_set, label):
     rprint("PRE_CUTOFF_EXCLUDE %s: dropped %d/%d nvd rows containing window CVE IDs "
            "(|window ids|=%d)" % (label, excluded, before, len(id_set)))
     return filtered, excluded
+
+
+# F12 / D1 curriculum weights by shelf source (replaces prefix select).
+SHELF_WEIGHTS_D1 = {
+    "libsec": 3.0, "phrack": 3.0,
+    "nvd": 2.0, "cvefixes": 2.0, "attack": 2.0, "cwe": 2.0, "capec": 2.0, "libcs": 2.0,
+    "libmath": 1.5, "wikibooks": 1.5, "mitmath": 1.5,
+}
+
+
+def weighted_sample(ds, n, seed, weights=None):
+    """F12: weighted curriculum sample WITHOUT replacement (D1 shelf weights).
+    Replaces prefix select. Per-row weight = weights.get(source, 1.0); numpy
+    choice(p=normalized) over the filtered ds. Returns ds.select(indices)."""
+    import numpy as np
+    weights = weights if weights is not None else SHELF_WEIGHTS_D1
+    if "source" not in ds.column_names:
+        return ds.select(range(min(n, len(ds))))
+    src = ds["source"]
+    w = np.array([weights.get(s, 1.0) for s in src], dtype=np.float64)
+    n = min(n, len(ds))
+    p = w / w.sum()
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(len(ds), size=n, replace=False, p=p)
+    idx.sort()  # stable order for selection_hash reproducibility
+    per_shelf = {}
+    for i in idx:
+        per_shelf[src[i]] = per_shelf.get(src[i], 0) + 1
+    rprint("WEIGHTED_SAMPLE n=%d shelves=%d top=%s"
+           % (n, len(per_shelf), sorted(per_shelf.items(), key=lambda x: -x[1])[:6]))
+    return ds.select(idx.tolist())
 
 
 def _grams(words, n):
@@ -798,9 +869,10 @@ def fused_head_gate(trainer, batch=None, single_card=False):
 
     go = static_ok and (dry_ok is not False)
     rprint("FUSED_HEAD_GATE verdict=%s (single_card=%s)" % ("GO" if go else "NO-GO", single_card))
-    if single_card and not go:
-        raise RuntimeError("FUSED_HEAD_GATE NO-GO on single-card — logits would "
-                           "materialize ~11 GiB → OOM. Fix before launch (codex).")
+    # F10: ABORT on ALL paths when NO-GO (coordinator decision), not just single-card.
+    if not go:
+        raise RuntimeError("FUSED_HEAD_GATE NO-GO — fused LM head not active; logits "
+                           "would materialize ~11 GiB → OOM. Fix before launch (codex).")
     return go
 
 
@@ -911,60 +983,100 @@ class RouterLoadHook:
         return round(sum(cvs) / len(cvs), 4) if cvs else None
 
 
+class EarlyStopOnceCallback(EarlyStoppingCallback):
+    """Codex (1)+(5): Trainer.evaluate dict branch fires on_evaluate ONCE PER
+    DOMAIN (trainer.py:2899-2908 recursive evaluate), so EarlyStopping would burn
+    patience N times per eval point. Dedupe by global_step → ONE tick per eval.
+    Keep early_stopping_threshold=0.0 (positive threshold counts small genuine
+    improvements as non-improvement; equal value increments per np.less — intended
+    plateau stop). metric_for_best_model=eval_general_512_ppl, greater_is_better=False."""
+    def on_evaluate(self, args, state, control, metrics, **kwargs):
+        # NEW-A: tick super() ONLY on the metric-bearing call (general key present).
+        # Per-domain calls fire in insertion order; general_512 is appended LAST, so
+        # dedupe-on-first-call would swallow the only metric-bearing call → never
+        # stop. Dedupe on metric PRESENCE per step, not first call per step.
+        if "eval_general_512_ppl" not in metrics:
+            return  # not the metric-bearing call; do NOT consume the step dedupe
+        if getattr(self, "_last_step", None) == state.global_step:
+            return  # already ticked this step
+        self._last_step = state.global_step
+        return super().on_evaluate(args, state, control, metrics, **kwargs)
+
+
 class CadenceCallback(TrainerCallback):
-    """Codex B: eval_steps==save_steps==50 on the 512 general slice; full 2000
-    dict eval every 250; >2% general regression HARD stop (EarlyStopping cannot
-    do single-regression — it only owns patience). Runs BEFORE EarlyStopping in
-    the callback list (same mutable metrics dict). Injects domain PPL + router CV.
-    metric_for_best_model = eval_general_512_ppl."""
-    def __init__(self, trainer, general_512, router_hook, full_every=250):
+    """NEW-1/NEW-2/NEW-3 fix: ONE EarlyStopping tick per eval step. general_512 is
+    a KEY in the eval_dataset dict, so the single merged dict evaluate covers it;
+    NO nested trainer.evaluate inside on_step_end (that fired on_evaluate per
+    domain + a stale cadence tick, consuming patience ~step 100). on_evaluate fires
+    per domain; we inject eval_general_512_ppl ONLY on the general_512 domain call
+    so EarlyStopping (metric_for_best_model=eval_general_512_ppl) ticks ONCE per
+    eval. >2% general regression HARD stop here (EarlyStopping can't single-regress).
+    Injected metrics are LOGGED via trainer.log (NEW-2). Runs BEFORE EarlyStopping."""
+    GENERAL_KEY = "eval_val_general_512_loss"
+
+    def __init__(self, trainer, router_hook):
         self.trainer = trainer
-        self.general_512 = general_512
         self.router_hook = router_hook
-        self.full_every = full_every
         self.best_general = None
         self.last_general_ppl = None
+        self._logged_step = None
 
-    def on_step_end(self, args, state, control, **kwargs):
-        import math
-        if state.global_step % args.eval_steps:
-            return
-        m = self.trainer.evaluate(self.general_512, metric_key_prefix="cadence")
-        ppl = math.exp(m["cadence_loss"])
-        self.last_general_ppl = ppl
-        if self.best_general is None or ppl < self.best_general:
-            self.best_general = ppl
-        regress = ppl / self.best_general - 1.0
-        self.trainer.log({"general_512_ppl": ppl, "general_512_regression": regress})
-        if regress > 0.02:
-            rprint("CADENCE HARD STOP: general_512 regression %.3f > 0.02" % regress)
-            control.should_training_stop = True
-        if self.full_every and state.global_step % self.full_every == 0:
-            self.trainer.evaluate(metric_key_prefix="full")  # full 2000 dict eval
+    # F9: ExportableState — best_general/last_general_ppl survive resume.
+    def state_dict(self):
+        return {"best_general": self.best_general, "last_general_ppl": self.last_general_ppl}
+
+    def load_state_dict(self, sd):
+        self.best_general = sd.get("best_general")
+        self.last_general_ppl = sd.get("last_general_ppl")
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
         import math
+        # domain PPL for every domain key
         for k, v in list(metrics.items()):
             if k.startswith("eval_val_") and k.endswith("_loss"):
                 metrics[k.replace("_loss", "_ppl")] = math.exp(v)
-        if self.last_general_ppl is not None:
-            metrics["eval_general_512_ppl"] = self.last_general_ppl  # metric_for_best_model
-        if self.router_hook is not None:
-            cv = self.router_hook.load_cv()
-            if cv is not None:
-                metrics["eval_router_load_cv"] = cv
+        # NEW-2: Trainer.log at trainer.py:2941 runs BEFORE on_evaluate and appends
+        # a COPY; mutating metrics here does not reach log_history. Explicitly log
+        # the merged metrics ONCE per step (dedupe across the N per-domain calls).
+        if self._logged_step != state.global_step:
+            self._logged_step = state.global_step
+            self.trainer.log(dict(metrics))
+        # general_512 domain call ONLY → inject best-model metric + regression stop
+        if self.GENERAL_KEY in metrics:
+            ppl = math.exp(metrics[self.GENERAL_KEY])
+            self.last_general_ppl = ppl
+            if self.best_general is None or ppl < self.best_general:
+                self.best_general = ppl
+            regress = ppl / self.best_general - 1.0
+            metrics["eval_general_512_ppl"] = ppl  # metric_for_best_model (one tick)
+            metrics["eval_general_512_regression"] = regress
+            if self.router_hook is not None:
+                cv = self.router_hook.load_cv()
+                if cv is not None:
+                    metrics["eval_router_load_cv"] = cv
+            # NEW-2: log injected metrics (they are not auto-logged)
+            self.trainer.log({"general_512_ppl": ppl, "general_512_regression": regress,
+                              "step": state.global_step})
+            if regress > 0.02:
+                rprint("CADENCE HARD STOP: general_512 regression %.3f > 0.02" % regress)
+                control.should_training_stop = True
 
 
-class TMaxTrainer:
-    """Codex C: cosine_with_min_lr sized to EXPECTED stop (T_max=2000), not the
-    4000 ceiling. Mixin overrides create_scheduler (do NOT pass num_training_steps
-    in lr_scheduler_kwargs — get_scheduler passes it explicitly → TypeError) and
-    _load_from_checkpoint (strict=False for pruned full-FT resume; frozen base
-    reloaded from original path at init). Used as a mixin with SFTTrainer."""
-    t_max = 2000
+class WSDTrainer:
+    """F8 (codex exact-pin): WSD (warmup_stable_decay) replaces cosine_with_min_lr.
+    WITHDRAWN: the earlier T_max=2000 cosine spec — _get_cosine_schedule_with_warmup
+    _lr_lambda has NO progress clamp (optimization.py:331-334), so T_max<max_steps
+    re-inflates LR back to peak past progress>1 (step 4000 → factor 1.0). WSD clamps
+    to min_lr_ratio past decay (optimization.py:505) — no re-inflation.
+    create_scheduler override sizes the stable phase to the likely stop (2500):
+    warmup 0.03*2500=75, stable 2500-75-500=1925, decay 2000→2500, min_lr 0.1 clamped
+    >2500. Do NOT pass num_training_steps in lr_scheduler_kwargs (get_scheduler passes
+    it explicitly → TypeError). Also _load_from_checkpoint (strict=False pruned
+    full-FT resume; frozen base reloaded from original path). Mixin with SFTTrainer."""
+    wsd_steps = 2500
 
     def create_scheduler(self, num_training_steps, optimizer=None):
-        return super().create_scheduler(self.t_max, optimizer=optimizer)
+        return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         import torch
@@ -1003,6 +1115,16 @@ def main():
     ap.add_argument("--val-eval-samples", type=int, default=512,
                     help="Frequent eval (every 100 steps) on this val subset; full "
                          "2000 at save points (roundtable cadence).")
+    ap.add_argument("--general-val-corpus", default=None,
+                    help="F2: held-out WIKIPEDIA 512-chunk JSONL (true general domain) "
+                         "for the general-guard PPL. Replaces security-val as 'general'.")
+    ap.add_argument("--val-corpus", default=None,
+                    help="F2/F3: explicit val corpus JSONL (subset handoff fix).")
+    ap.add_argument("--gsm8k-val", default=None,
+                    help="F2: GSM8K val JSONL for exact-match accuracy general guard.")
+    ap.add_argument("--frozen-suite-dir", default=None,
+                    help="F3: frozen eval suite dir; cheap exact-match components "
+                         "evaluated at saves, judged novel_reasoning at final+best.")
     ap.add_argument("--seq-len", type=int, default=None,
                     help="Auto (decision A): bf16 4-rank 1024 else 2048; fp16 1024.")
     ap.add_argument("--packing", action="store_true", default=None)
@@ -1022,8 +1144,12 @@ def main():
                     help="Roundtable: eval every 100 steps on the 512 val subset.")
     ap.add_argument("--patience", type=int, default=3,
                     help="NOT tightened: expect a val dip before improvement.")
-    ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--save-steps", type=int, default=100,
+                    help="F4: must be a multiple of eval_steps (default 100/100).")
     ap.add_argument("--save-total-limit", type=int, default=6)
+    ap.add_argument("--resume", action="store_true",
+                    help="NEW-4: opt-IN to resume from latest checkpoint. Default is "
+                         "FRESH (no auto-resume); pass --resume to continue.")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--model-path", default=None)
     # --- D1 replay (trainer-side; merge excludes combined* files) ---
@@ -1035,6 +1161,9 @@ def main():
                     help="Comma-separated shelves EXCLUDED from training (main + "
                          "replay) for novel-reasoning probes. Default satellite_corpus,"
                          "digest2600. '' disables. Zero-match aborts (no silent leak).")
+    ap.add_argument("--shelf-weights", default=None,
+                    help="F12: JSON {source: weight} curriculum sampler (default D1: "
+                         "libsec/phrack 3x, CVE/NVD/ATT&CK/CWE/libcs 2x, libmath/wikibooks 1.5x).")
     ap.add_argument("--frozen-eval", default=None,
                     help="Frozen generalization suite JSONL (synthesis later). "
                          "Loaded + sha256-verified + decontaminated when present.")
@@ -1049,6 +1178,11 @@ def main():
                     help="JSON list of CVE IDs in the 90-day PRE-cutoff window "
                          "(2026-09-01..cutoff) to EXCLUDE from training (roundtable "
                          "time-holdout). Fetched from NVD pub dates.")
+    ap.add_argument("--audited-selection-hash", default=None,
+                    help="HARD GATE: canonical selection_hash (sorted-text sha256) of "
+                         "the audited train+replay selection. Trainer aborts at startup "
+                         "if the loaded selection's hash != this (audit must bind to the "
+                         "exact training data; no launch until audit_v2 matches).")
     # --- compute-path flags ---
     ap.add_argument("--dtype", choices=["bf16", "fp16"], default="bf16")
     ap.add_argument("--no-fsdp", action="store_true",
@@ -1056,9 +1190,10 @@ def main():
                          "SCAFFOLD — codex validating VRAM arithmetic.")
     ap.add_argument("--fsdp-layer-cls", default=None,
                     help="Override wrap-class check (codex: Qwen4MoeTextDecoderLayer).")
-    ap.add_argument("--ple-on-cpu", action=argparse.BooleanOptionalAction, default=True,
-                    help="Codex recipe default ON: NGramEmbedding AlignDevicesHook "
-                         "cpu + ignored_params. --no-ple-on-cpu opts out.")
+    # F18: PLE on CPU EVERYWHERE (coordinator decision — removed --no-ple-on-cpu;
+    # the GPU-PLE claim is dropped). Kept as a fixed-True flag for compat.
+    ap.add_argument("--ple-on-cpu", action="store_true", default=True,
+                    help="PLE on CPU everywhere (fixed True; --no-ple-on-cpu removed).")
     ap.add_argument("--lora-target-parameters", default=None,
                     help="Run B ONLY (peft#4161 OPEN). 'off'/unset = OFF; "
                          "comma-separated patterns override. TODO(codex).")
@@ -1079,8 +1214,18 @@ def main():
     # selectable but will NO-GO at gate — correct). full_ft multi-rank comfortable.
     param_path = args.param_path or ("full_ft" if multi else "lora")
     lr = args.lr if args.lr is not None else (2e-5 if param_path == "full_ft" else 2e-4)
+    # F17: bf16 full-FT has NO fp32 master weights → updates below bf16 ulp round
+    # to zero (silent no-op run). Load fp32 master; FSDP2 MixedPrecisionPolicy
+    # (param_dtype=bf16, reduce_dtype=fp32) does bf16 compute off fp32 shards.
+    # LoRA path keeps bf16/fp16 load (adapter updates are large enough).
+    if param_path == "full_ft":
+        compute_dtype = torch.float32
     # First full-FT gate ceiling <=1000 (not 4000); lora keeps the 4000 ceiling.
     eff_max_steps = min(args.max_steps, 1000) if param_path == "full_ft" else args.max_steps
+    # F4: save_steps must be a multiple of eval_steps (EarlyStopping/save alignment).
+    if args.save_steps % args.eval_steps != 0:
+        raise RuntimeError("F4: save_steps (%d) must be a multiple of eval_steps (%d)"
+                           % (args.save_steps, args.eval_steps))
     # Optimizer: full_ft single-card needs 8-bit/adafactor to fit (else NO-GO);
     # multi-rank full_ft + lora use adamw_torch (fp32 states shard comfortably).
     if param_path == "full_ft" and not multi:
@@ -1126,7 +1271,7 @@ def main():
               seq_len, packing, batch_size, grad_accum, tokens_per_step, target_tokens,
               batch_size * grad_accum * WORLD, args.lora_r, bool(expert_patterns),
               100 * args.replay_fraction, args.holdout_shelves or "(none)",
-              args.max_steps, avail if avail is not None else -1))
+              eff_max_steps, avail if avail is not None else -1))
 
     tok = AutoTokenizer.from_pretrained(model_path)
     if tok.pad_token_id is None:
@@ -1144,9 +1289,13 @@ def main():
         os.environ.setdefault("FSDP_VERSION", "2")
         os.environ.setdefault("FSDP_AUTO_WRAP_POLICY", "NO_WRAP")
         os.environ.setdefault("FSDP_ACTIVATION_CHECKPOINTING", "false")
-        os.environ.setdefault("FSDP_STATE_DICT_TYPE", "SHARDED_STATE_DICT")
+        # FULL_STATE_DICT for the pruned trainable-only path (SHARDED DCP cannot
+        # load partial). F21: single optimizer checkpoint via canonical FQNs.
+        os.environ.setdefault("FSDP_STATE_DICT_TYPE", "FULL_STATE_DICT")
         os.environ.setdefault("FSDP_CPU_RAM_EFFICIENT_LOADING", "true")
-        os.environ.setdefault("FSDP_SYNC_MODULE_STATES", "true")
+        # F15: FSDP_SYNC_MODULE_STATES REMOVED — obsolete in FSDP2 (fully_shard has
+        # no sync_module_states; accelerate warns). rank0-load + broadcast replaces
+        # it (fsdp2_load_full_state_dict after manual wrap, below).
         from accelerate import PartialState
         PartialState()
     # dtype (not torch_dtype): torch_dtype deprecated with warning in 5.27.1.
@@ -1180,7 +1329,7 @@ def main():
     model.enable_input_require_grads()
     matched, expected_linear = report_targets(model, args.lora_r)
     if param_path == "full_ft":
-        # Roundtable Run A: freeze-mask full-FT (NO peft). ~132M trainable.
+        # Roundtable Run A: freeze-mask full-FT (NO peft). 1.326B trainable.
         _full_ft_counts, expected_trainable = apply_full_ft_mask(model)
     else:
         expected_trainable = expected_linear
@@ -1228,13 +1377,14 @@ def main():
     if available < needed:
         args.val_samples = max(100, available // 20)
         n_main = available - args.val_samples
+        needed = available
         rprint("WARNING: corpus only %d rows, adjusted main=%d val=%d"
                % (available, n_main, args.val_samples))
-        ds = ds.select(range(available))
-    else:
-        ds = ds.select(range(needed))
-    train_main = ds.select(range(n_main))
-    val_ds = ds.select(range(n_main, n_main + args.val_samples))
+    # F12: weighted curriculum sample (D1 shelf weights) replaces prefix select.
+    shelf_weights = json.loads(args.shelf_weights) if args.shelf_weights else SHELF_WEIGHTS_D1
+    sel = weighted_sample(ds, needed, args.seed, shelf_weights)
+    train_main = sel.select(range(n_main))
+    val_ds = sel.select(range(n_main, n_main + args.val_samples))
     if n_replay > 0:
         rds = load_dataset("json", data_files=args.replay_corpus, split="train")
         # Defensive: replay must not reintroduce holdout content. The canonical
@@ -1243,6 +1393,9 @@ def main():
         if holdout_sources:
             rds, holdout_counts_replay = filter_holdout(
                 rds, holdout_sources, token_to_source, "replay", abort_on_zero=False)
+        # F11: pre-cutoff window filter applies to REPLAY too (no leakage).
+        if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids):
+            rds, _ = filter_pre_cutoff_ids(rds, set(json.load(open(args.pre_cutoff_ids))), "replay")
         if len(rds) < n_replay:
             raise RuntimeError("replay corpus only %d rows, need %d" % (len(rds), n_replay))
         train_ds = concatenate_datasets([train_main, rds.select(range(n_replay))])
@@ -1251,6 +1404,8 @@ def main():
         train_ds = train_main
     rprint("corpus main=%d replay=%d val=%d seed=%d (val=EARLY-STOP SIGNAL ONLY, D10)"
            % (len(train_main), n_replay, len(val_ds), args.seed))
+    # HARD GATE: bind the frozen audit to the exact train+replay selection.
+    assert_selection_hash(train_ds["text"], args.audited_selection_hash)
 
     # D10 frozen generalization suite: load + sha256 verify + decontam vs training.
     # Synthesis is later (file absent now → wiring only). When present, the
@@ -1272,6 +1427,20 @@ def main():
         # wired into the frozen manifest by the operator.
 
     eval_dataset = build_val_by_domain(val_ds)
+    # F2: general guard = held-out WIKIPEDIA 512 (true general domain), NOT security
+    # val. NEW-1: general_512 as a dict KEY so EarlyStopping ticks once.
+    if args.general_val_corpus and os.path.exists(args.general_val_corpus):
+        gds = load_dataset("json", data_files=args.general_val_corpus, split="train")
+        general_512 = gds.select(range(min(args.val_eval_samples, len(gds))))
+        rprint("GENERAL_GUARD using held-out Wikipedia %d chunks (true general)" % len(general_512))
+    else:
+        general_512 = val_ds.select(range(min(args.val_eval_samples, len(val_ds))))
+        rprint("GENERAL_GUARD WARNING: no --general-val-corpus; falling back to security "
+               "val subset (NOT true general — wire Wikipedia 512 before launch)")
+    if isinstance(eval_dataset, dict):
+        eval_dataset["val_general_512"] = general_512
+    else:
+        eval_dataset = {"val_all": eval_dataset, "val_general_512": general_512}
 
     # -------------------------------------------------------------------------
     # FSDP2 MANUAL WRAP (codex recipe). SFTTrainer applies LoRA internally;
@@ -1279,7 +1448,21 @@ def main():
     # His snippet specifies the exact Trainer/accelerate configuration; until
     # then args.fsdp stays unset and the gate surfaces any double-wrap.
     # -------------------------------------------------------------------------
+    original_sd = None
     if use_fsdp and multi:
+        # F21 (codex): PEFT BEFORE checkpoint_wrapper/fully_shard (lora path);
+        # peft_config omitted from SFTTrainer for multi-rank lora (applied here).
+        if param_path == "lora":
+            from peft import get_peft_model
+            model = get_peft_model(model, lora)
+        # F15 (codex): rank0 holds full CPU state; non-main ranks meta-init.
+        # accelerate skips fsdp2_load_full_state_dict on pre-wrapped roots, so we
+        # call it ourselves after trainer construction (broadcast replaces the
+        # obsolete sync_module_states). Capture BEFORE meta-init.
+        if RANK == 0:
+            original_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        else:
+            model = model.to(torch.device("meta"))
         model = fsdp2_wrap(model, ignored_params)
 
     sft = SFTConfig(
@@ -1289,11 +1472,12 @@ def main():
         gradient_accumulation_steps=grad_accum,
         max_steps=eff_max_steps,
         learning_rate=lr,
-        # Codex C: cosine_with_min_lr sized to EXPECTED stop (T_max=2000 via
-        # TMaxTrainer.create_scheduler override), min-LR floor 0.1. Do NOT pass
-        # num_training_steps in kwargs (get_scheduler passes it → TypeError).
-        lr_scheduler_type="cosine_with_min_lr",
-        lr_scheduler_kwargs={"min_lr_rate": 0.1},
+        # F8 (codex): WSD replaces cosine_with_min_lr (T_max=2000 cosine WITHDRAWN —
+        # re-inflates LR past progress>1). WSD clamps to min_lr_ratio past decay.
+        # create_scheduler override (WSDTrainer) sizes stable phase to 2500. Do NOT
+        # pass num_training_steps in kwargs (get_scheduler passes it → TypeError).
+        lr_scheduler_type="warmup_stable_decay",
+        lr_scheduler_kwargs={"num_decay_steps": 500, "min_lr_ratio": 0.1, "decay_type": "cosine"},
         warmup_ratio=0.03,  # D1 re-warm ~3% (KEPT against dissent)
         max_grad_norm=1.0,  # full-FT grad clip
         weight_decay=0.01,  # full-FT 0..0.01
@@ -1324,9 +1508,9 @@ def main():
         seed=args.seed,
     )
 
-    # TMaxTrainer mixin: create_scheduler T_max=2000 (codex C) + pruned full-FT
-    # resume override (codex A). MRO: TMaxTrainer.super() → SFTTrainer.
-    class _QwenTrainer(TMaxTrainer, SFTTrainer):
+    # WSDTrainer mixin: create_scheduler WSD stable→2500 (F8) + pruned full-FT
+    # resume override (codex A). MRO: WSDTrainer.super() → SFTTrainer.
+    class _QwenTrainer(WSDTrainer, SFTTrainer):
         pass
     trainer = _QwenTrainer(
         model=model,
@@ -1334,8 +1518,22 @@ def main():
         train_dataset=train_ds,
         eval_dataset=eval_dataset,
         processing_class=tok,
-        **({"peft_config": lora} if param_path == "lora" else {}),  # full_ft: NO peft
+        **({"peft_config": lora} if (param_path == "lora" and not (use_fsdp and multi)) else {}),
     )
+
+    # F15: broadcast rank0 full weights into the FSDP2 shards (accelerate skips
+    # this on pre-wrapped roots). Re-apply PLE CPU afterwards — the broadcast puts
+    # ignored params on accelerator.device (codex caveat). TODO(live-verify):
+    # confirm fsdp2_load_full_state_dict signature + PLE device at the gate.
+    if use_fsdp and multi:
+        from accelerate.utils.fsdp_utils import fsdp2_load_full_state_dict
+        fsdp2_load_full_state_dict(trainer.accelerator, trainer.model, original_sd, cpu_offload=False)
+        if args.ple_on_cpu:
+            apply_ple_cpu_hook(trainer.model, append=False)
+        if RANK == 0:
+            ple_dev = next((str(p.device) for n, p in trainer.model.named_parameters()
+                            if n.endswith(PLE_PARAM_SUFFIX)), "?")
+            rprint("F15 broadcast done; PLE weight device=%s (must be cpu)" % ple_dev)
 
     eff_global = batch_size * grad_accum * WORLD
     tp_local = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
@@ -1344,7 +1542,7 @@ def main():
            "patience=%d eval_every=%d ceiling=%d"
            % (param_path, expected_trainable, tp_local, tp_local * WORLD, lr,
               tokens_per_step, eff_global, seq_len, packing, len(val_ds),
-              args.patience, args.eval_steps, args.max_steps))
+              args.patience, args.eval_steps, eff_max_steps))
     if tp_local == 0:
         raise RuntimeError("0 trainable params after SFTTrainer init — mask/LoRA did not apply")
 
@@ -1400,7 +1598,7 @@ def main():
             rprint("TIME_STEP micro_median=%.3fs (reps=%s) optimizer_step≈%.3fs "
                    "tokens/step=%d tok/s≈%.0f"
                    % (micro, ["%.3f" % t for t in times], step_s, toks, toks / step_s))
-            for steps in sorted({250, 400, 600, 1000, 1500, args.max_steps}):
+            for steps in sorted({250, 400, 600, 1000, 1500, eff_max_steps}):
                 h = steps * step_s / 3600.0
                 rprint("TIME_STEP steps=%d hours=%.2f cost=$%.2f @ $%.2f/h"
                        % (steps, h, h * args.hourly_rate, args.hourly_rate))
@@ -1417,11 +1615,11 @@ def main():
     # HARD stop; full 2000 dict eval every 250; router-load CV. Cadence MUST
     # precede EarlyStopping (shared mutable metrics dict; EarlyStopping owns
     # patience on the 512 metrics, cannot do single-regression stop).
-    general_512 = val_ds.select(range(min(args.val_eval_samples, len(val_ds))))
     router_hook = RouterLoadHook()
     router_hook.attach(model)
-    trainer.add_callback(CadenceCallback(trainer, general_512, router_hook, full_every=250))
-    trainer.add_callback(EarlyStoppingCallback(
+    # NEW-1: CadenceCallback no longer nests evaluate; general_512 is in eval dict.
+    trainer.add_callback(CadenceCallback(trainer, router_hook))
+    trainer.add_callback(EarlyStopOnceCallback(
         early_stopping_patience=args.patience,
         early_stopping_threshold=0.0,
     ))
@@ -1430,14 +1628,16 @@ def main():
         trainer.add_callback(TrainableOnlySave(
             trainer, lambda name: re.fullmatch(LORA_TARGETS, name.rsplit(".", 1)[0]) is not None))
 
+    # NEW-4: default FRESH; resume only with --resume.
     resume = None
-    if os.path.isdir(args.output_dir):
+    if args.resume and os.path.isdir(args.output_dir):
         cks = [d for d in os.listdir(args.output_dir) if d.startswith("checkpoint-")]
         if cks:
             latest = max(cks, key=lambda d: int(d.split("-")[1]))
             resume = os.path.join(args.output_dir, latest)
-            rprint("RESUME from %s (save_only_model=False: full optimizer/scheduler "
-                   "state restored, v2 fidelity)" % resume)
+            rprint("RESUME from %s (--resume; full optimizer/scheduler state)" % resume)
+    elif not args.resume:
+        rprint("FRESH run (default; --resume to continue from checkpoint)")
 
     trainer.train(resume_from_checkpoint=resume)
 
@@ -1483,7 +1683,7 @@ def main():
         mean_sample_tokens = round(sum(_lens) / len(_lens), 1) if _lens else 0.0
         corpus_tokens_est = int(mean_sample_tokens * len(train_ds))
         rprint("TOKEN_BUDGET mean_sample_tokens=%.1f corpus_tokens_est=%d intended_exposure=%d"
-               % (mean_sample_tokens, corpus_tokens_est, tokens_per_step * args.max_steps))
+               % (mean_sample_tokens, corpus_tokens_est, tokens_per_step * eff_max_steps))
 
     best_loss = trainer.state.best_metric
     meta = {
@@ -1494,7 +1694,7 @@ def main():
         "replay_fraction": args.replay_fraction,
         "train_samples": len(train_ds),
         "val_samples": len(val_ds),
-        "max_steps": args.max_steps,
+        "max_steps": eff_max_steps,
         "actual_steps": trainer.state.global_step,
         "seq_len": seq_len,
         "packing": packing,
@@ -1504,7 +1704,7 @@ def main():
         "lora_alpha": 2 * args.lora_r if param_path == "lora" else None,
         "lora_targets": LORA_TARGETS,
         "expert_lora": bool(expert_patterns),
-        "expected_trainable": expected_trainable,  # full_ft ~132M (dims) / lora ~82M
+        "expected_trainable": expected_trainable,  # full_ft 1.326B (dims) / lora ~82M
         "expected_linear_trainable": expected_linear,
         "lr": lr,  # full_ft 2e-5 (1e-5..3e-5) / lora 2e-4
         "warmup_ratio": 0.03,
@@ -1555,7 +1755,7 @@ def main():
         # --- roundtable token budget + provenance ---
         "mean_sample_tokens": mean_sample_tokens,
         "corpus_tokens_est": corpus_tokens_est,
-        "intended_exposure_tokens": tokens_per_step * args.max_steps,
+        "intended_exposure_tokens": tokens_per_step * eff_max_steps,
         "teacher_independence": "synthesis teacher = Claude lineage (akclark-72), "
                                 "DISTINCT from the Qwen4 base → teacher-independent",
         "cutoff_justification": "nvd_corpus.jsonl mtime 2026-11-19 02:59 (build date); "
@@ -1580,7 +1780,7 @@ def main():
         "time_s": time.time() - t0,
         "best_checkpoint": best_ckpt,
         "best_eval_loss": best_loss,
-        "early_stopped": trainer.state.global_step < args.max_steps,
+        "early_stopped": trainer.state.global_step < eff_max_steps,
         "seed": args.seed,
         "output_dir": args.output_dir,
         "final_dir": args.final_dir,

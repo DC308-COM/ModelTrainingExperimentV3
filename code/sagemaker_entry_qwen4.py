@@ -106,11 +106,7 @@ cmd += [
     "--final-dir", "/opt/ml/model",          # tarred into model.tar.gz at job end
     "--max-samples", str(hp.get("max_samples", "40000")),
     "--val-samples", str(hp.get("val_samples", "2000")),
-    "--max-steps", str(hp.get("max_steps", "1000")),
-    "--lr", str(hp.get("lr", "2e-4")),
-    "--eval-steps", str(hp.get("eval_steps", "50")),
     "--patience", str(hp.get("patience", "3")),
-    "--save-steps", str(hp.get("save_steps", "50")),
     "--save-total-limit", str(hp.get("save_total_limit", "6")),
     "--seed", str(hp.get("seed", "42")),
     "--dtype", str(hp.get("dtype", "bf16")),
@@ -130,8 +126,17 @@ if hp.get("param_path"):
     cmd += ["--param-path", str(hp["param_path"])]
 if hp.get("val_eval_samples"):
     cmd += ["--val-eval-samples", str(hp["val_eval_samples"])]
-if str(hp.get("ple_on_cpu", "")).lower() == "false":
-    cmd.append("--no-ple-on-cpu")
+# F1: recipe knobs only as explicit overrides (trainer auto-resolves lr/ceiling/
+# cadence by param_path; entry defaults must NOT override).
+if hp.get("max_steps"):
+    cmd += ["--max-steps", str(hp["max_steps"])]
+if hp.get("lr"):
+    cmd += ["--lr", str(hp["lr"])]
+if hp.get("eval_steps"):
+    cmd += ["--eval-steps", str(hp["eval_steps"])]
+if hp.get("save_steps"):
+    cmd += ["--save-steps", str(hp["save_steps"])]
+# F18: PLE on CPU everywhere; --no-ple-on-cpu removed.
 if hp.get("replay_corpus"):
     cmd += ["--replay-corpus",
             os.path.join("/opt/ml/input/data/training", str(hp["replay_corpus"]))]
@@ -150,6 +155,8 @@ if hp.get("merge_done_marker"):
 if hp.get("pre_cutoff_ids"):
     cmd += ["--pre-cutoff-ids",
             os.path.join("/opt/ml/input/data/training", str(hp["pre_cutoff_ids"]))]
+if hp.get("audited_selection_hash"):
+    cmd += ["--audited-selection-hash", str(hp["audited_selection_hash"])]
 if hp.get("target_tokens_per_step"):
     cmd += ["--target-tokens-per-step", str(hp["target_tokens_per_step"])]
 if str(hp.get("packing", "")).lower() == "true":

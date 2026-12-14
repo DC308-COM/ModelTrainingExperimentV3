@@ -149,3 +149,14 @@ def judge_prompt(item, response):
     return (f"Extract vuln-specific fields from the RESPONSE about {item.get('id')}.\n"
             f"EXPECTED: {item.get('expected')}\nRESPONSE: {response}\n"
             f"Return JSON {{product,version,vuln_class,fix_version,cwe}} (null if absent).")
+
+
+def selection_hash(texts):
+    """Canonical order-independent hash of the selected train+replay texts
+    (sorted-text sha256). The frozen audit binds to this; the trainer aborts at
+    startup if the loaded selection's hash != the audited hash (hard gate)."""
+    import hashlib
+    h = hashlib.sha256()
+    for t in sorted(texts):
+        h.update(t.encode("utf-8")); h.update(b"\n")
+    return h.hexdigest()

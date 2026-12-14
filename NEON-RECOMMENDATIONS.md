@@ -100,3 +100,19 @@ Your current recipe uses standard Kaiming/zero LoRA (`alpha=2r`, `dropout=0.05`,
 2. **Fix `scripts/v3_subset.py`:** Stream/reservoir-sample without loading 60 GB into RAM, enforce `MERGE_QWEN4_DONE`, filter `HOLD` + 90-day pre-cutoff CVEs from *both* main and replay, deduplicate replay vs. val, and swap replay to a real general-domain corpus.
 3. **Fix `scripts/v3-prep.sh`:** Make the `sm_70` kernel smoke test exit non-zero on failure, and add a 1-step FP16 forward/backward overflow check on the actual 27B model.
 4. **Run a 50–100 step pilot on pluto** comparing vanilla LoRA vs. NoRA + LoRA+ on identical `seed=42` data before committing the full 600-step run, then average the top-3 cooldown checkpoints into the final adapter.
+
+
+## 4. Citations (appended 2026-12-14 by Dix; URLs supplied by the author, verified HTTP 200 same day)
+
+- AACL 2026 PEFT stability audit: *Auditing PEFT Claims: A Stability Probe Unifying Three LoRA-Variant Fragility Patterns* (Nov 2026) — https://aclanthology.org/2026.aacl-short.32.pdf
+- NoRA: *Normalized Low-Rank Adaptation* (arXiv:2608.31036, Aug 2026) — https://arxiv.org/abs/2608.31036
+- PEFT 0.22.0 release notes (NoRA #3908, Astra #3725, PaCA #3927) — https://github.com/huggingface/peft/releases
+- LoRA-Pro: *Are Low-Rank Adapters Properly Optimized?* — https://openreview.net/forum?id=gTwRMU3lJ5
+
+Per the author's own caveat and operator rule: treat every LoRA modification as a
+hypothesis until a cheap paired pilot (seed 42, identical data, 50-100 steps)
+confirms it on OUR stack. Author concessions recorded 2026-12-14: (a) dense-27B
+full-FT unfreezes ~25B+ params (~200 GB fp32 AdamW) -> the two-arm capacity
+comparison is physically impossible on 3xV100; single modern-LoRA smoke +
+baselines on pluto, capacity question moved to Qwen4 on 4 cards; (b) frozen-suite
+never evaluated and missing selection-hash gate conceded as real misses.
