@@ -1,0 +1,8 @@
+{
+ "file": "v3_replay_general.jsonl",
+ "count": 8000,
+ "sha256": "026d4e63b23e5397198112fff5512e6288e528f915444933918002f2aa0370b2",
+ "source": "wikipedia_en_all_nopic_2026-06.zim (Kiwix 2026-06)",
+ "method": "libzim iter_efficient sequential, stride-400 article sample, seed-42 shuffle, ~1024-token sentence-boundary chunks",
+ "role": "D1 general replay (20%), replaces security combined_corpus; true general domain for forgetting guard"
+}
