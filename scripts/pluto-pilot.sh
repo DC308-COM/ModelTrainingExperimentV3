@@ -47,9 +47,12 @@ PY
 echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, ALL audited files present, Y1 disjoint, workers=0)"
 
 # T2: consume audited selection files (no re-sampling); selection_hash over them.
+# E1: r32/seq768/lr1e-4 (D2 pilot-informed; r64/seq1024 OOM recorded in rank_deviation).
+# Non-paged AdamW8bit (sm70 paging fix); tokens/step 768*1*3*3=6912 logged.
 COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --replay-texts $REPLAY_TEXTS \
   --general-val-corpus $GENERAL_VAL --model-path $BASE --audited-selection-hash $SEL_HASH \
-  --seq-len 1024 --batch-size 1 --grad-accum 3 --eval-steps 50 --save-steps 50 --seed 42"
+  --seq-len 768 --lora-r 32 --lr 1e-4 --batch-size 1 --grad-accum 3 \
+  --eval-steps 50 --save-steps 50 --seed 42"
 
 echo "=== N10 HERETIC BASE RE-BASELINE (before arms) ==="
 # TODO: base eval (val PPL + OOD subset + GSM8K) on the Heretic base, record baseline.
@@ -64,6 +67,17 @@ CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --m
 CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29502 \
   "$TRAIN" $COMMON --output-dir "$OUT/vanilla" --max-steps 100 --no-nora --loraplus-ratio 1.0
 
-echo "=== FULL SMOKE ~600 + cooldown (winner config) ==="
-# TODO: pick NoRA-vs-vanilla winner from paired pilot; run --max-steps 600 --cooldown.
-echo "PILOT SCRIPT READY (not launched — gated on closure 3 + audit_v2 + CJ)"
+echo "=== FULL SMOKE ~600 + cooldown-from-best + soup (winner config) ==="
+# E1/D1/D2: winner = lower general_512 PPL at BEST-general checkpoint (NoRA vs vanilla).
+# lr 1e-4 (D2), r32 seq768 non-paged AdamW8bit, ceiling 600 patience 3 general guard,
+# cooldown 0.12*horizon FROM BEST, soup of cooldown ckpts; delivery at best-general.
+# WINNER_FLAG: set --nora --loraplus-ratio 4.0 (NoRA) OR --no-nora --loraplus-ratio 1.0
+# (vanilla) per paired result. Default NoRA pending paired winner confirmation.
+WINNER_FLAGS="${WINNER_FLAGS:---nora --loraplus-ratio 4.0}"
+CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29504 \
+  "$TRAIN" $COMMON $WINNER_FLAGS --output-dir "$OUT/smoke" --max-steps 600 --cooldown \
+  --patience 3 --hourly-rate 0.0
+# Delivery: best-general checkpoint + cooldown-from-best + DeltaW soup (soup_delta_w.pt);
+# merge via scripts/merge_lora_27b.py (0-missing key contract). NEVER final-step weights
+# when the general guard regresses (D1).
+echo "FULL SMOKE launched (gated: closure 14 clean-27B + paired winner + merge-verify + N10 seq768 re-baseline)"

@@ -912,11 +912,16 @@ def load_frozen_eval(path, expected_sha256=None):
     kept, bad = [], []
     for it in items:
         suite = str(it.get("suite") or it.get("type") or "").lower()
-        if suite in ("time_holdout", "time-holdout", "temporal"):
+        # E5: match ACTUAL suite values time_holdout_post / time_holdout_pre (startswith),
+        # not just bare "time_holdout". Post items MUST be post-cutoff; PRE items are the
+        # in-window control (kept, tagged) — do NOT drop them.
+        if suite.startswith("time_holdout") or suite in ("time-holdout", "temporal"):
             date = str(it.get("published") or it.get("date") or it.get("published_date") or "")
-            if not date or date[:10] <= CORPUS_CUTOFF:
+            is_post = suite.endswith("post") or suite in ("time_holdout", "time-holdout", "temporal")
+            if is_post and (not date or date[:10] <= CORPUS_CUTOFF):
                 bad.append((it.get("id"), date))
                 continue
+            it["_cutoff_gate"] = "post" if (date and date[:10] > CORPUS_CUTOFF) else "pre"
         kept.append(it)
     if bad:
         rprint("FROZEN_EVAL dropped %d time-holdout items not post-%s: %s"
@@ -1228,13 +1233,22 @@ class RouterLoadHook:
 
     def attach(self, model):
         import torch
+        def _find_idx(obj):
+            if isinstance(obj, dict):
+                return obj.get("top_k_index")
+            if hasattr(obj, "top_k_index"):
+                return obj.top_k_index
+            return None
         def mk(name):
             def hook(mod, args, output):
-                idx = None
-                if isinstance(output, dict):
-                    idx = output.get("top_k_index")
-                elif hasattr(output, "top_k_index"):
-                    idx = output.top_k_index
+                # E6: top_k_index may be in OUTPUT or INPUT (args) on 5.27.1 — check
+                # both (gate-time confirm location; silent-fail if neither).
+                idx = _find_idx(output)
+                if idx is None:
+                    for a in args:
+                        idx = _find_idx(a)
+                        if idx is not None:
+                            break
                 if idx is not None:
                     bc = torch.bincount(idx.reshape(-1), minlength=self.num_experts)
                     self.counts[name] = self.counts.get(name, 0) + bc.cpu()
@@ -1249,6 +1263,14 @@ class RouterLoadHook:
 
     def load_cv(self):
         import torch
+        # E6: fail-CLOSED — if Experts modules are hooked but NO routing counts were
+        # captured after an eval forward, the hook silently failed (top_k_index not
+        # found in input/output). Abort rather than report a bogus empty CV.
+        if self._handles and not self.counts:
+            raise RuntimeError("E6 ROUTER_HOOK SILENT FAIL: %d Experts modules hooked but "
+                               "0 routing counts captured — top_k_index not in input/output "
+                               "on this transformers version; confirm location at gate"
+                               % len(self._handles))
         cvs = []
         total = 0
         for name, c in self.counts.items():
@@ -2538,7 +2560,9 @@ def main():
         cooldown_ckpts = []
         for ck in all_ckpts:
             step = int(ck.rsplit("-", 1)[1])
-            ph = "cooldown" if step > cooldown_start else "stable"
+            # E3: cooldown phase BOUNDED [cooldown_start, cooldown_start+num_decay];
+            # soup strictly inside (stable-tail AND post-cooldown excluded).
+            ph = "cooldown" if cooldown_start < step <= cooldown_start + num_decay else "stable"
             with open(os.path.join(ck, "phase.json"), "w") as f:
                 json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
             if ph == "cooldown":

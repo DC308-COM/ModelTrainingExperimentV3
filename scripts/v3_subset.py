@@ -75,8 +75,10 @@ if args.val_corpus and os.path.exists(args.val_corpus):
     print("VAL_CORPUS handoff:", len(val))
 
 # replay reservoir from Wikipedia, DEDUP vs train/val text (sha1).
+# E4: apply holdout + pre-cutoff filter (passes) to replay too — Wikipedia is a no-op
+# by construction but raw security replay sources must be filtered (parity 35B).
 seen = {hashlib.sha1(o["text"].encode()).hexdigest() for o in train + val}
-rep_pool, n_rep = reservoir(args.replay, args.replay_n * 3, args.seed)  # oversample for dedup
+rep_pool, n_rep = reservoir(args.replay, args.replay_n * 3, args.seed, filt=passes)  # oversample for dedup
 rep, dropped_dup = [], 0
 for o in rep_pool:
     h = hashlib.sha1(o["text"].encode()).hexdigest()

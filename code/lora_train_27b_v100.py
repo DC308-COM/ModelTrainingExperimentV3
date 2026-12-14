@@ -336,6 +336,13 @@ def main():
                                    "hard abort (no silent skip); pass --no-replay to disable" % args.replay_corpus)
             n_rep = int(math.ceil(args.max_samples * args.replay_fraction))
             rds = load_dataset("json", data_files=args.replay_corpus, split="train")
+            # E4: RAW replay path MUST apply holdout + pre-cutoff filters (parity 35B;
+            # audited --train-texts path is pre-filtered). Wikipedia replay is a no-op
+            # by construction but filter anyway for raw security replay sources.
+            if hold_src:
+                rds, _ = _shared.filter_holdout(rds, hold_src, t2s, "replay", abort_on_zero=False)
+            if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids):
+                rds, _ = _shared.filter_pre_cutoff_ids(rds, set(json.load(open(args.pre_cutoff_ids))), "replay")
             # Y8: dedup replay vs train_main+val (sha1), R11 parity with the 35B
             # trainer + audit_v2 (raw-concat path). Audited --train-texts path trusts
             # the audit + asserts selection_hash instead (no re-sampling).
@@ -517,7 +524,9 @@ def main():
         cooldown_ckpts = []
         for ck in all_ckpts:
             step = int(ck.rsplit("-", 1)[1])
-            ph = "cooldown" if step > cooldown_start else "stable"
+            # E3: cooldown phase BOUNDED [cooldown_start, cooldown_start+num_decay];
+            # soup strictly inside (stable-tail AND post-cooldown excluded).
+            ph = "cooldown" if cooldown_start < step <= cooldown_start + num_decay else "stable"
             with open(os.path.join(ck, "phase.json"), "w") as f:
                 json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
             if ph == "cooldown":

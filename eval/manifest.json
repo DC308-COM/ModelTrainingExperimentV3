@@ -737,7 +737,8 @@
   "steps_600_hours": 3.1,
   "hard_stops": "no NaN/Inf; VRAM 26.74<30; hash bound; disjoint ok",
   "kernel_note": "causal_conv1d reference fallback (conv1d kernel, sm70, correct-but-slower) \u2014 NOT the packed fla pure-torch hard-stop; pilot unpacked seq1024",
-  "env": "HF_HUB_OFFLINE=1 cached kernels; warmup_steps + current_gradient_accumulation_steps fixes (batch 12/13)"
+  "env": "HF_HUB_OFFLINE=1 cached kernels; warmup_steps + current_gradient_accumulation_steps fixes (batch 12/13)",
+  "config_note": "E1 RECONCILE: this PASS was r64/seq1024 (PRE-reduction); r64/seq1024 later OOM'd with non-paged AdamW8bit. Current mandated config r32/seq768/lr1e-4 (see rank_deviation + lr_deviation). tok/s 496 + vram 26.74GiB were the r64/seq1024 PAGED-optimizer gate (optimizer.step not exercised then); not the delivery config."
  },
  "rank_deviation": {
   "accepted_by": "coordinator Dix (closure 10 delegation)",

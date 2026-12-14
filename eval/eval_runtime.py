@@ -111,7 +111,10 @@ def field_recall(pred_fields, expected):
 
 
 # --- batch generation (left padding, per-component max_new_tokens, stop strings) ---
-def batch_generate(model, tok, prompts, kind, device=None):
+EVAL_BATCH_SIZE = 8  # E2: bounded eval generation batch (unbounded -> OOM on suite runs)
+
+
+def batch_generate(model, tok, prompts, kind, device=None, eval_batch_size=EVAL_BATCH_SIZE):
     import torch
     prev_side = tok.padding_side
     tok.padding_side = "left"
@@ -120,21 +123,27 @@ def batch_generate(model, tok, prompts, kind, device=None):
     # R6: generation in eval() mode (dropout off, deterministic); restore after.
     was_training = model.training
     model.eval()
-    enc = tok(prompts, return_tensors="pt", padding=True, truncation=True,
-              max_length=2048).to(device or next(model.parameters()).device)
     gen_kwargs = dict(max_new_tokens=MAX_NEW_TOKENS.get(kind, 512), do_sample=False,
                       pad_token_id=tok.pad_token_id)
     stops = STOP_STRINGS.get(kind)
     if stops:
         from transformers import StopStringCriteria
         gen_kwargs["stopping_criteria"] = [StopStringCriteria(tok, stops)]
-    with torch.no_grad():
-        out = model.generate(**enc, **gen_kwargs)
+    dev = device or next(model.parameters()).device
+    results = []
+    # E2: chunk prompts into bounded eval batches (per-kind max_new_tokens already set).
+    for i in range(0, len(prompts), eval_batch_size):
+        chunk = prompts[i:i + eval_batch_size]
+        enc = tok(chunk, return_tensors="pt", padding=True, truncation=True,
+                  max_length=2048).to(dev)
+        with torch.no_grad():
+            out = model.generate(**enc, **gen_kwargs)
+        new = out[:, enc["input_ids"].shape[1]:]
+        results.extend(tok.batch_decode(new, skip_special_tokens=True))
     tok.padding_side = prev_side
     if was_training:
         model.train()
-    new = out[:, enc["input_ids"].shape[1]:]
-    return tok.batch_decode(new, skip_special_tokens=True)
+    return results
 
 
 def score_exact_components(model, tok, suite, device=None, component_kinds=None):
