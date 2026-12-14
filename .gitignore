@@ -38,3 +38,6 @@ venv/
 
 # === Eval outputs — public GSM8K test items + model generations, NOT training corpus ===
 !results/gsm8k_v620_run3_items.jsonl
+# === Frozen Qwen4 generalization eval suite — eval artifacts, NOT training corpus ===
+!eval/*.jsonl
+!eval/public_ood/*.jsonl
