@@ -211,3 +211,38 @@ if __name__ == "__main__":
     assert exact_match("A", "A", "mcq") and not exact_match("B", "A", "mcq")
     assert field_recall({"cwe": "CWE-79", "product": "Foo"}, {"cwe": "CWE-79", "product": "Foo", "version": None}) == 1.0
     print("F3 PARSER TESTS PASSED (gsm8k/math/mcq/vuln-fields/exact_match/field_recall, 5 synthetic each)")
+
+
+def paraphrase_preflight(eval_items, train_texts, model_name="sentence-transformers/all-MiniLM-L6-v2",
+                         drop=0.9, quarantine=0.85):
+    """OFFLINE embedding-NN paraphrase guard (independent of trained base). Encode
+    train texts once, L2-normalize, IndexFlatIP; eval item top-1 cosine >=drop drop,
+    [quarantine,drop) quarantine, <quarantine keep. Returns (kept, quar, dropped, stats).
+    Truncation to model window recorded in stats."""
+    import numpy as np
+    import faiss
+    from sentence_transformers import SentenceTransformer
+    enc = SentenceTransformer(model_name)
+    window = enc.max_seq_length
+    tr = enc.encode(train_texts, normalize_embeddings=True, batch_size=256,
+                    show_progress_bar=False, convert_to_numpy=True)
+    index = faiss.IndexFlatIP(tr.shape[1])
+    index.add(np.asarray(tr, dtype="float32"))
+    kept, quar, dropped, scores = [], [], [], []
+    for it in eval_items:
+        txt = it.get("text") or it.get("question") or it.get("input") or ""
+        q = enc.encode([txt], normalize_embeddings=True, convert_to_numpy=True)
+        d, i = index.search(np.asarray(q, dtype="float32"), 1)
+        sc, row = float(d[0][0]), int(i[0][0])
+        scores.append(sc)
+        rec = dict(it, _paraphrase_cos=round(sc, 4), _matched_row=row)
+        if sc >= drop:
+            rec["_paraphrase"] = "drop"; dropped.append(rec)
+        elif sc >= quarantine:
+            rec["_paraphrase"] = "quarantine"; quar.append(rec)
+        else:
+            rec["_paraphrase"] = "keep"; kept.append(rec)
+    stats = {"model": model_name, "window_truncation": window, "checked": len(eval_items),
+             "kept": len(kept), "quarantined": len(quar), "dropped": len(dropped),
+             "cos_dist": {"min": round(min(scores), 4), "max": round(max(scores), 4)} if scores else {}}
+    return kept, quar, dropped, stats

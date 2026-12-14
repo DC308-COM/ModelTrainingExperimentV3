@@ -9,7 +9,11 @@ import json, random, hashlib, os, re, argparse
 ap = argparse.ArgumentParser()
 ap.add_argument("--src", default="/NAS/Dropbox/Training Corpora/Qwen4-35B-2026-12-13/combined_qwen4_corpus.jsonl")
 ap.add_argument("--replay", default=os.path.expanduser("~/corpus-work/v3_replay_general.jsonl"))
-ap.add_argument("--pre-cutoff-ids", default=None)
+_default_ids = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "eval", "pre_cutoff_window_ids.json")
+ap.add_argument("--pre-cutoff-ids", default=_default_ids,
+                help="S2: defaults to repo eval/pre_cutoff_window_ids.json (hard-abort if missing)")
+ap.add_argument("--no-pre-cutoff", dest="pre_cutoff_ids", action="store_const", const=None)
 ap.add_argument("--val-corpus", default=None)
 ap.add_argument("--out", default=os.path.expanduser("~/corpus-work/v3-subset"))
 ap.add_argument("--train-n", type=int, default=40000)

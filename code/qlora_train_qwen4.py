@@ -56,7 +56,8 @@ D10 — EVAL ARCHITECTURE (CJ challenged generalization proof):
     not generalization (separate suite).
   Synthesis generation itself is later (teacher endpoint); this file wires
   --holdout-shelves filtering + --frozen-eval load/verify + decontam now.
-  * HOST-RAM PREFLIGHT: abort before load if MemAvailable < 76.3 GiB
+  * HOST-RAM PREFLIGHT: abort before load if MemAvailable < 113 GiB (rank0 bf16
+    whole-model load + fp32 trainable upcast + margin; non-rank0 meta-init skips)
     (PLE 128-shard concat hazard, transformers#51981). pluto today (~18 GiB
     available) must free RAM first — expected abort, not a bug.
 
@@ -361,14 +362,33 @@ def soup_delta_w(checkpoint_dirs, lora=True):
     file is required. NEVER average A/B files separately."""
     import torch
     from safetensors.torch import load_file
+
+    def _strip(k):
+        # S4: strip wrapper prefixes (multi-rank FULL_STATE_DICT / pruned FQNs).
+        for pref in ("._checkpoint_wrapped_module.", "_checkpoint_wrapped_module.",
+                     "._fsdp_wrapped_module.", "_fsdp_wrapped_module."):
+            k = k.replace(pref, "." if pref.startswith(".") else "")
+        return k
+
+    def _load(d):
+        # S4: prefer adapter_model.safetensors (LoRA), fall back to pruned
+        # trainable_only.safetensors (multi-rank); strip wrapper prefixes.
+        for fn in ("adapter_model.safetensors", "trainable_only.safetensors"):
+            p = os.path.join(d, fn)
+            if os.path.exists(p):
+                return {_strip(k): v for k, v in load_file(p).items()}
+        raise FileNotFoundError("no adapter/trainable artifact in %s" % d)
+
     if not lora:
-        sds = [load_file(os.path.join(d, "trainable_only.safetensors")) for d in checkpoint_dirs]
+        # S4: full_ft soup WIRED — average trainable weights across cooldown ckpts
+        # (linear, no bilinear issue). Used for Run A full_ft delivery.
+        sds = [_load(d) for d in checkpoint_dirs]
         keys = sds[0].keys()
         return {k: sum(sd[k].float() for sd in sds) / len(sds) for k in keys}
     # LoRA: pair lora_A/lora_B by base module, compute (alpha/r)*B@A, average DeltaW.
     delta_sum, count = {}, {}
     for d in checkpoint_dirs:
-        sd = load_file(os.path.join(d, "adapter_model.safetensors"))
+        sd = _load(d)
         # R7: LoRA effective update is (alpha/r)*B@A — omitting the scaling
         # under-applies the adapter by alpha/r (=2 for alpha=2r) at merge.
         scaling = 2.0
@@ -643,14 +663,14 @@ def filter_pre_cutoff_ids(ds, id_set, label):
     remove a few non-window CVEs — acceptable (over-exclusion beats leakage).
     Pub dates come from NVD (the shelf text has none); id_set is the fetched
     window ID list. Returns (filtered_ds, excluded_count)."""
-    if not id_set or "source" not in ds.column_names:
+    # S2: NO source-column guard — text scan runs regardless of whether a source
+    # column exists (Cerebex ND-8 + SHODAN); None-source rows must not bypass.
+    if not id_set:
         return ds, 0
     cve_re = re.compile(r"CVE-\d{4}-\d+")
     before = len(ds)
 
     def keep(ex):
-        # F11 residual: scan TEXT for window CVE IDs regardless of source — the
-        # 142k None-source rows must not bypass the filter.
         return not any(c in id_set for c in cve_re.findall(ex.get("text", "")))
 
     filtered = ds.filter(keep)
@@ -1209,8 +1229,18 @@ class WSDTrainer:
                 full_state_dict=True, broadcast_from_rank0=True, cpu_offload=True, strict=False))
             self._load_optimizer_and_scheduler(resume_from_checkpoint)
             self._load_rng_state(resume_from_checkpoint)
+            if getattr(self, "_cooldown_mode", False):
+                # S3: resume restored the PRE-cooldown scheduler (conflicts with
+                # the forced cooldown horizon). REBUILD with cooldown horizon
+                # (create_scheduler uses wsd_steps=num_decay); optimizer momentum
+                # kept, scheduler fresh so LR actually anneals to min_lr.
+                self.lr_scheduler = self.create_scheduler(
+                    num_training_steps=self.args.max_steps, optimizer=self.optimizer)
         else:
             super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+            if getattr(self, "_cooldown_mode", False):
+                self.lr_scheduler = self.create_scheduler(
+                    num_training_steps=self.args.max_steps, optimizer=self.optimizer)
 
 
 class FrozenSuiteEvalCallback(TrainerCallback):
@@ -1424,10 +1454,16 @@ def main():
     ap.add_argument("--merge-done-marker", default=None,
                     help="Path to MERGE_QWEN4_DONE sentinel. Training/holdout/decontam "
                          "ABORT until it exists (codex fix 6). Default: sibling of corpus.")
-    ap.add_argument("--pre-cutoff-ids", default=None,
+    # S2: DEFAULT to repo eval/pre_cutoff_window_ids.json (hard-abort if missing);
+    # absent flag no longer silently disables exclusion. --no-pre-cutoff opts out.
+    _default_ids = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "eval", "pre_cutoff_window_ids.json")
+    ap.add_argument("--pre-cutoff-ids", default=_default_ids,
                     help="JSON list of CVE IDs in the 90-day PRE-cutoff window "
-                         "(2026-09-01..cutoff) to EXCLUDE from training (roundtable "
-                         "time-holdout). Fetched from NVD pub dates.")
+                         "(2026-09-01..cutoff) to EXCLUDE from training. Defaults to "
+                         "repo eval/pre_cutoff_window_ids.json (hard-abort if missing).")
+    ap.add_argument("--no-pre-cutoff", dest="pre_cutoff_ids", action="store_const", const=None,
+                    help="S2: explicitly disable pre-cutoff exclusion")
     ap.add_argument("--audited-selection-hash", default=None,
                     help="HARD GATE: canonical selection_hash (sorted-text sha256) of "
                          "the audited train+replay selection. Trainer aborts at startup "
@@ -1680,9 +1716,23 @@ def main():
         # F11: pre-cutoff window filter applies to REPLAY too (no leakage).
         if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids):
             rds, _ = filter_pre_cutoff_ids(rds, set(json.load(open(args.pre_cutoff_ids))), "replay")
-        if len(rds) < n_replay:
-            raise RuntimeError("replay corpus only %d rows, need %d" % (len(rds), n_replay))
-        train_ds = concatenate_datasets([train_main, rds.select(range(n_replay))])
+        # R11: dedup replay vs train_main+val (sha1), matching v3_subset + audit_v2
+        # so selection_hash binds consistently. Take first n_replay NON-duplicate
+        # rows in replay order (identical to the audit extraction).
+        import hashlib
+        _seen = {hashlib.sha1(t.encode()).hexdigest() for t in train_main["text"]}
+        _seen.update(hashlib.sha1(t.encode()).hexdigest() for t in val_ds["text"])
+        rep_idx = []
+        for i, t in enumerate(rds["text"]):
+            if len(rep_idx) >= n_replay:
+                break
+            h = hashlib.sha1(t.encode()).hexdigest()
+            if h in _seen:
+                continue
+            _seen.add(h); rep_idx.append(i)
+        if len(rep_idx) < n_replay:
+            raise RuntimeError("replay corpus only %d non-dup rows, need %d" % (len(rep_idx), n_replay))
+        train_ds = concatenate_datasets([train_main, rds.select(rep_idx)])
         train_ds = train_ds.shuffle(seed=args.seed)  # interleave, not tail
     else:
         train_ds = train_main
@@ -1810,7 +1860,7 @@ def main():
     # WSDTrainer mixin: create_scheduler WSD (F8) + pruned full-FT resume override.
     # wsd_steps clamped to eff_max_steps (WSD knobs); cooldown overrides per-instance.
     class _QwenTrainer(WSDTrainer, SFTTrainer):
-        wsd_steps = wsd_steps
+        pass
     trainer = _QwenTrainer(
         model=model,
         args=sft,
@@ -1819,6 +1869,7 @@ def main():
         processing_class=tok,
         **({"peft_config": lora} if (param_path == "lora" and not (use_fsdp and multi)) else {}),
     )
+    trainer.wsd_steps = wsd_steps  # S5: per-instance (not class-definition closure)
 
     # F15: broadcast rank0 full weights into the FSDP2 shards (accelerate skips
     # this on pre-wrapped roots). Re-apply PLE CPU afterwards — the broadcast puts
@@ -1997,8 +2048,10 @@ def main():
         trainer.args.warmup_ratio = 0.0  # cooldown: no warmup, decay immediately
         trainer.wsd_steps = num_decay    # horizon = cooldown_steps (instance override)
         trainer.lr_scheduler = None      # force rebuild for cooldown horizon
+        trainer._cooldown_mode = True    # S3: rebuild scheduler after resume-from-best
         if best:
             trainer.train(resume_from_checkpoint=best)
+        trainer._cooldown_mode = False
         cooldown_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
              if d.startswith("checkpoint-")),
@@ -2032,7 +2085,13 @@ def main():
         # Full-FT delivery = TRAINED MODULE WEIGHTS ONLY (mergeable into frozen
         # base), NOT the 113 GB full model. F5/F6: full_tensor gather COLLECTIVE
         # (all ranks call); rank0 saves + barrier. Per-ckpt prune: TrainableOnlySave.
-        sd = trainable_state_dict(trainer.model)
+        # S4: soup WIRED — average trainable weights across top cooldown ckpts
+        # (pruned trainable_only.safetensors) when cooldown ran; else best model.
+        if cooldown_ckpts:
+            sd = soup_delta_w(cooldown_ckpts, lora=False)
+            rprint("FULL_FT SOUP averaged %d cooldown ckpts" % len(cooldown_ckpts))
+        else:
+            sd = trainable_state_dict(trainer.model)
         if RANK == 0:
             torch.save(sd, os.path.join(args.final_dir, "trainable_weights.pt"))
             rprint("FULL_FT delivery: %d trainable tensors → %s/trainable_weights.pt"

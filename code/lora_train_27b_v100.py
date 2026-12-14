@@ -139,6 +139,14 @@ class LoRAPlusWSDTrainer(SFTTrainer):
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        # S3: after resume-from-best for cooldown, rebuild scheduler with the
+        # cooldown horizon (discard restored pre-cooldown scheduler).
+        super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+        if getattr(self, "_cooldown_mode", False):
+            self.lr_scheduler = self.create_scheduler(
+                num_training_steps=self.args.max_steps, optimizer=self.optimizer)
+
 
 def main():
     ap = argparse.ArgumentParser(description="27B LoRA CPT on 3x V100 (NF4 fp16 DDP, NoRA+LoRA+)")
@@ -167,7 +175,11 @@ def main():
     # ND-6: D10 gates (shared with the 35B trainer) — v3 smoke must be scientifically
     # valid next to 35B claims (merge gate / holdout / pre-cutoff / selection hash).
     ap.add_argument("--holdout-shelves", default="satellite_corpus,digest2600")
-    ap.add_argument("--pre-cutoff-ids", default=None)
+    _default_ids = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "eval", "pre_cutoff_window_ids.json")
+    ap.add_argument("--pre-cutoff-ids", default=_default_ids,
+                    help="S2: defaults to repo eval/pre_cutoff_window_ids.json (hard-abort if missing)")
+    ap.add_argument("--no-pre-cutoff", dest="pre_cutoff_ids", action="store_const", const=None)
     ap.add_argument("--merge-done-marker", default=None)
     ap.add_argument("--audited-selection-hash", default=None)
     ap.add_argument("--shelf-weights", default=None)
@@ -175,6 +187,9 @@ def main():
     ap.add_argument("--replay-fraction", type=float, default=0.2)
     ap.add_argument("--no-replay", dest="replay_fraction", action="store_const", const=0.0,
                     help="R5: explicitly disable replay (else missing replay file hard-aborts)")
+    ap.add_argument("--cooldown", action="store_true", default=True,
+                    help="S1: cooldown continuation on early stop (resume best + decay to min_lr)")
+    ap.add_argument("--no-cooldown", dest="cooldown", action="store_false")
     ap.add_argument("--general-val-corpus", default=None)
     ap.add_argument("--gsm8k-val", default=None)
     ap.add_argument("--frozen-suite-dir", default=None)
@@ -335,8 +350,38 @@ def main():
         return
 
     trainer.train()
+
+    # S1: cooldown continuation (port of 35B) — early stop exits at peak LR;
+    # resume best + short WSD decay to min_lr; soup from cooldown ckpts.
+    cooldown_ckpts = []
+    if trainer.state.global_step < args.max_steps and args.cooldown:
+        num_decay = max(1, int(0.12 * args.max_steps))
+        best = trainer.state.best_model_checkpoint
+        rprint("COOLDOWN early stop %d/%d; resume best %s, decay %d steps to min_lr"
+               % (trainer.state.global_step, args.max_steps, best, num_decay))
+        trainer.args.max_steps = trainer.state.global_step + num_decay
+        trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
+                                            "min_lr_ratio": 0.1, "decay_type": "cosine"}
+        trainer.args.warmup_ratio = 0.0
+        trainer.wsd_steps = num_decay
+        trainer.lr_scheduler = None
+        trainer._cooldown_mode = True
+        if best:
+            trainer.train(resume_from_checkpoint=best)
+        trainer._cooldown_mode = False
+        cooldown_ckpts = sorted(
+            (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
+             if d.startswith("checkpoint-")),
+            key=lambda p: int(p.rsplit("-", 1)[1]))[-3:]
+
     trainer.save_model(args.output_dir)
     tok.save_pretrained(args.output_dir)
+    # S1: DeltaW soup (shared helper, alpha/r scaling, soup-before-cleanup ordering).
+    if cooldown_ckpts:
+        dw = _shared.soup_delta_w(cooldown_ckpts, lora=True)
+        if RANK == 0:
+            torch.save(dw, os.path.join(args.output_dir, "soup_delta_w.pt"))
+            rprint("SOUP averaged DeltaW across %d cooldown ckpts → soup_delta_w.pt" % len(cooldown_ckpts))
     rprint("LORA_27B_V100 DONE steps=%d best=%s time=%.1fs"
            % (trainer.state.global_step, trainer.state.best_model_checkpoint, time.time() - t0))
 
