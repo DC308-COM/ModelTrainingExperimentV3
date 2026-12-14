@@ -151,6 +151,10 @@ class LoRAPlusWSDTrainer(SFTTrainer):
 def main():
     ap = argparse.ArgumentParser(description="27B LoRA CPT on 3x V100 (NF4 fp16 DDP, NoRA+LoRA+)")
     ap.add_argument("--corpus", required=True)
+    ap.add_argument("--train-texts", default=None, help="T2: audited train texts JSONL (main+replay)")
+    ap.add_argument("--val-texts", default=None, help="T2: audited val texts JSONL")
+    ap.add_argument("--replay-texts", default=None, help="T2: audited replay texts (provenance)")
+    ap.add_argument("--corpus-prefiltered", action="store_true", help="T1: --corpus pre-filtered; skip holdout abort")
     ap.add_argument("--val-corpus", default=None)
     ap.add_argument("--model-path", default=os.path.expanduser("~/models/v3-base"))
     ap.add_argument("--output-dir", default=os.path.expanduser("~/corpus-work/v3-lora-out"))
@@ -252,33 +256,40 @@ def main():
 
     # ND-6: D10 gates shared with the 35B trainer.
     _shared.assert_merge_complete(args.corpus, args.merge_done_marker)
-    ds = load_dataset("json", data_files=args.corpus, split="train")
-    hold_src, t2s = (_shared.resolve_holdout_sources(args.holdout_shelves)
-                     if args.holdout_shelves else (set(), {}))
-    if hold_src:
-        ds, _ = _shared.filter_holdout(ds, hold_src, t2s, "main", abort_on_zero=True)
-    if args.pre_cutoff_ids:
-        if not os.path.exists(args.pre_cutoff_ids):
-            raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but missing: %s" % args.pre_cutoff_ids)
-        ds, _ = _shared.filter_pre_cutoff_ids(ds, set(json.load(open(args.pre_cutoff_ids))), "main")
-    # uniform val carve BEFORE weighted training sampling (NEON c)
-    ds_shuf = ds.shuffle(seed=args.seed)
-    val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
-    train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
-    weights = json.loads(args.shelf_weights) if args.shelf_weights else _shared.SHELF_WEIGHTS_D1
-    train_main = _shared.weighted_sample(train_pool, args.max_samples, args.seed, weights)
-    if args.replay_fraction > 0:
-        # R5: missing replay file HARD aborts (never silent skip); --no-replay disables.
-        if not args.replay_corpus or not os.path.exists(args.replay_corpus):
-            raise RuntimeError("R5: replay_fraction>0 but --replay-corpus missing (%r) — "
-                               "hard abort (no silent skip); pass --no-replay to disable" % args.replay_corpus)
-        n_rep = int(math.ceil(args.max_samples * args.replay_fraction))
-        rds = load_dataset("json", data_files=args.replay_corpus, split="train")
-        train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
+    # T2: CONSUME audited selection FILES (no re-sampling); T1 pre-filtered skip.
+    if args.train_texts:
+        train_ds = load_dataset("json", data_files=args.train_texts, split="train")
+        val_ds = (load_dataset("json", data_files=args.val_texts, split="train")
+                  if args.val_texts else train_ds.select(range(min(args.val_samples, len(train_ds)))))
+        rprint("T2 CONSUME audited selection train=%d val=%d" % (len(train_ds), len(val_ds)))
     else:
-        train_ds = train_main
-    if args.val_corpus and os.path.exists(args.val_corpus):
-        val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
+        ds = load_dataset("json", data_files=args.corpus, split="train")
+        hold_src, t2s = (_shared.resolve_holdout_sources(args.holdout_shelves)
+                         if args.holdout_shelves else (set(), {}))
+        if hold_src:
+            ds, _ = _shared.filter_holdout(ds, hold_src, t2s, "main", abort_on_zero=not args.corpus_prefiltered)
+        if args.pre_cutoff_ids:
+            if not os.path.exists(args.pre_cutoff_ids):
+                raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but missing: %s" % args.pre_cutoff_ids)
+            ds, _ = _shared.filter_pre_cutoff_ids(ds, set(json.load(open(args.pre_cutoff_ids))), "main")
+        # uniform val carve BEFORE weighted training sampling (NEON c)
+        ds_shuf = ds.shuffle(seed=args.seed)
+        val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+        train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+        weights = json.loads(args.shelf_weights) if args.shelf_weights else _shared.SHELF_WEIGHTS_D1
+        train_main = _shared.weighted_sample(train_pool, args.max_samples, args.seed, weights)
+        if args.replay_fraction > 0:
+            # R5: missing replay file HARD aborts (never silent skip); --no-replay disables.
+            if not args.replay_corpus or not os.path.exists(args.replay_corpus):
+                raise RuntimeError("R5: replay_fraction>0 but --replay-corpus missing (%r) — "
+                                   "hard abort (no silent skip); pass --no-replay to disable" % args.replay_corpus)
+            n_rep = int(math.ceil(args.max_samples * args.replay_fraction))
+            rds = load_dataset("json", data_files=args.replay_corpus, split="train")
+            train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
+        else:
+            train_ds = train_main
+        if args.val_corpus and os.path.exists(args.val_corpus):
+            val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
     _shared.assert_selection_hash(train_ds["text"], args.audited_selection_hash,
                                   allow_missing=args.time_step)
     # General guard: held-out Wikipedia 512 (true general domain), dict eval key.
@@ -366,13 +377,24 @@ def main():
         trainer.wsd_steps = num_decay
         trainer.lr_scheduler = None
         trainer._cooldown_mode = True
+        cooldown_start = trainer.state.global_step  # T3: phase boundary
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
-        cooldown_ckpts = sorted(
+        # T3: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag phase.
+        all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
              if d.startswith("checkpoint-")),
-            key=lambda p: int(p.rsplit("-", 1)[1]))[-3:]
+            key=lambda p: int(p.rsplit("-", 1)[1]))
+        cooldown_ckpts = []
+        for ck in all_ckpts:
+            step = int(ck.rsplit("-", 1)[1])
+            ph = "cooldown" if step > cooldown_start else "stable"
+            with open(os.path.join(ck, "phase.json"), "w") as f:
+                json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
+            if ph == "cooldown":
+                cooldown_ckpts.append(ck)
+        cooldown_ckpts = cooldown_ckpts[-3:]
 
     trainer.save_model(args.output_dir)
     tok.save_pretrained(args.output_dir)

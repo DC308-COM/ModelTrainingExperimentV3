@@ -146,7 +146,8 @@ EXPERT_PARAM_TARGETS = (
 EXPECTED_WRAP_CLS = "Qwen4MoeTextDecoderLayer"
 RAM_PREFLIGHT_GIB = 113.0  # NEW-3: rank0 bf16 whole-model load (~113GiB) + fp32
                            # trainable upcast + margin (was 76.3 PLE-concat only).
-                           # non-rank0 skip (meta-init, no weight load).
+PLE_RECEIVE_GIB = 40.0     # T6: non-rank0 HOST budget to receive the PLE CPU
+                           # broadcast (~38 GiB table) + buffers + margin.
 
 # Decision A: invariant is TOKENS per optimizer step (v2-equivalent), not
 # sequence counts. seq/batch/accum resolved to hit this across rank counts.
@@ -214,20 +215,29 @@ def host_ram_gib():
 
 def ram_preflight():
     """Codex: abort BEFORE load if host RAM can't survive the PLE concat peak.
-    NEON (b): only rank0 loads weights when use_fsdp+multi (others meta-init), so
-    the full-load RAM requirement applies to rank0 only."""
-    if WORLD > 1 and RANK != 0:
-        rprint("RAM_PREFLIGHT rank%d skipped (meta-init, no weight load)" % RANK)
-        return
+    NEON (b): only rank0 loads weights when use_fsdp+multi (others meta-init).
+    T6: non-rank0 still needs HOST RAM to RECEIVE the PLE broadcast (~38 GiB via
+    broadcast_object_list cpu) + buffer broadcast; budget + print per-rank."""
     _, avail = host_ram_gib()
+    if WORLD > 1 and RANK != 0:
+        # T6: non-rank0 meta-init (no weight load) but receives PLE (~38 GiB) +
+        # buffers on HOST via broadcast_object_list(device=cpu).
+        need = PLE_RECEIVE_GIB
+        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%.1f GiB, PLE-receive "
+               "budget need=%.1f GiB" % (RANK, avail if avail is not None else -1, need))
+        if avail is not None and avail < need:
+            raise RuntimeError(
+                "HOST-RAM PREFLIGHT ABORT rank%d: MemAvailable %.1f GiB < %.1f GiB "
+                "needed to receive the PLE CPU broadcast (T6)." % (RANK, avail, need))
+        return
+    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%.1f GiB need=%.1f GiB"
+           % (avail if avail is not None else -1, RAM_PREFLIGHT_GIB))
     if avail is not None and avail < RAM_PREFLIGHT_GIB:
         raise RuntimeError(
             "HOST-RAM PREFLIGHT ABORT: MemAvailable %.1f GiB < %.1f GiB needed "
-            "for the PLE 128-shard concat load peak (transformers#51981). Free "
+            "for the rank0 bf16 whole-model load + fp32 trainable upcast. Free "
             "host RAM (pluto: stop strata + win11 VM) or load PLE straight to "
             "CPU before retrying." % (avail, RAM_PREFLIGHT_GIB))
-    rprint("RAM_PREFLIGHT ok MemAvailable=%.1f GiB (need %.1f)"
-           % (avail if avail is not None else -1, RAM_PREFLIGHT_GIB))
 
 
 def report_targets(model, lora_r):
@@ -1372,6 +1382,15 @@ class FrozenSuiteEvalCallback(TrainerCallback):
 def main():
     ap = argparse.ArgumentParser(description="FSDP2 LoRA Qwen4-35B-A3B security CPT")
     ap.add_argument("--corpus", default="/opt/ml/input/data/training/combined_qwen4_corpus.jsonl")
+    # T2: consume the audited selection FILES (no re-sampling); selection_hash over
+    # these exact files. train_texts already merges main+replay (audit_v2 output).
+    ap.add_argument("--train-texts", default=None, help="T2: audited train texts JSONL (main+replay)")
+    ap.add_argument("--val-texts", default=None, help="T2: audited val texts JSONL")
+    ap.add_argument("--replay-texts", default=None, help="T2: audited replay texts JSONL (provenance)")
+    # T1: raw --corpus path that is ALREADY holdout/pre-cutoff pre-filtered (e.g.
+    # v3_train.jsonl) — skip holdout re-filter (abort_on_zero=False), record sha.
+    ap.add_argument("--corpus-prefiltered", action="store_true",
+                    help="T1: --corpus is pre-filtered; skip holdout re-filter abort")
     ap.add_argument("--output-dir", default="/opt/ml/checkpoints")
     ap.add_argument("--final-dir", default="/opt/ml/model")
     ap.add_argument("--max-samples", type=int, default=40000)
@@ -1660,82 +1679,106 @@ def main():
     # -------------------------------------------------------------------------
     # DATASET — train/val split + D1 trainer-side replay mix (seed 42).
     # -------------------------------------------------------------------------
-    ds = load_dataset("json", data_files=args.corpus, split="train")
-    # D10-ii: exclude holdout shelves BEFORE the split (whole shelves unseen).
-    holdout_sources, token_to_source = (resolve_holdout_sources(args.holdout_shelves)
-                                        if args.holdout_shelves else (set(), {}))
-    holdout_counts_main, holdout_counts_replay = {}, {}
-    if holdout_sources:
-        ds, holdout_counts_main = filter_holdout(
-            ds, holdout_sources, token_to_source, "main", abort_on_zero=True)
-    # Roundtable: exclude the 90-day PRE-cutoff window from training (time-holdout).
-    pre_cutoff_excluded = 0
-    if args.pre_cutoff_ids:
-        # NEW-3: supplied-but-missing must HARD abort, not silently skip exclusion.
-        if not os.path.exists(args.pre_cutoff_ids):
-            raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing: %s "
-                               "— hard abort (silent skip would leak the window)" % args.pre_cutoff_ids)
-        _pre_ids = set(json.load(open(args.pre_cutoff_ids)))
-        ds, pre_cutoff_excluded = filter_pre_cutoff_ids(ds, _pre_ids, "main")
-    frac = args.replay_fraction
-    if frac > 0 and (not args.replay_corpus or not os.path.exists(args.replay_corpus)):
-        raise RuntimeError(
-            "D1 replay %.0f%% requires --replay-corpus (original "
-            "combined_corpus.jsonl) in the training channel; got %r. Wire the "
-            "file or pass --replay-fraction 0 explicitly." % (100 * frac, args.replay_corpus))
-    n_replay = int(math.ceil(args.max_samples * frac)) if frac > 0 else 0
-    n_main = args.max_samples - n_replay
-    needed = n_main + args.val_samples
-    available = len(ds)
-    if available < needed:
-        args.val_samples = max(100, available // 20)
-        n_main = available - args.val_samples
-        needed = available
-        rprint("WARNING: corpus only %d rows, adjusted main=%d val=%d"
-               % (available, n_main, args.val_samples))
-    # F12 + NEON (c): carve val UNIFORMLY first (shuffle then head), NOT the
-    # tail-of-weighted-sorted (distribution-skewed). Then weighted-sample train
-    # from the remainder (D1 shelf weights).
-    shelf_weights = json.loads(args.shelf_weights) if args.shelf_weights else SHELF_WEIGHTS_D1
-    ds_shuf = ds.shuffle(seed=args.seed)
-    val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
-    train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
-    train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
-    # NEW-D: --val-corpus handoff (explicit val set overrides the split slice).
-    if args.val_corpus and os.path.exists(args.val_corpus):
-        val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
-        rprint("VAL_CORPUS handoff: %d rows from %s" % (len(val_ds), args.val_corpus))
-    if n_replay > 0:
-        rds = load_dataset("json", data_files=args.replay_corpus, split="train")
-        # Defensive: replay must not reintroduce holdout content. The canonical
-        # combined_corpus.jsonl uses category sources (no satellite/2600 by tag),
-        # so this is usually a no-op — but filter anyway; decontam catches the rest.
-        if holdout_sources:
-            rds, holdout_counts_replay = filter_holdout(
-                rds, holdout_sources, token_to_source, "replay", abort_on_zero=False)
-        # F11: pre-cutoff window filter applies to REPLAY too (no leakage).
-        if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids):
-            rds, _ = filter_pre_cutoff_ids(rds, set(json.load(open(args.pre_cutoff_ids))), "replay")
-        # R11: dedup replay vs train_main+val (sha1), matching v3_subset + audit_v2
-        # so selection_hash binds consistently. Take first n_replay NON-duplicate
-        # rows in replay order (identical to the audit extraction).
-        import hashlib
-        _seen = {hashlib.sha1(t.encode()).hexdigest() for t in train_main["text"]}
-        _seen.update(hashlib.sha1(t.encode()).hexdigest() for t in val_ds["text"])
-        rep_idx = []
-        for i, t in enumerate(rds["text"]):
-            if len(rep_idx) >= n_replay:
-                break
-            h = hashlib.sha1(t.encode()).hexdigest()
-            if h in _seen:
-                continue
-            _seen.add(h); rep_idx.append(i)
-        if len(rep_idx) < n_replay:
-            raise RuntimeError("replay corpus only %d non-dup rows, need %d" % (len(rep_idx), n_replay))
-        train_ds = concatenate_datasets([train_main, rds.select(rep_idx)])
-        train_ds = train_ds.shuffle(seed=args.seed)  # interleave, not tail
+    # T2: CONSUME the audited selection FILES (no re-sampling) when --train-texts
+    # given; selection_hash computed over these exact files (gate satisfiable +
+    # reproducible). T1: these are pre-filtered, so holdout re-filter is skipped.
+    if args.train_texts:
+        train_ds = load_dataset("json", data_files=args.train_texts, split="train")
+        if args.val_texts:
+            val_ds = load_dataset("json", data_files=args.val_texts, split="train")
+        else:
+            val_ds = train_ds.select(range(min(args.val_samples, len(train_ds))))
+        holdout_counts_main, holdout_counts_replay, pre_cutoff_excluded = {}, {}, 0
+        n_replay = 0  # replay already merged into audited train_texts
+        import hashlib as _hl
+        _prov = {f: _hl.sha256(open(f,"rb").read()).hexdigest() for f in
+                 [args.train_texts, args.val_texts, args.replay_texts] if f and os.path.exists(f)}
+        rprint("T2 CONSUME audited selection train=%d val=%d provenance_sha=%s"
+               % (len(train_ds), len(val_ds), _prov))
     else:
-        train_ds = train_main
+        ds = load_dataset("json", data_files=args.corpus, split="train")
+        # D10-ii: exclude holdout shelves BEFORE the split (whole shelves unseen).
+        holdout_sources, token_to_source = (resolve_holdout_sources(args.holdout_shelves)
+                                            if args.holdout_shelves else (set(), {}))
+        holdout_counts_main, holdout_counts_replay = {}, {}
+        if holdout_sources:
+            # T1: pre-filtered corpus skips the zero-match abort (already filtered);
+            # raw-corpus path keeps abort_on_zero=True. Record input sha either way.
+            ds, holdout_counts_main = filter_holdout(
+                ds, holdout_sources, token_to_source, "main",
+                abort_on_zero=not args.corpus_prefiltered)
+        if args.corpus_prefiltered:
+            import hashlib as _hl
+            rprint("T1 corpus-prefiltered: %s sha256=%s (holdout re-filter abort skipped)"
+                   % (args.corpus, _hl.sha256(open(args.corpus, "rb").read()).hexdigest()[:16]))
+        # Roundtable: exclude the 90-day PRE-cutoff window from training (time-holdout).
+        pre_cutoff_excluded = 0
+        if args.pre_cutoff_ids:
+            # NEW-3: supplied-but-missing must HARD abort, not silently skip exclusion.
+            if not os.path.exists(args.pre_cutoff_ids):
+                raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing: %s "
+                                   "— hard abort (silent skip would leak the window)" % args.pre_cutoff_ids)
+            _pre_ids = set(json.load(open(args.pre_cutoff_ids)))
+            ds, pre_cutoff_excluded = filter_pre_cutoff_ids(ds, _pre_ids, "main")
+        frac = args.replay_fraction
+        if frac > 0 and (not args.replay_corpus or not os.path.exists(args.replay_corpus)):
+            raise RuntimeError(
+                "D1 replay %.0f%% requires --replay-corpus (original "
+                "combined_corpus.jsonl) in the training channel; got %r. Wire the "
+                "file or pass --replay-fraction 0 explicitly." % (100 * frac, args.replay_corpus))
+        n_replay = int(math.ceil(args.max_samples * frac)) if frac > 0 else 0
+        n_main = args.max_samples - n_replay
+        needed = n_main + args.val_samples
+        available = len(ds)
+        if available < needed:
+            args.val_samples = max(100, available // 20)
+            n_main = available - args.val_samples
+            needed = available
+            rprint("WARNING: corpus only %d rows, adjusted main=%d val=%d"
+                   % (available, n_main, args.val_samples))
+        # F12 + NEON (c): carve val UNIFORMLY first (shuffle then head), NOT the
+        # tail-of-weighted-sorted (distribution-skewed). Then weighted-sample train
+        # from the remainder (D1 shelf weights).
+        shelf_weights = json.loads(args.shelf_weights) if args.shelf_weights else SHELF_WEIGHTS_D1
+        ds_shuf = ds.shuffle(seed=args.seed)
+        val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+        train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+        train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
+        # NEW-D: --val-corpus handoff (explicit val set overrides the split slice).
+        if args.val_corpus and os.path.exists(args.val_corpus):
+            val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
+            rprint("VAL_CORPUS handoff: %d rows from %s" % (len(val_ds), args.val_corpus))
+        if n_replay > 0:
+            rds = load_dataset("json", data_files=args.replay_corpus, split="train")
+            # Defensive: replay must not reintroduce holdout content. The canonical
+            # combined_corpus.jsonl uses category sources (no satellite/2600 by tag),
+            # so this is usually a no-op — but filter anyway; decontam catches the rest.
+            if holdout_sources:
+                rds, holdout_counts_replay = filter_holdout(
+                    rds, holdout_sources, token_to_source, "replay", abort_on_zero=False)
+            # F11: pre-cutoff window filter applies to REPLAY too (no leakage).
+            if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids):
+                rds, _ = filter_pre_cutoff_ids(rds, set(json.load(open(args.pre_cutoff_ids))), "replay")
+            # R11: dedup replay vs train_main+val (sha1), matching v3_subset + audit_v2
+            # so selection_hash binds consistently. Take first n_replay NON-duplicate
+            # rows in replay order (identical to the audit extraction).
+            import hashlib
+            _seen = {hashlib.sha1(t.encode()).hexdigest() for t in train_main["text"]}
+            _seen.update(hashlib.sha1(t.encode()).hexdigest() for t in val_ds["text"])
+            rep_idx = []
+            for i, t in enumerate(rds["text"]):
+                if len(rep_idx) >= n_replay:
+                    break
+                h = hashlib.sha1(t.encode()).hexdigest()
+                if h in _seen:
+                    continue
+                _seen.add(h); rep_idx.append(i)
+            if len(rep_idx) < n_replay:
+                raise RuntimeError("replay corpus only %d non-dup rows, need %d" % (len(rep_idx), n_replay))
+            train_ds = concatenate_datasets([train_main, rds.select(rep_idx)])
+            train_ds = train_ds.shuffle(seed=args.seed)  # interleave, not tail
+        else:
+            train_ds = train_main
     rprint("corpus main=%d replay=%d val=%d seed=%d (val=EARLY-STOP SIGNAL ONLY, D10)"
            % (len(train_main), n_replay, len(val_ds), args.seed))
     # HARD GATE: bind the frozen audit to the exact train+replay selection.
@@ -1908,6 +1951,23 @@ def main():
             ple_dev = next((str(p.device) for n, p in trainer.model.named_parameters()
                             if n.endswith(PLE_PARAM_SUFFIX)), "?")
             rprint("F15 broadcast done; PLE weight device=%s (must be cpu)" % ple_dev)
+            # T7 GATE-TIME CRITICAL ASSERT: under MixedPrecisionPolicy(param_dtype=
+            # bf16) the broadcast may cast trainable shards to bf16, VOIDING the
+            # fp32-master fix (F17). Print shard dtype for a trainable module; if
+            # bf16, hard-abort (must use param_dtype=fp32 + bf16 autocast instead).
+            if param_path == "full_ft":
+                _tr = next(((n, p) for n, p in trainer.model.named_parameters()
+                            if p.requires_grad), None)
+                if _tr is not None:
+                    _n, _p = _tr
+                    _dt = str(_p.dtype)
+                    rprint("T7_DTYPE_GATE trainable shard %s dtype=%s" % (_n, _dt))
+                    if "bfloat16" in _dt or "float16" in _dt:
+                        raise RuntimeError(
+                            "T7_DTYPE_GATE FAIL: trainable shard cast to %s — fp32-master "
+                            "fix VOID (updates below ulp round to zero). Set fsdp2_wrap "
+                            "param_dtype=fp32 + bf16 autocast compute instead." % _dt)
+                    rprint("T7_DTYPE_GATE OK: fp32 master preserved")
 
     eff_global = batch_size * grad_accum * WORLD
     tp_local = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
@@ -2049,14 +2109,27 @@ def main():
         trainer.wsd_steps = num_decay    # horizon = cooldown_steps (instance override)
         trainer.lr_scheduler = None      # force rebuild for cooldown horizon
         trainer._cooldown_mode = True    # S3: rebuild scheduler after resume-from-best
+        cooldown_start = trainer.state.global_step  # T3: phase boundary step
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
-        cooldown_ckpts = sorted(
+        # T3: soup ONLY cooldown-phase checkpoints (step > cooldown_start); tag each
+        # with a phase marker. Stable-tail ckpts (step <= cooldown_start) excluded.
+        all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
              if d.startswith("checkpoint-")),
-            key=lambda p: int(p.rsplit("-", 1)[1]))[-3:]  # top-3 cooldown ckpts for soup
-        rprint("COOLDOWN done; top-3 cooldown ckpts for soup: %s" % cooldown_ckpts)
+            key=lambda p: int(p.rsplit("-", 1)[1]))
+        cooldown_ckpts = []
+        for ck in all_ckpts:
+            step = int(ck.rsplit("-", 1)[1])
+            ph = "cooldown" if step > cooldown_start else "stable"
+            with open(os.path.join(ck, "phase.json"), "w") as f:
+                json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
+            if ph == "cooldown":
+                cooldown_ckpts.append(ck)
+        cooldown_ckpts = cooldown_ckpts[-3:]  # top-3 cooldown ckpts for soup
+        rprint("COOLDOWN done (start step %d); cooldown-phase ckpts for soup: %s"
+               % (cooldown_start, cooldown_ckpts))
 
     best_ckpt = trainer.state.best_model_checkpoint
     if best_ckpt:

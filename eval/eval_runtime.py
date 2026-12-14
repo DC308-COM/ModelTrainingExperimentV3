@@ -135,9 +135,11 @@ def score_exact_components(model, tok, suite, device=None):
     for name, items in suite.items():
         if name.startswith("novel"):
             continue  # judged separately at final/best
-        kind = ("time_holdout" if "time_holdout" in name else
-                "gsm8k" if "gsm8k" in name else
-                "math" if "math" in name else "mcq")
+        # T5: prefix match startswith('time_holdout') covers post AND pre (an
+        # exact-name whitelist would drop time_holdout_pre).
+        kind = ("time_holdout" if name.startswith("time_holdout") else
+                "gsm8k" if name.startswith("gsm8k") else
+                "math" if name.startswith("math") else "mcq")
         prompts = [it.get("text") or it.get("question") or "" for it in items]
         gens = batch_generate(model, tok, prompts, kind, device)
         scores = []

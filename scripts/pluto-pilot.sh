@@ -5,8 +5,11 @@
 # Mandatory pre-launch gates enforced here; nothing launches before all gates.
 set -euo pipefail
 
-CORPUS="${CORPUS:-$HOME/corpus-work/v3-subset/v3_train.jsonl}"        # from audit_v2 (telesto)
+CORPUS="${CORPUS:-$HOME/corpus-work/v3-subset/v3_train.jsonl}"        # raw pre-filtered (T1)
 VAL="${VAL:-$HOME/corpus-work/v3-subset/v3_val.jsonl}"
+# T2: audited selection FILES (audit_v2 outputs; train_texts merges main+replay).
+TRAIN_TEXTS="${TRAIN_TEXTS:-$HOME/corpus-work/audit_v2/train_texts.jsonl}"
+VAL_TEXTS="${VAL_TEXTS:-$HOME/corpus-work/audit_v2/val_texts.jsonl}"
 GENERAL_VAL="${GENERAL_VAL:-$HOME/corpus-work/v3_replay_general.jsonl}"  # Wikipedia 512 general guard
 REPLAY="${REPLAY:-$HOME/corpus-work/v3-subset/v3_replay.jsonl}"
 SEL_HASH="${SEL_HASH:-}"                                            # audit_v2 selection_hash (REQUIRED)
@@ -21,13 +24,13 @@ avail_gib=$(( $(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1048576 ))
 [ "$avail_gib" -ge 70 ] || { echo "FAIL MemAvailable ${avail_gib}GiB < 70 (HOLD; do NOT touch win11 VM)"; exit 1; }
 systemctl --user is-active --quiet strata-flashnext && { echo "FAIL strata running (stop approved)"; exit 1; } || true
 [ -n "$SEL_HASH" ] || { echo "FAIL SEL_HASH empty — audit_v2 selection_hash required"; exit 1; }
-[ -f "$CORPUS" ] || { echo "FAIL corpus missing (audit_v2 data commit pending)"; exit 1; }
+[ -f "$TRAIN_TEXTS" ] || { echo "FAIL audited train_texts missing (audit_v2 data commit pending)"; exit 1; }
 grep -q "dataloader_num_workers=0" "$TRAIN" || { echo "FAIL workers!=0"; exit 1; }
-echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, corpus present, workers=0)"
+echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, audited files present, workers=0)"
 
-COMMON="--corpus $CORPUS --val-corpus $VAL --general-val-corpus $GENERAL_VAL \
-  --replay-corpus $REPLAY --replay-fraction 0.2 --model-path $BASE \
-  --audited-selection-hash $SEL_HASH --seq-len 1024 --batch-size 1 --grad-accum 3 \
+# T2: consume audited selection files (no re-sampling); selection_hash over them.
+COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --general-val-corpus $GENERAL_VAL \
+  --model-path $BASE --audited-selection-hash $SEL_HASH --seq-len 1024 --batch-size 1 --grad-accum 3 \
   --eval-steps 50 --save-steps 50 --seed 42"
 
 echo "=== N10 HERETIC BASE RE-BASELINE (before arms) ==="

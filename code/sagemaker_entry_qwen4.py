@@ -131,6 +131,12 @@ if hp.get("wsd_steps"):
     cmd += ["--wsd-steps", str(hp["wsd_steps"])]
 if hp.get("wsd_decay_steps"):
     cmd += ["--wsd-decay-steps", str(hp["wsd_decay_steps"])]
+# T2/T1: audited selection files + prefiltered corpus.
+for _f in ("train_texts", "val_texts", "replay_texts"):
+    if hp.get(_f):
+        cmd += ["--" + _f.replace("_", "-"), os.path.join("/opt/ml/input/data/training", str(hp[_f]))]
+if str(hp.get("corpus_prefiltered", "false")).lower() == "true":
+    cmd.append("--corpus-prefiltered")
 # F1: recipe knobs only as explicit overrides (trainer auto-resolves lr/ceiling/
 # cadence by param_path; entry defaults must NOT override).
 if hp.get("max_steps"):

@@ -618,5 +618,20 @@
    }
   },
   "note": "REAL selection (weighted-sampled main + Wikipedia replay dedup, holdout+pre-cutoff filtered); old (audit_v1 prefix-select+security replay) vs new rates recorded per component."
+ },
+ "scoring_routing": {
+  "exact_match_components": "eval_runtime.score_exact_components (routes by component name prefix: time_holdout*/gsm8k*/math*/mcq)",
+  "time_holdout_recall": "eval_runtime.field_recall + eval_runtime.parse_vuln_fields (specific-vuln fields)",
+  "gsm8k_math_exact": "eval_runtime.exact_match (parse_gsm8k numeric / parse_math_boxed)",
+  "paraphrase": "eval_runtime.paraphrase_preflight (offline all-MiniLM-L6-v2 IndexFlatIP)",
+  "judged_novel": "eval_runtime.judge_novel (Tencent hy4, independent of trained base)",
+  "decontam": "scoring.decontaminate + scoring.build_train_ngram_index (13-gram rate/run)",
+  "note": "T5: prefix match startswith('time_holdout') covers post AND pre; cutoff gate applied in load_frozen_eval; functions named explicitly (routing chosen)."
+ },
+ "audited_selection_files": {
+  "train_texts": "audit_v2 train_texts.jsonl (main+replay merged, 39992 rows)",
+  "val_texts": "audit_v2 val_texts.jsonl (2000 rows)",
+  "selection_hash": "588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e",
+  "consume_via": "--train-texts/--val-texts (T2; trainers do NOT re-sample when given)"
  }
 }

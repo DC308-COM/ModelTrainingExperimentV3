@@ -51,7 +51,7 @@ if [ "$nf4_rc" -ne 0 ]; then echo "=== NF4 SM70 SMOKE FAILED (rc=$nf4_rc) — ab
 echo "=== 27B NF4+FP16 OVERFLOW SMOKE GPU2 $(date -Is)"
 CUDA_VISIBLE_DEVICES=2 ~/venv-v3/bin/python - << "PY"
 import os, sys, torch
-from transformers import AutoTokenizer, BitsAndBytesConfig, Qwen3_5ForConditionalGeneration
+from transformers import AutoTokenizer, BitsAndBytesConfig, AutoModelForCausalLM
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 model_path = os.path.expanduser("~/models/v3-base")
 tok = AutoTokenizer.from_pretrained(model_path)
@@ -59,12 +59,12 @@ if tok.pad_token_id is None:
     tok.pad_token = tok.eos_token
 bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
     bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
-model = Qwen3_5ForConditionalGeneration.from_pretrained(
+model = AutoModelForCausalLM.from_pretrained(  # T4: match launch path (text-only Qwen3_5ForCausalLM)
     model_path, quantization_config=bnb, dtype=torch.float16, device_map={"": 0})
 model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
 lora = LoraConfig(r=16, lora_alpha=16, lora_dropout=0.0, bias="none", task_type="CAUSAL_LM",
     init_lora_weights="nora",
-    target_modules=r".*language_model\.layers\.\d+\.(self_attn|linear_attn|mlp)\.(q_proj|k_proj|v_proj|o_proj|in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|out_proj|gate_proj|up_proj|down_proj)$")
+    target_modules=r".*layers\.\d+\.(self_attn|linear_attn|mlp)\.(q_proj|k_proj|v_proj|o_proj|in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|out_proj|gate_proj|up_proj|down_proj)$")
 model = get_peft_model(model, lora)
 enc = tok("CVE-2026-0001: Heap buffer overflow in example parser.", return_tensors="pt").to("cuda:0")
 out = model(**enc, labels=enc["input_ids"].clone())
