@@ -42,14 +42,20 @@ if os.path.isdir(args.soup):
         if bk not in sd:
             continue
         A, B = sd[ak].float(), sd[bk].float()
-        dw[base.replace("base_model.model.", "")] = scaling * (B @ A)
-    print("C4 computed DeltaW from adapter checkpoint %s (r=%d scaling=%.2f)"
+        # C4 memory fix: DeltaW is FULL-weight-size; store fp16 (merge target dtype)
+        # to halve footprint (fp32 dw ~40GB + 54GB base OOM'd ~tensor 200). Free A/B.
+        dw[base.replace("base_model.model.", "")] = (scaling * (B @ A)).half()
+        del A, B
+    del sd
+    print("C4 computed DeltaW from adapter checkpoint %s (r=%d scaling=%.2f, fp16)"
           % (args.soup, r, scaling), flush=True)
 else:
     dw = torch.load(args.soup, map_location="cpu", weights_only=True)
 print("soup DeltaW tensors: %d" % len(dw), flush=True)
 
+print("building params dict...", flush=True)
 params = dict(model.named_parameters())
+print("params=%d, starting merge loop (dw=%d)" % (len(params), len(dw)), flush=True)
 merged, missing = 0, []
 with torch.no_grad():
     for name, delta in dw.items():
@@ -58,8 +64,11 @@ with torch.no_grad():
         if wk not in params:
             missing.append(wk); continue
         p = params[wk]
+        if merged % 25 == 0:
+            print("  merging #%d %s shape=%s dtype=%s" % (merged, wk, tuple(p.shape), p.dtype), flush=True)
         p.data.add_(delta.to(p.dtype).to(p.device))
         merged += 1
+print("merge loop done: merged=%d missing=%d" % (merged, len(missing)), flush=True)
 if missing:
     raise RuntimeError("W7 merge: %d soup keys not found in base (first 5: %s) — "
                        "key contract mismatch" % (len(missing), missing[:5]))

@@ -775,5 +775,33 @@
   "val_all_loss_step50": 2.373,
   "finalize": "OOM at _load_best_model (fixed batch 16: free optimizer/grads/cache before reload)",
   "nan": false
+ },
+ "pilot_vanilla_arm": {
+  "steps": 100,
+  "r": 32,
+  "seq": 768,
+  "lr": 0.0002,
+  "optimizer": "non-paged AdamW8bit LoRA+ ratio1 vanilla (no NoRA)",
+  "step50_general_512_loss": 1.639,
+  "step50_general_512_ppl": 5.148,
+  "step100_general_512_loss": 1.629,
+  "step100_general_512_ppl": 5.098,
+  "regression": 0.0,
+  "best_checkpoint": "checkpoint-100",
+  "val_all_loss_step50": 1.757,
+  "val_all_loss_step100": 1.713,
+  "finalize": "clean DONE (batch-16 fix freed optimizer before _load_best_model)",
+  "nan": false,
+  "time_s": 3224.3
+ },
+ "paired_winner": {
+  "D1_criterion": "lower general_512 PPL at BEST-general checkpoint",
+  "nora_best_general_ppl": 12.41,
+  "nora_best_ckpt": "checkpoint-50",
+  "vanilla_best_general_ppl": 5.098,
+  "vanilla_best_ckpt": "checkpoint-100",
+  "winner": "VANILLA",
+  "margin": "vanilla 5.098 vs NoRA 12.41 (NoRA forgets general domain 30% by step100; vanilla stable/improving)",
+  "note": "NoRA init causes faster general forgetting; vanilla preserves general capability. Matched-seq N10 re-baseline pending for absolute base comparison."
  }
 }
