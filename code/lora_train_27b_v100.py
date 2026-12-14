@@ -149,23 +149,14 @@ class LoRAPlusWSDTrainer(SFTTrainer):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
     def _load_optimizer_and_scheduler(self, checkpoint_path):
-        # W2: cooldown mode SKIP scheduler.pt restore (else last_epoch restored ->
-        # cooldown runs FLAT at min_lr, never anneals). Hide scheduler.pt during load.
-        if getattr(self, "_cooldown_mode", False):
-            sch = os.path.join(checkpoint_path, "scheduler.pt")
-            hidden = sch + ".cooldown-hide"
-            moved = os.path.exists(sch)
-            if moved:
-                os.replace(sch, hidden)
-            try:
-                super()._load_optimizer_and_scheduler(checkpoint_path)
-            finally:
-                if moved:
-                    os.replace(hidden, sch)
-            if self.lr_scheduler is not None:
-                self.lr_scheduler.last_epoch = 0
-            return
+        # Y3 (replaces W2 filesystem-hide; rank-safe, no TOCTOU): load optimizer+
+        # scheduler NORMALLY (momentum restored), THEN replace lr_scheduler with a
+        # FRESH cooldown scheduler (last_epoch=0) so cooldown ANNEALS, not flat.
         super()._load_optimizer_and_scheduler(checkpoint_path)
+        if getattr(self, "_cooldown_mode", False):
+            self.lr_scheduler = self.create_scheduler(
+                num_training_steps=self.args.max_steps, optimizer=self.optimizer)
+            self.lr_scheduler.last_epoch = 0
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         # S3: after resume-from-best for cooldown, rebuild scheduler with the
@@ -326,7 +317,23 @@ def main():
                                    "hard abort (no silent skip); pass --no-replay to disable" % args.replay_corpus)
             n_rep = int(math.ceil(args.max_samples * args.replay_fraction))
             rds = load_dataset("json", data_files=args.replay_corpus, split="train")
-            train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
+            # Y8: dedup replay vs train_main+val (sha1), R11 parity with the 35B
+            # trainer + audit_v2 (raw-concat path). Audited --train-texts path trusts
+            # the audit + asserts selection_hash instead (no re-sampling).
+            import hashlib
+            _seen = {hashlib.sha1(t.encode()).hexdigest() for t in train_main["text"]}
+            _seen.update(hashlib.sha1(t.encode()).hexdigest() for t in val_ds["text"])
+            _rep_idx = []
+            for _i, _t in enumerate(rds["text"]):
+                if len(_rep_idx) >= n_rep:
+                    break
+                _h = hashlib.sha1(_t.encode()).hexdigest()
+                if _h in _seen:
+                    continue
+                _seen.add(_h); _rep_idx.append(_i)
+            if len(_rep_idx) < n_rep:
+                raise RuntimeError("Y8: replay only %d non-dup rows, need %d" % (len(_rep_idx), n_rep))
+            train_ds = concatenate_datasets([train_main, rds.select(_rep_idx)]).shuffle(seed=args.seed)
         else:
             train_ds = train_main
         if args.val_corpus and os.path.exists(args.val_corpus):
@@ -390,10 +397,16 @@ def main():
     trainer.add_callback(GeneralGuardCallback(trainer))
     trainer.add_callback(EarlyStopOnGeneral(early_stopping_patience=args.patience,
                                             early_stopping_threshold=0.0))
-    # R4: wire --frozen-suite-dir via the shared FrozenSuiteEvalCallback (R6 fixes).
+    # R4/Y5: wire --frozen-suite-dir via shared FrozenSuiteEvalCallback. Y5: build
+    # decontam index ALWAYS in main() from RAW audited train texts (before TRL
+    # preprocessing), constant 13-gram; pass to callback (no post-TRL fallback).
     if args.frozen_suite_dir:
+        _train_index = _shared.build_train_ngram_index(train_ds["text"], _shared.DECONTAM_NGRAM)
+        rprint("Y5 DECONTAM index built in main: %d raw texts, %d-gram"
+               % (len(train_ds), _shared.DECONTAM_NGRAM))
         trainer.add_callback(_shared.FrozenSuiteEvalCallback(
-            trainer, gsm8k_val_path=args.gsm8k_val, frozen_suite_dir=args.frozen_suite_dir))
+            trainer, gsm8k_val_path=args.gsm8k_val, frozen_suite_dir=args.frozen_suite_dir,
+            train_index=_train_index))
 
     if args.time_step:
         import statistics
@@ -418,6 +431,14 @@ def main():
         return
 
     trainer.train()
+
+    # Y9: re-attach trainer ref to callbacks restored from checkpoint (W4 from_state
+    # reconstructs with trainer=None; refs not serializable). Code, not a comment.
+    for _cb in trainer.callback_handler.callbacks:
+        if isinstance(_cb, GeneralGuardCallback):
+            _cb.trainer = trainer
+        elif hasattr(_cb, "trainer") and getattr(_cb, "trainer", None) is None:
+            _cb.trainer = trainer
 
     # S1: cooldown continuation (port of 35B) — early stop exits at peak LR;
     # resume best + short WSD decay to min_lr; soup from cooldown ckpts.

@@ -638,14 +638,23 @@
   "note": "REAL selection (weighted-sampled main + Wikipedia replay dedup, holdout+pre-cutoff filtered); old (audit_v1 prefix-select+security replay) vs new rates recorded per component."
  },
  "scoring_routing": {
-  "exact_match_components": "eval_runtime.score_exact_components (routes by component name prefix: time_holdout*/gsm8k*/math*/mcq)",
-  "time_holdout_recall": "eval_runtime.field_recall + eval_runtime.parse_vuln_fields (specific-vuln fields)",
-  "gsm8k_math_exact": "eval_runtime.exact_match (parse_gsm8k numeric / parse_math_boxed)",
+  "exact_match_components": "eval_runtime.score_exact_components (kind from manifest component kind; scores keys == manifest component ids)",
+  "generation_caps_per_kind": {
+   "gsm8k": 512,
+   "math": 1024,
+   "mcq": 8,
+   "time_holdout": 256,
+   "novel": 1024
+  },
+  "gsm8k": "cap 512 + numeric parser (parse_gsm8k #### final number)",
+  "mcq": "Y2: prompt includes choices + 'Answer with a letter'; parse_mcq_letter accepts int gold (0-3->A-D) or str; per-item parser errors recorded (parser_errors), not swallowed",
+  "time_holdout": "field_recall + parse_vuln_fields; cutoff gate post/pre from jsonl suite value",
+  "secqa_v2_test": "Y2 REPORT-ONLY (memorization-confounded, 100% decontam drop); EXCLUDED from scored suite, not a guard",
   "paraphrase": "eval_runtime.paraphrase_preflight (offline all-MiniLM-L6-v2 IndexFlatIP)",
   "judged_novel": "eval_runtime.judge_novel (Tencent hy4, independent of trained base)",
-  "decontam": "scoring.decontaminate + scoring.build_train_ngram_index (13-gram rate/run)",
-  "note": "T5: prefix match startswith('time_holdout') covers post AND pre; cutoff gate applied in load_frozen_eval; functions named explicitly (routing chosen).",
-  "V2": "kind from manifest component kind (not name startswith); scores keys == manifest component ids; gsm8k cap 512 + numeric parser"
+  "decontam": "scoring.decontaminate + build_train_ngram_index (CONSTANT 13-gram; Y5 knob removed; index built in main from raw audited texts)",
+  "callback_failure": "Y2 fail-CLOSED on systemic scoring failure (raise); per-item parser errors skip item only",
+  "component_ids_equal_scores_keys": true
  },
  "audited_selection_files": {
   "train_texts": "audit_v2 train_texts.jsonl (main+replay merged, 39992 rows)",
@@ -675,7 +684,8 @@
   "V1": "general_512 guard = eval/general_val.jsonl, 512 Wikipedia chunks DISJOINT from the audited replay selection (stride400 offset200 vs replay offset0; 1 train-overlap chunk excluded during mint; verified 0 exact overlap with train_texts).",
   "selection_hash_unchanged": "train selection unchanged (general_val is held-out, never trained); selection_hash 588604dc... still binds. general_val exclusion recorded here.",
   "required": "--general-val-corpus REQUIRED on real runs (defaults to repo eval/general_val.jsonl); --allow-train-guard loud escape only",
-  "excluded_train_overlap_during_mint": 1
+  "excluded_train_overlap_during_mint": 1,
+  "Y1_pilot": "pluto-pilot GENERAL_VAL defaults to repo eval/general_val.jsonl (held-out); pilot EXECUTES disjoint check vs audited train_texts before model load (abort on overlap)"
  },
  "batch9_W_fixes": {
   "W1": "Fp32MasterOptimizer subclasses torch.optim.Optimizer (get_scheduler TypeError fixed)",
@@ -685,5 +695,17 @@
   "W5": "pilot gates check all audited files",
   "W6": "suite loads manifest components only, manifest-absent fail-closed",
   "W7": "27B soup strips base_model.model. prefix + scripts/merge_lora_27b.py"
+ },
+ "batch10_Y_fixes": {
+  "Y1": "pilot general_val held-out + disjoint check",
+  "Y2": "MCQ scoring functional (int gold, choices prompt, secqa report-only, per-item errors recorded, fail-closed systemic)",
+  "Y3": "rank-safe scheduler replacement (no FS rename/TOCTOU)",
+  "Y4": "masters.pt persisted per ckpt + restored (fallback rebuild+warn)",
+  "Y5": "decontam index always in main from raw texts, constant 13, no train_dataset fallback, knob removed",
+  "Y6": "rank0 SD capture by reference (peak ~108GiB not 215)",
+  "Y7": "gsm8k cap 512 per kind",
+  "Y8": "27B raw replay dedup R11 parity",
+  "Y9": "trainer/router_hook ref re-attach implemented post-restore",
+  "Y10": "manifest scoring_routing caps/kinds/secqa report-only/ids==keys"
  }
 }

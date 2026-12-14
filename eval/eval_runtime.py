@@ -38,7 +38,16 @@ def parse_math_boxed(text):
 
 
 def parse_mcq_letter(text):
-    t = text.strip()
+    # Y2: accept int gold (MMLU 0-3 -> A-D) or str; never AttributeError on int.
+    if isinstance(text, int):
+        return "ABCD"[text] if 0 <= text < 4 else None
+    if text is None:
+        return None
+    t = str(text).strip()
+    if not t:
+        return None  # Y2: empty gold (SecQA '') -> None, not permanent-0 crash
+    if t.isdigit() and 0 <= int(t) < 4:
+        return "ABCD"[int(t)]
     m = re.search(r"\b([A-D])\b", t[:40])
     if m:
         return m.group(1)
@@ -143,20 +152,39 @@ def score_exact_components(model, tok, suite, device=None, component_kinds=None)
                     "novel" if name.startswith("novel") else "mcq")
         if kind == "novel":
             continue  # judged separately at final/best
-        prompts = [it.get("text") or it.get("question") or "" for it in items]
+        # Y2: SecQA EXCLUDED from scored suite (memorization-confounded, report-only
+        # per manifest); record a report-only stub, do not score it as a guard.
+        if "secqa" in name.lower():
+            results[name] = {"metric": "report_only", "value": None, "n": len(items),
+                             "note": "Y2 memorization-confounded; excluded from scored suite"}
+            continue
+        # Y2: MCQ prompts include choices + 'Answer with a letter' instruction.
+        prompts = []
+        for it in items:
+            base = it.get("text") or it.get("question") or ""
+            if kind == "mcq" and it.get("choices"):
+                ch = it["choices"]
+                letters = "ABCD"
+                opts = "\n".join("%s. %s" % (letters[i], c) for i, c in enumerate(ch[:4]))
+                base = "%s\n%s\nAnswer with a letter." % (base, opts)
+            prompts.append(base)
         gens = batch_generate(model, tok, prompts, kind, device)
-        scores = []
-        for it, g in zip(items, gens):
-            if kind == "time_holdout":
-                r = field_recall(parse_vuln_fields(g), it.get("expected", {}))
-                if r is not None:
-                    scores.append(r)
-            else:
-                gold = it.get("answer", "")
-                scores.append(1.0 if exact_match(g, gold, kind) else 0.0)
+        scores, errors = [], []
+        for idx, (it, g) in enumerate(zip(items, gens)):
+            # Y2: per-item parser errors RECORDED, not swallowed (skip item, keep rest).
+            try:
+                if kind == "time_holdout":
+                    r = field_recall(parse_vuln_fields(g), it.get("expected", {}))
+                    if r is not None:
+                        scores.append(r)
+                else:
+                    gold = it.get("answer", "")
+                    scores.append(1.0 if exact_match(g, gold, kind) else 0.0)
+            except Exception as e:
+                errors.append({"idx": idx, "id": it.get("id"), "error": repr(e)})
         results[name] = {"metric": "recall" if kind == "time_holdout" else "accuracy",
                          "value": round(sum(scores) / len(scores), 4) if scores else None,
-                         "n": len(scores)}
+                         "n": len(scores), "parser_errors": errors}
     return results
 
 

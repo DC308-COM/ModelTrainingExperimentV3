@@ -1098,6 +1098,55 @@ class TrainableOnlySave(TrainerCallback):
                % (state.global_step, len(keep), removed, ckpt))
 
 
+class MastersSaveCallback(TrainerCallback):
+    """Y4: persist the fp32 MASTERS into checkpoint-<step>/masters.pt. accelerate
+    save_fsdp_optimizer reads the OUTER Optimizer.state (empty — real state is in
+    Fp32MasterOptimizer.inner), so masters would never persist via the optimizer
+    path. This callback writes them explicitly; _load_from_checkpoint restores them
+    (fallback: rebuild from restored shards + warn)."""
+    def __init__(self, trainer):
+        self.trainer = trainer
+
+    def on_save(self, args, state, control, **kwargs):
+        import torch
+        opt = self.trainer.optimizer
+        if not isinstance(opt, Fp32MasterOptimizer):
+            return
+        if not self.trainer.accelerator.is_main_process:
+            return
+        ckpt = os.path.join(args.output_dir, "checkpoint-%d" % state.global_step)
+        os.makedirs(ckpt, exist_ok=True)
+        torch.save([m.detach().cpu().clone() for m in opt.masters],
+                   os.path.join(ckpt, "masters.pt"))
+        rprint("MASTERS_SAVE step=%d wrote %d fp32 masters → %s/masters.pt"
+               % (state.global_step, len(opt.masters), ckpt))
+
+
+def restore_masters(optimizer, checkpoint_path):
+    """Y4: restore fp32 masters from masters.pt; fallback rebuild from restored
+    shards + warn (masters then equal shards, fp32-upcast). Returns True if restored."""
+    import torch
+    if not isinstance(optimizer, Fp32MasterOptimizer):
+        return False
+    mp = os.path.join(checkpoint_path, "masters.pt")
+    if os.path.exists(mp):
+        saved = torch.load(mp, map_location="cpu", weights_only=True)
+        with torch.no_grad():
+            for m, s in zip(optimizer.masters, saved):
+                m.copy_(s.to(m.device))
+            for (_, p), m in zip(optimizer.trainable, optimizer.masters):
+                p.data.copy_(m.to(p.dtype))
+        rprint("Y4 MASTERS_RESTORE from %s (%d masters)" % (mp, len(saved)))
+        return True
+    # fallback: rebuild masters from restored shards (warn — momentum may be stale)
+    with torch.no_grad():
+        for (_, p), m in zip(optimizer.trainable, optimizer.masters):
+            m.copy_(p.detach().float())
+    rprint("Y4 MASTERS_RESTORE WARNING: masters.pt absent in %s — rebuilt masters "
+           "from restored shards (fp32 upcast)" % checkpoint_path)
+    return False
+
+
 class RouterLoadHook:
     """Codex B: per-layer expert-load coefficient of variation + top-8 mass.
     Hook Qwen4MoeTextExperts.forward (top_k_index [tokens,8]) or TopKRouter;
@@ -1333,27 +1382,16 @@ class WSDTrainer:
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
     def _load_optimizer_and_scheduler(self, checkpoint_path):
-        # W2: in cooldown mode SKIP scheduler.pt restore — transformers calls this
-        # AFTER the cooldown scheduler rebuild (trainer.py:1854), restoring
-        # last_epoch from the pre-cooldown checkpoint -> cooldown runs FLAT at
-        # min_lr, never anneals. Hide scheduler.pt during the load so the rebuilt
-        # cooldown scheduler (last_epoch=0) survives; optimizer momentum still loads.
-        if getattr(self, "_cooldown_mode", False):
-            sch = os.path.join(checkpoint_path, "scheduler.pt")
-            hidden = sch + ".cooldown-hide"
-            moved = os.path.exists(sch)
-            if moved:
-                os.replace(sch, hidden)
-            try:
-                super()._load_optimizer_and_scheduler(checkpoint_path)
-            finally:
-                if moved:
-                    os.replace(hidden, sch)
-            # ensure the cooldown scheduler is fresh (last_epoch reset)
-            if self.lr_scheduler is not None:
-                self.lr_scheduler.last_epoch = 0
-            return
+        # Y3 (replaces W2 filesystem-hide; fixes SHODAN-1 + Cerebex NEW-1 TOCTOU):
+        # NO filesystem rename (rank-unsafe). Load optimizer+scheduler NORMALLY
+        # (optimizer momentum restored), THEN replace lr_scheduler with a FRESH
+        # cooldown scheduler (horizon=cooldown_steps, last_epoch=0) so the restored
+        # pre-cooldown last_epoch cannot make cooldown run FLAT at min_lr. Rank-safe.
         super()._load_optimizer_and_scheduler(checkpoint_path)
+        if getattr(self, "_cooldown_mode", False):
+            self.lr_scheduler = self.create_scheduler(
+                num_training_steps=self.args.max_steps, optimizer=self.optimizer)
+            self.lr_scheduler.last_epoch = 0  # anneal from cooldown start, not flat
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         import torch
@@ -1367,18 +1405,19 @@ class WSDTrainer:
                 full_state_dict=True, broadcast_from_rank0=True, cpu_offload=True, strict=False))
             self._load_optimizer_and_scheduler(resume_from_checkpoint)
             self._load_rng_state(resume_from_checkpoint)
+            restore_masters(self.optimizer, resume_from_checkpoint)  # Y4: fp32 masters
             if getattr(self, "_cooldown_mode", False):
-                # S3: resume restored the PRE-cooldown scheduler (conflicts with
-                # the forced cooldown horizon). REBUILD with cooldown horizon
-                # (create_scheduler uses wsd_steps=num_decay); optimizer momentum
-                # kept, scheduler fresh so LR actually anneals to min_lr.
+                # S3/Y3: fresh cooldown scheduler (last_epoch=0) so LR anneals.
                 self.lr_scheduler = self.create_scheduler(
                     num_training_steps=self.args.max_steps, optimizer=self.optimizer)
+                self.lr_scheduler.last_epoch = 0
         else:
             super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+            restore_masters(self.optimizer, resume_from_checkpoint)  # Y4: fp32 masters
             if getattr(self, "_cooldown_mode", False):
                 self.lr_scheduler = self.create_scheduler(
                     num_training_steps=self.args.max_steps, optimizer=self.optimizer)
+                self.lr_scheduler.last_epoch = 0
 
 
 class FrozenSuiteEvalCallback(TrainerCallback):
@@ -1459,13 +1498,14 @@ class FrozenSuiteEvalCallback(TrainerCallback):
                                % self.frozen_suite_dir)
         else:
             cutoff = None
-        # V7: use the prebuilt index from RAW selected texts (main(), before TRL
-        # preprocessing). Fall back to building from train_dataset only if absent.
+        # Y5: use the prebuilt index from RAW audited texts (main(), before TRL
+        # preprocessing). NO train_dataset['text'] fallback (KeyError post-TRL).
+        # Index MUST be prebuilt; absent -> fail-closed. Constant 13-gram everywhere.
         sc = self._runtime_scoring()
         idx = self.train_index
-        if idx is None and hasattr(sc, "build_train_ngram_index"):
-            texts = self.trainer.train_dataset["text"]
-            idx = sc.build_train_ngram_index(texts, sc.DECONTAM_NGRAM)
+        if idx is None:
+            raise RuntimeError("Y5: decontam train_index not prebuilt in main() — "
+                               "fail-closed (no post-TRL train_dataset fallback)")
         if idx is not None:
             for name in list(self.suite):
                 kept, quar, drop, stats = sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)
@@ -1527,8 +1567,17 @@ class FrozenSuiteEvalCallback(TrainerCallback):
             scores = rt.score_exact_components(self.trainer.model, tok, suite,
                                                component_kinds=kinds)
         except Exception as e:
-            rprint("FROZEN_SUITE_EVAL save error (non-fatal): %r" % e)
-            return
+            # Y2: fail-CLOSED on SYSTEMIC failure (generation/scoring crash) — do NOT
+            # swallow ALL results (that disabled the GSM8K hard-stop). Per-item parser
+            # errors are recorded inside score_exact_components (parser_errors) and
+            # skip only that item; a systemic exception here aborts the run.
+            rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
+            raise
+        # Y2: record per-item parser errors (not swallowed) for audit.
+        _perr = {k: v.get("parser_errors") for k, v in scores.items() if v.get("parser_errors")}
+        if _perr:
+            rprint("FROZEN_SUITE_EVAL per-item parser errors (recorded, items skipped): %s"
+                   % {k: len(v) for k, v in _perr.items()})
         self.trainer.log({f"suite_{k}": v["value"] for k, v in scores.items()
                           if v["value"] is not None} | {"step": state.global_step})
         # V2: regression guard reads the gsm8k component key (val or manifest id).
@@ -1665,8 +1714,8 @@ def main():
                          "Loaded + sha256-verified + decontaminated when present.")
     ap.add_argument("--frozen-eval-sha256", default=None,
                     help="Expected sha256 of --frozen-eval; mismatch aborts.")
-    ap.add_argument("--decontam-ngram", type=int, default=DECONTAM_NGRAM,
-                    help="D10-iv n-gram overlap size (default 13).")
+    # Y5: --decontam-ngram knob REMOVED — constant DECONTAM_NGRAM=13 everywhere
+    # (incl scoring.py); no per-run override (audit binding requires fixed 13-gram).
     _default_marker = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                    "eval", "MERGE_QWEN4_DONE")
     ap.add_argument("--merge-done-marker", default=_default_marker,
@@ -1998,13 +2047,14 @@ def main():
     # the real run (heavy on 4 ranks). Correct as wired; optimize before launch.
     frozen_items, frozen_sha = load_frozen_eval(args.frozen_eval, args.frozen_eval_sha256)
     decontam_stats, quarantine_items = None, []
-    train_index = None  # V7: prebuilt decontam index (raw texts, before TRL preprocess)
+    # Y5: build decontam index ALWAYS in main() from RAW audited train texts (before
+    # TRL preprocessing), constant 13-gram (DECONTAM_NGRAM); passed to the callback.
+    rprint("DECONTAM building %d-gram index over %d RAW audited training texts..."
+           % (DECONTAM_NGRAM, len(train_ds)))
+    train_index = build_train_ngram_index(train_ds["text"], DECONTAM_NGRAM)
     if frozen_items:
-        rprint("DECONTAM building %d-gram index over %d SELECTED training texts..."
-               % (args.decontam_ngram, len(train_ds)))
-        train_index = build_train_ngram_index(train_ds["text"], args.decontam_ngram)
         frozen_items, quarantine_items, _dropped, decontam_stats = decontaminate(
-            frozen_items, train_index, args.decontam_ngram)
+            frozen_items, train_index, DECONTAM_NGRAM)
         rprint("DECONTAM suite kept=%d quarantine=%d (manual review) sha256=%s"
                % (len(frozen_items), len(quarantine_items), frozen_sha))
         # Paraphrase guard is an OFFLINE pre-flight (paraphrase_preflight), run on
@@ -2060,11 +2110,17 @@ def main():
             # (fsdp2_load_full_state_dict expects DTensors), capture non-persistent
             # buffers (Bug #4, RoPE inv_freq), then rank0 → meta before fully_shard.
             full_sd = model.state_dict()
-            original_sd = {k: v.detach().cpu().clone() for k, v in full_sd.items()
+            # Y6: capture original_sd by REFERENCE (v.detach(), no .cpu().clone()).
+            # model.to(meta) swaps param.data to meta but the state_dict refs keep
+            # the original tensors alive — avoids a full ~70 GiB duplicate copy.
+            # Peak ~108 GiB (bf16 load + fp32 trainable upcast + refs), not ~215.
+            original_sd = {k: v.detach() for k, v in full_sd.items()
                            if not k.endswith(PLE_PARAM_SUFFIX)}
-            ple_sd = {k: v.detach().cpu().clone() for k, v in full_sd.items()
+            # PLE already on CPU (apply_ple_cpu_hook); .cpu() is a no-op ref kept
+            # for the CPU broadcast pickle. Buffers small.
+            ple_sd = {k: v.detach().cpu() for k, v in full_sd.items()
                       if k.endswith(PLE_PARAM_SUFFIX)}
-            meta_buf_sd = {n: b.detach().cpu().clone() for n, b in model.named_buffers()
+            meta_buf_sd = {n: b.detach().cpu() for n, b in model.named_buffers()
                            if n not in full_sd}
             del full_sd
             model = model.to(torch.device("meta"))
@@ -2297,6 +2353,8 @@ def main():
             trainer, lambda name: re.fullmatch(
                 LORA_TARGETS,
                 strip_wrapper_prefixes(name).rsplit(".", 1)[0]) is not None))
+        # Y4: persist fp32 masters per checkpoint (accelerate reads outer .state=empty).
+        trainer.add_callback(MastersSaveCallback(trainer))
 
     # NEW-4: default FRESH; resume only with --resume.
     resume = None
@@ -2311,6 +2369,16 @@ def main():
 
     fla_kernel_gate(packing)  # F22: verify fla hub kernel on the REAL train path too
     trainer.train(resume_from_checkpoint=resume)
+
+    # Y9: re-attach trainer/router_hook refs to callbacks restored from checkpoint
+    # (W4 from_state reconstructs with trainer=None; the refs are not serializable).
+    # This makes the 're-attached post-restore' claim CODE, not a comment.
+    for _cb in trainer.callback_handler.callbacks:
+        if isinstance(_cb, CadenceCallback):
+            _cb.trainer = trainer
+            _cb.router_hook = router_hook
+        elif hasattr(_cb, "trainer") and getattr(_cb, "trainer", None) is None:
+            _cb.trainer = trainer
 
     # NEON #1: WSD decay is scheduled at the END of max_steps; an early stop exits
     # at PEAK LR with zero cooldown. Mandatory COOLDOWN CONTINUATION: resume the

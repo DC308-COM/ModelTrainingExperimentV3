@@ -10,7 +10,10 @@ VAL="${VAL:-$HOME/corpus-work/v3-subset/v3_val.jsonl}"
 # T2: audited selection FILES (audit_v2 outputs; train_texts merges main+replay).
 TRAIN_TEXTS="${TRAIN_TEXTS:-$HOME/corpus-work/audit_v2/train_texts.jsonl}"
 VAL_TEXTS="${VAL_TEXTS:-$HOME/corpus-work/audit_v2/val_texts.jsonl}"
-GENERAL_VAL="${GENERAL_VAL:-$HOME/corpus-work/v3_replay_general.jsonl}"  # Wikipedia 512 general guard
+# Y1: general guard = HELD-OUT eval/general_val.jsonl (disjoint from train), NOT the
+# trained replay head. Defaults to the repo mint (ships with code).
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+GENERAL_VAL="${GENERAL_VAL:-$REPO/eval/general_val.jsonl}"
 REPLAY="${REPLAY:-$HOME/corpus-work/v3-subset/v3_replay.jsonl}"
 SEL_HASH="${SEL_HASH:-}"                                            # audit_v2 selection_hash (REQUIRED)
 BASE="$HOME/models/v3-base"
@@ -31,7 +34,17 @@ REPLAY_TEXTS="${REPLAY_TEXTS:-$HOME/corpus-work/v3_replay_general.jsonl}"
 [ -f "$GENERAL_VAL" ] || { echo "FAIL held-out general_val missing: $GENERAL_VAL"; exit 1; }
 [ -f "$REPLAY_TEXTS" ] || { echo "FAIL replay_texts missing: $REPLAY_TEXTS"; exit 1; }
 grep -q "dataloader_num_workers=0" "$TRAIN" || { echo "FAIL workers!=0"; exit 1; }
-echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, ALL audited files present, workers=0)"
+# Y1: EXECUTE disjoint check — general_val must have ZERO overlap with audited train
+# texts (the guard must be held-out, not trained). Abort before model load on overlap.
+"$PY" - "$GENERAL_VAL" "$TRAIN_TEXTS" <<'PY' || { echo "FAIL Y1 general_val/train overlap"; exit 1; }
+import sys, json, hashlib
+gv, tr = sys.argv[1], sys.argv[2]
+tsha = {hashlib.sha1(json.loads(l)["text"].encode()).hexdigest() for l in open(tr)}
+overlap = sum(1 for l in open(gv) if hashlib.sha1(json.loads(l)["text"].encode()).hexdigest() in tsha)
+print("Y1 disjoint check: general_val/train overlap = %d (must be 0)" % overlap)
+sys.exit(1 if overlap else 0)
+PY
+echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, ALL audited files present, Y1 disjoint, workers=0)"
 
 # T2: consume audited selection files (no re-sampling); selection_hash over them.
 COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --replay-texts $REPLAY_TEXTS \

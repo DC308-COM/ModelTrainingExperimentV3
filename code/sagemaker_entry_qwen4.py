@@ -159,8 +159,7 @@ if hp.get("frozen_eval"):
             os.path.join("/opt/ml/input/data/training", str(hp["frozen_eval"]))]
 if hp.get("frozen_eval_sha256"):
     cmd += ["--frozen-eval-sha256", str(hp["frozen_eval_sha256"])]
-if hp.get("decontam_ngram"):
-    cmd += ["--decontam-ngram", str(hp["decontam_ngram"])]
+# Y5: --decontam-ngram removed (constant 13-gram everywhere; no override).
 # NEON (d): forward eval/val/sampler/resume args (were declared, never forwarded).
 for _flag in ("general_val_corpus", "val_corpus", "gsm8k_val", "frozen_suite_dir", "shelf_weights"):
     if hp.get(_flag):
