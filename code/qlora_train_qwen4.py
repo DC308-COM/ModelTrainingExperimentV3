@@ -111,9 +111,11 @@ from transformers import (
     Qwen4MoeForConditionalGeneration,  # transformers>=5.26.0 (pinned 5.27.1)
     EarlyStoppingCallback,
     TrainerCallback,
-    ExportableState,
     set_seed,
 )
+# W3: ExportableState lives in transformers.trainer_callback on pinned 5.27.1
+# (top-level `from transformers import ExportableState` raises ImportError).
+from transformers.trainer_callback import ExportableState
 from peft import LoraConfig
 from trl import SFTConfig, SFTTrainer
 
@@ -1174,25 +1176,27 @@ class CadenceCallback(TrainerCallback, ExportableState):
     Injected metrics are LOGGED via trainer.log (NEW-2). Runs BEFORE EarlyStopping."""
     GENERAL_KEY = "eval_val_general_512_loss"
 
-    def __init__(self, trainer, router_hook):
+    def __init__(self, trainer=None, router_hook=None):
+        # W4: None defaults so transformers _load_callback_state reconstructs via
+        # type(cb)(**args) with args={}; trainer/router_hook refs re-attached post-restore.
         self.trainer = trainer
         self.router_hook = router_hook
         self.best_general = None
         self.last_general_ppl = None
         self._logged_step = None
 
-    # NEW-C/F9: ExportableState .state/.from_state (plain state_dict is dead code).
-    # best_general/last_general_ppl survive resume.
+    # W4: ExportableState {'args','attributes'} contract (5.27.1 _load_callback_state
+    # does type(cb)(**args) then setattr(attributes)). best_general/ppl survive resume.
     def state(self):
-        return {"best_general": self.best_general, "last_general_ppl": self.last_general_ppl}
+        return {"args": {}, "attributes": {
+            "best_general": self.best_general, "last_general_ppl": self.last_general_ppl}}
 
     @classmethod
     def from_state(cls, state):
-        # Trainer restores via load_state_dict on the live instance; from_state
-        # provided for ExportableState contract completeness.
-        inst = cls.__new__(cls)
-        inst.best_general = state.get("best_general")
-        inst.last_general_ppl = state.get("last_general_ppl")
+        attrs = state.get("attributes", state)
+        inst = cls(trainer=None, router_hook=None)
+        inst.best_general = attrs.get("best_general")
+        inst.last_general_ppl = attrs.get("last_general_ppl")
         inst._logged_step = None
         return inst
 
@@ -1210,7 +1214,8 @@ class CadenceCallback(TrainerCallback, ExportableState):
         # so injected metrics need explicit logging. Log EVERY domain sub-eval
         # (not first-only) so each domain's PPL reaches log_history. General key
         # carries the eval_ prefix (eval_general_512_ppl) for metric_for_best_model.
-        self.trainer.log(dict(metrics))
+        if self.trainer is not None:  # W4: trainer ref may be None post-restore
+            self.trainer.log(dict(metrics))
         # general_512 domain call ONLY → inject best-model metric + regression stop
         if self.GENERAL_KEY in metrics:
             ppl = math.exp(metrics[self.GENERAL_KEY])
@@ -1225,71 +1230,69 @@ class CadenceCallback(TrainerCallback, ExportableState):
                 if cv is not None:
                     metrics["eval_router_load_cv"] = cv
             # NEW-2: log injected metrics (they are not auto-logged)
-            self.trainer.log({"general_512_ppl": ppl, "general_512_regression": regress,
-                              "step": state.global_step})
+            if self.trainer is not None:  # W4
+                self.trainer.log({"general_512_ppl": ppl, "general_512_regression": regress,
+                                  "step": state.global_step})
             if regress > 0.02:
                 rprint("CADENCE HARD STOP: general_512 regression %.3f > 0.02" % regress)
                 control.should_training_stop = True
 
 
-class Fp32MasterOptimizer:
-    """U7 FP32-MASTER DESIGN (resolves SHODAN/Neuromancer): MixedPrecisionPolicy
-    (param_dtype=bf16) casts trainable FSDP shards to bf16, voiding a naive fp32
-    upcast. Classic master-weight scheme: optimizer holds a separate fp32 MASTER
-    copy of each trainable param (1.326B*4B=5.3GB total, ~1.3GB/card); grads
-    accumulated fp32; optimizer steps the masters; after each step cast master->
-    shard dtype (bf16) into the FSDP shard. Frozen base stays bf16 shards (memory
-    unchanged). T7 gate asserts fp32 MASTER exists + optimizer state dtype fp32."""
+class Fp32MasterOptimizer(torch.optim.Optimizer):
+    """U7/W1 FP32-MASTER DESIGN, a REAL torch.optim.Optimizer subclass (W1: a plain
+    wrapper broke get_scheduler(optimizer=...) at train() entry — TypeError).
+    MixedPrecisionPolicy(param_dtype=bf16) casts trainable FSDP shards to bf16; the
+    fp32 MASTER copy lives here (1.326B*4B=5.3GB total, ~1.3GB/card). param_groups
+    reference the fp32 masters (shared with the inner optimizer so the LR scheduler
+    scales the inner LR). step(): copy shard grads (fp32 reduce) -> masters, inner
+    optimizer steps masters, cast master->shard dtype into the FSDP shard. Frozen
+    base stays bf16 shards. T7 gate asserts fp32 MASTER exists + dtype fp32.
+    NOTE(verifier): apply_full_ft_mask upcasts trainables BEFORE fully_shard, so
+    shards may already be fp32 (masters then a redundant copy) — print shard dtype
+    at the gate; if fp32, the master scheme is belt-and-braces (memory accounting)."""
     def __init__(self, model, optimizer_cls, lr, **kw):
-        import torch
-        self._torch = torch
         self.trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-        # fp32 MASTER copies (the authoritative weights).
-        self.masters = [p.detach().clone().float() for _, p in self.trainable]
-        for m in self.masters:
-            m.requires_grad_(True)
-        self.opt = optimizer_cls(self.masters, lr=lr, **kw)
+        self.masters = [p.detach().clone().float().requires_grad_(True) for _, p in self.trainable]
+        defaults = dict(lr=lr, **kw)
+        super().__init__(self.masters, defaults)  # param_groups = fp32 masters
+        self.inner = optimizer_cls(self.masters, lr=lr, **kw)
+        # W1: SHARE param_groups with inner so get_scheduler scales the inner LR.
+        self.param_groups = self.inner.param_groups
         self.shard_dtype = self.trainable[0][1].dtype if self.trainable else torch.bfloat16
 
-    @property
-    def param_groups(self):
-        return self.opt.param_groups
-
     def zero_grad(self, set_to_none=True):
-        self.opt.zero_grad(set_to_none=set_to_none)
+        self.inner.zero_grad(set_to_none=set_to_none)
         for _, p in self.trainable:
             p.grad = None
 
+    @torch.no_grad()
     def step(self, closure=None):
-        torch = self._torch
         # copy FSDP-shard grads (fp32 reduce) into fp32 masters
         for (_, p), m in zip(self.trainable, self.masters):
             if p.grad is not None:
                 m.grad = p.grad.detach().float()
-        loss = self.opt.step(closure)
+        loss = self.inner.step(closure)
         # cast master -> shard dtype into the FSDP shard
-        with torch.no_grad():
-            for (_, p), m in zip(self.trainable, self.masters):
-                p.data.copy_(m.to(p.dtype))
+        for (_, p), m in zip(self.trainable, self.masters):
+            p.data.copy_(m.to(p.dtype))
         return loss
 
     def state_dict(self):
         # V3: include the fp32 MASTERS so resume restores them (not just opt state).
-        return {"opt": self.opt.state_dict(),
+        return {"opt": self.inner.state_dict(),
                 "masters": [m.detach().cpu().clone() for m in self.masters]}
 
     def load_state_dict(self, sd):
         # V3: restore opt state AND fp32 masters; re-sync masters->shards.
-        import torch
         if isinstance(sd, dict) and "masters" in sd:
-            self.opt.load_state_dict(sd["opt"])
+            self.inner.load_state_dict(sd["opt"])
             with torch.no_grad():
                 for m, saved in zip(self.masters, sd["masters"]):
                     m.copy_(saved.to(m.device))
                 for (_, p), m in zip(self.trainable, self.masters):
                     p.data.copy_(m.to(p.dtype))
         else:
-            self.opt.load_state_dict(sd)  # legacy opt-only state dict
+            self.inner.load_state_dict(sd)  # legacy opt-only state dict
 
     def master_dtype(self):
         return str(self.masters[0].dtype) if self.masters else "none"
@@ -1328,6 +1331,29 @@ class WSDTrainer:
 
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
+
+    def _load_optimizer_and_scheduler(self, checkpoint_path):
+        # W2: in cooldown mode SKIP scheduler.pt restore — transformers calls this
+        # AFTER the cooldown scheduler rebuild (trainer.py:1854), restoring
+        # last_epoch from the pre-cooldown checkpoint -> cooldown runs FLAT at
+        # min_lr, never anneals. Hide scheduler.pt during the load so the rebuilt
+        # cooldown scheduler (last_epoch=0) survives; optimizer momentum still loads.
+        if getattr(self, "_cooldown_mode", False):
+            sch = os.path.join(checkpoint_path, "scheduler.pt")
+            hidden = sch + ".cooldown-hide"
+            moved = os.path.exists(sch)
+            if moved:
+                os.replace(sch, hidden)
+            try:
+                super()._load_optimizer_and_scheduler(checkpoint_path)
+            finally:
+                if moved:
+                    os.replace(hidden, sch)
+            # ensure the cooldown scheduler is fresh (last_epoch reset)
+            if self.lr_scheduler is not None:
+                self.lr_scheduler.last_epoch = 0
+            return
+        super()._load_optimizer_and_scheduler(checkpoint_path)
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         import torch
@@ -1380,13 +1406,20 @@ class FrozenSuiteEvalCallback(TrainerCallback):
                 if "text" not in it and "question" in it:
                     it["text"] = it["question"]
         if frozen_suite_dir and os.path.isdir(frozen_suite_dir):
-            # R6: walk subdirs too (public_ood/* nested components must load).
-            for root, _dirs, files in os.walk(frozen_suite_dir):
-                for fn in files:
-                    if fn.endswith(".jsonl"):
-                        full = os.path.join(root, fn)
-                        rel = os.path.relpath(full, frozen_suite_dir)[:-6]
-                        self.suite[rel] = [json.loads(l) for l in open(full) if l.strip()]
+            # W6: load ONLY manifest-listed components (a bare os.walk over eval/
+            # sweeps general_val.jsonl / v3_replay_general.jsonl / train_texts into
+            # the suite as bogus mcq components). Manifest-absent -> fail-CLOSED.
+            man = os.path.join(frozen_suite_dir, "manifest.json")
+            if not os.path.exists(man):
+                raise RuntimeError("W6: frozen_suite_dir %s has NO manifest.json — "
+                                   "fail-closed (cannot enumerate suite components)" % frozen_suite_dir)
+            comps = json.load(open(man)).get("components", {})
+            for rel, comp in comps.items():
+                if comp.get("kind") == "general":
+                    continue  # general_val is the guard, not a scored suite component
+                full = os.path.join(frozen_suite_dir, comp["file"])
+                if os.path.exists(full):
+                    self.suite[rel] = [json.loads(l) for l in open(full) if l.strip()]
         rprint("FROZEN_SUITE_EVAL gsm8k_val=%d suite_components=%s"
                % (len(self.gsm8k_val), list(self.suite)))
 
@@ -1420,6 +1453,10 @@ class FrozenSuiteEvalCallback(TrainerCallback):
                     if actual != comp["sha256"]:
                         raise RuntimeError("U6: frozen suite %s sha256 MISMATCH — not frozen" % name)
             cutoff = m.get("knowledge_cutoff") or m.get("cutoff") or m.get("corpus_cutoff")
+        elif self.frozen_suite_dir:
+            # W6: manifest-absent fail-CLOSED (cannot verify frozen suite integrity).
+            raise RuntimeError("W6: frozen_suite_dir %s has NO manifest.json — fail-closed"
+                               % self.frozen_suite_dir)
         else:
             cutoff = None
         # V7: use the prebuilt index from RAW selected texts (main(), before TRL
@@ -2072,6 +2109,7 @@ def main():
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         save_only_model=False,  # decision B: full optimizer/scheduler resume (~0.7 GB)
+        restore_callback_states_from_checkpoint=True,  # W4: restore best_general/patience
         eval_strategy="steps",
         eval_steps=args.eval_steps,
         load_best_model_at_end=True,

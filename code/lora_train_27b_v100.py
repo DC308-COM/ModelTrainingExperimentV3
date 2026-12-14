@@ -35,8 +35,10 @@ import torch
 from datasets import load_dataset, concatenate_datasets
 from transformers import (
     AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig,
-    EarlyStoppingCallback, TrainerCallback, ExportableState, set_seed,
+    EarlyStoppingCallback, TrainerCallback, set_seed,
 )
+# W3: ExportableState is in transformers.trainer_callback on pinned 5.27.1.
+from transformers.trainer_callback import ExportableState
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from peft.optimizers import create_loraplus_optimizer
 from trl import SFTConfig, SFTTrainer
@@ -69,7 +71,9 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
     dict key 'val_general_512' + '_loss'); KEY must match that prefix."""
     KEY = "eval_val_general_512_loss"
 
-    def __init__(self, trainer):
+    def __init__(self, trainer=None):
+        # W4: trainer=None default so transformers _load_callback_state can
+        # reconstruct via type(cb)(**args) with args={} (trainer ref re-attached).
         self.trainer = trainer
         self.best_general = None
         self.last_general_ppl = None
@@ -81,15 +85,19 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
         self.best_general = sd.get("best_general")
         self.last_general_ppl = sd.get("last_general_ppl")
 
-    # R4: ExportableState contract (state/from_state) so best_general survives resume.
+    # W4: ExportableState {'args','attributes'} contract (transformers 5.27.1
+    # _load_callback_state does type(cb)(**args) then setattr(attributes)). args={}
+    # (trainer ref re-attached post-restore); attributes carry best_general/ppl.
     def state(self):
-        return self.state_dict()
+        return {"args": {}, "attributes": {
+            "best_general": self.best_general, "last_general_ppl": self.last_general_ppl}}
 
     @classmethod
     def from_state(cls, state):
-        inst = cls.__new__(cls)
-        inst.best_general = state.get("best_general")
-        inst.last_general_ppl = state.get("last_general_ppl")
+        attrs = state.get("attributes", state)
+        inst = cls(trainer=None)
+        inst.best_general = attrs.get("best_general")
+        inst.last_general_ppl = attrs.get("last_general_ppl")
         return inst
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
@@ -102,7 +110,8 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
         regress = ppl / self.best_general - 1.0
         metrics["eval_general_512_ppl"] = ppl
         metrics["eval_general_512_regression"] = regress
-        self.trainer.log({"eval_general_512_ppl": ppl, "eval_general_512_regression": regress})
+        if self.trainer is not None:  # W4: trainer ref may be None post-restore
+            self.trainer.log({"eval_general_512_ppl": ppl, "eval_general_512_regression": regress})
         if regress > 0.02:
             rprint("GENERAL_GUARD HARD STOP: general_512 regression %.4f > 0.02" % regress)
             control.should_training_stop = True
@@ -138,6 +147,25 @@ class LoRAPlusWSDTrainer(SFTTrainer):
 
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
+
+    def _load_optimizer_and_scheduler(self, checkpoint_path):
+        # W2: cooldown mode SKIP scheduler.pt restore (else last_epoch restored ->
+        # cooldown runs FLAT at min_lr, never anneals). Hide scheduler.pt during load.
+        if getattr(self, "_cooldown_mode", False):
+            sch = os.path.join(checkpoint_path, "scheduler.pt")
+            hidden = sch + ".cooldown-hide"
+            moved = os.path.exists(sch)
+            if moved:
+                os.replace(sch, hidden)
+            try:
+                super()._load_optimizer_and_scheduler(checkpoint_path)
+            finally:
+                if moved:
+                    os.replace(hidden, sch)
+            if self.lr_scheduler is not None:
+                self.lr_scheduler.last_epoch = 0
+            return
+        super()._load_optimizer_and_scheduler(checkpoint_path)
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         # S3: after resume-from-best for cooldown, rebuild scheduler with the
@@ -349,6 +377,7 @@ def main():
         optim="adamw_torch", logging_steps=10,
         save_steps=args.save_steps, save_total_limit=6, eval_strategy="steps",
         eval_steps=args.eval_steps, load_best_model_at_end=True,
+        restore_callback_states_from_checkpoint=True,  # W4: restore best_general/patience
         metric_for_best_model="eval_general_512_ppl", greater_is_better=False,
         report_to="none", seed=args.seed, ddp_find_unused_parameters=False,
         # PLUTO LAUNCH CHECKLIST (mandatory): dataloader_num_workers=0 — pluto
@@ -432,8 +461,12 @@ def main():
     if cooldown_ckpts:
         dw = _shared.soup_delta_w(cooldown_ckpts, lora=True)
         if RANK == 0:
+            # W7: strip peft base_model.model. prefix so keys are base-model FQNs
+            # (deliverable via scripts/merge_lora_27b.py into the Heretic base).
+            dw = {k.replace("base_model.model.", ""): v for k, v in dw.items()}
             torch.save(dw, os.path.join(args.output_dir, "soup_delta_w.pt"))
-            rprint("SOUP averaged DeltaW across %d cooldown ckpts → soup_delta_w.pt" % len(cooldown_ckpts))
+            rprint("SOUP averaged DeltaW across %d cooldown ckpts (prefix stripped) → soup_delta_w.pt"
+                   % len(cooldown_ckpts))
     rprint("LORA_27B_V100 DONE steps=%d best=%s time=%.1fs"
            % (trainer.state.global_step, trainer.state.best_model_checkpoint, time.time() - t0))
 

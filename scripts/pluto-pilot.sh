@@ -24,13 +24,16 @@ avail_gib=$(( $(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1048576 ))
 [ "$avail_gib" -ge 70 ] || { echo "FAIL MemAvailable ${avail_gib}GiB < 70 (HOLD; do NOT touch win11 VM)"; exit 1; }
 systemctl --user is-active --quiet strata-flashnext && { echo "FAIL strata running (stop approved)"; exit 1; } || true
 [ -n "$SEL_HASH" ] || { echo "FAIL SEL_HASH empty — audit_v2 selection_hash required"; exit 1; }
-[ -f "$TRAIN_TEXTS" ] || { echo "FAIL audited train_texts missing (audit_v2 data commit pending)"; exit 1; }
+# W5: existence-check ALL audited files BEFORE model load (no late abort).
+REPLAY_TEXTS="${REPLAY_TEXTS:-$HOME/corpus-work/v3_replay_general.jsonl}"
+[ -f "$TRAIN_TEXTS" ] || { echo "FAIL audited train_texts missing: $TRAIN_TEXTS"; exit 1; }
+[ -f "$VAL_TEXTS" ] || { echo "FAIL audited val_texts missing: $VAL_TEXTS"; exit 1; }
+[ -f "$GENERAL_VAL" ] || { echo "FAIL held-out general_val missing: $GENERAL_VAL"; exit 1; }
+[ -f "$REPLAY_TEXTS" ] || { echo "FAIL replay_texts missing: $REPLAY_TEXTS"; exit 1; }
 grep -q "dataloader_num_workers=0" "$TRAIN" || { echo "FAIL workers!=0"; exit 1; }
-echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, audited files present, workers=0)"
+echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, ALL audited files present, workers=0)"
 
 # T2: consume audited selection files (no re-sampling); selection_hash over them.
-# U3: --replay-texts (audited Wikipedia general) feeds the general_512 carve fallback.
-REPLAY_TEXTS="${REPLAY_TEXTS:-$HOME/corpus-work/v3_replay_general.jsonl}"
 COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --replay-texts $REPLAY_TEXTS \
   --general-val-corpus $GENERAL_VAL --model-path $BASE --audited-selection-hash $SEL_HASH \
   --seq-len 1024 --batch-size 1 --grad-accum 3 --eval-steps 50 --save-steps 50 --seed 42"

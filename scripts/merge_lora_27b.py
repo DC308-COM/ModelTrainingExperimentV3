@@ -1,0 +1,48 @@
+"""W7: 27B Heretic LoRA delivery merge. Adds the averaged DeltaW soup
+(soup_delta_w.pt, keys = base-model FQNs, peft base_model.model. prefix already
+stripped at write) into the frozen Heretic base weights, saves a merged model.
+
+DeltaW = (alpha/r)*B@A averaged across cooldown checkpoints (NEON #2 — NEVER
+average lora_A/lora_B separately). The soup is the effective weight update; merging
+is exact (W_base + DeltaW). For a rank-r adapter file instead, SVD-truncate DeltaW.
+
+Usage:
+  python merge_lora_27b.py --base ~/models/v3-base \
+      --soup ~/corpus-work/v3-lora-out/soup_delta_w.pt --out ~/models/v3-merged
+"""
+import argparse, os, torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--base", required=True, help="Heretic base model path (text-only Qwen3_5)")
+ap.add_argument("--soup", required=True, help="soup_delta_w.pt (base-FQN keys, prefix stripped)")
+ap.add_argument("--out", required=True, help="merged model output dir")
+ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16", "float32"])
+args = ap.parse_args()
+
+dtype = getattr(torch, args.dtype)
+print("loading base %s (%s)..." % (args.base, args.dtype), flush=True)
+model = AutoModelForCausalLM.from_pretrained(args.base, dtype=dtype, device_map="cpu")
+tok = AutoTokenizer.from_pretrained(args.base)
+dw = torch.load(args.soup, map_location="cpu", weights_only=True)
+print("soup DeltaW tensors: %d" % len(dw), flush=True)
+
+params = dict(model.named_parameters())
+merged, missing = 0, []
+with torch.no_grad():
+    for name, delta in dw.items():
+        # soup keys end with the module path (e.g. ...q_proj.); weight key adds .weight
+        wk = name + "weight" if not name.endswith(".weight") else name
+        if wk not in params:
+            missing.append(wk); continue
+        p = params[wk]
+        p.data.add_(delta.to(p.dtype).to(p.device))
+        merged += 1
+if missing:
+    raise RuntimeError("W7 merge: %d soup keys not found in base (first 5: %s) — "
+                       "key contract mismatch" % (len(missing), missing[:5]))
+print("MERGE_LORA_27B merged %d tensors (0 missing)" % merged, flush=True)
+os.makedirs(args.out, exist_ok=True)
+model.save_pretrained(args.out, safe_serialization=True)
+tok.save_pretrained(args.out)
+print("MERGE_LORA_27B_DONE out=%s" % args.out, flush=True)

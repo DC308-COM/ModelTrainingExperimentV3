@@ -668,12 +668,22 @@
  "fp32_master_design": {
   "decision": "U7 classic master-weight scheme (resolves SHODAN/Neuromancer contradiction)",
   "detail": "MixedPrecisionPolicy(param_dtype=bf16) casts trainable FSDP shards to bf16; a naive fp32 upcast of shards is VOID. Fp32MasterOptimizer holds a separate fp32 MASTER copy of trainable params (1.326B*4B=5.3GB total, ~1.3GB/card); grads accumulated fp32; optimizer steps masters; after each step cast master->bf16 into the FSDP shard. Frozen base stays bf16 shards (memory unchanged).",
-  "T7_gate": "assert fp32 MASTER exists + master dtype fp32 (NOT shard dtype); print evidence at create_optimizer"
+  "T7_gate": "assert fp32 MASTER exists + master dtype fp32 (NOT shard dtype); print evidence at create_optimizer",
+  "verifier_caveat": "apply_full_ft_mask upcasts trainables BEFORE fully_shard, so shards may already be fp32 -> masters possibly a redundant copy. T7_SHARD_EVIDENCE prints shard dtype at the gate; if fp32, the master scheme is belt-and-braces (memory accounting: ~1.3GB/card extra). W1 made Fp32MasterOptimizer a real torch.optim.Optimizer subclass (get_scheduler accepts)."
  },
  "general_val_holdout": {
   "V1": "general_512 guard = eval/general_val.jsonl, 512 Wikipedia chunks DISJOINT from the audited replay selection (stride400 offset200 vs replay offset0; 1 train-overlap chunk excluded during mint; verified 0 exact overlap with train_texts).",
   "selection_hash_unchanged": "train selection unchanged (general_val is held-out, never trained); selection_hash 588604dc... still binds. general_val exclusion recorded here.",
   "required": "--general-val-corpus REQUIRED on real runs (defaults to repo eval/general_val.jsonl); --allow-train-guard loud escape only",
   "excluded_train_overlap_during_mint": 1
+ },
+ "batch9_W_fixes": {
+  "W1": "Fp32MasterOptimizer subclasses torch.optim.Optimizer (get_scheduler TypeError fixed)",
+  "W2": "cooldown _load_optimizer_and_scheduler skips scheduler.pt (last_epoch not restored -> anneals not flat)",
+  "W3": "ExportableState from transformers.trainer_callback (5.27.1)",
+  "W4": "callback state {args,attributes} contract + restore_callback_states_from_checkpoint=True",
+  "W5": "pilot gates check all audited files",
+  "W6": "suite loads manifest components only, manifest-absent fail-closed",
+  "W7": "27B soup strips base_model.model. prefix + scripts/merge_lora_27b.py"
  }
 }
