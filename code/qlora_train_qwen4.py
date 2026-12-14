@@ -1154,28 +1154,62 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         rprint("FROZEN_SUITE_EVAL gsm8k_val=%d suite_components=%s"
                % (len(self.gsm8k_val), list(self.suite)))
 
-    def _gsm8k_accuracy(self):
-        # TODO(live): generate model answers + scoring.score_exact_match per item.
-        # Scaffold returns None until the generation harness is wired.
-        return None
+    def _runtime(self):
+        import sys, importlib
+        evaldir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval")
+        if evaldir not in sys.path:
+            sys.path.insert(0, evaldir)
+        return importlib.import_module("eval_runtime")
 
     def on_save(self, args, state, control, **kwargs):
-        acc = self._gsm8k_accuracy()
+        # F3: cheap exact-match components via model.generate (left padding,
+        # per-component max_new_tokens, stop strings). GSM8K accuracy = general guard.
+        if not self.suite and not self.gsm8k_val:
+            return
+        rt = self._runtime()
+        tok = self.trainer.processing_class
+        suite = dict(self.suite)
+        if self.gsm8k_val:
+            suite["gsm8k_val"] = self.gsm8k_val
+        try:
+            scores = rt.score_exact_components(self.trainer.model, tok, suite)
+        except Exception as e:
+            rprint("FROZEN_SUITE_EVAL save error (non-fatal): %r" % e)
+            return
+        self.trainer.log({f"suite_{k}": v["value"] for k, v in scores.items()
+                          if v["value"] is not None} | {"step": state.global_step})
+        acc = scores.get("gsm8k_val", scores.get("gsm8k_test", {})).get("value")
         if acc is not None:
             if self.best_gsm8k_acc is None or acc > self.best_gsm8k_acc:
                 self.best_gsm8k_acc = acc
             regress = 1.0 - acc / self.best_gsm8k_acc if self.best_gsm8k_acc else 0.0
-            self.trainer.log({"gsm8k_acc": acc, "gsm8k_acc_regression": regress,
-                              "step": state.global_step})
+            self.trainer.log({"gsm8k_acc": acc, "gsm8k_acc_regression": regress})
             if regress > 0.02:
                 rprint("FROZEN_SUITE HARD STOP: GSM8K accuracy regression %.3f > 0.02" % regress)
                 control.should_training_stop = True
-        # cheap exact-match components (time_holdout recall / MATH-clean / MCQ):
-        # TODO(live) run + log per component at saves.
 
     def on_train_end(self, args, state, control, **kwargs):
-        # judged novel_reasoning 500 at final + best (judge cost) — TODO(live) judge.
-        rprint("FROZEN_SUITE_EVAL final: judged novel_reasoning pending (judge endpoint)")
+        # F3: judged novel_reasoning 500 at final/best via Tencent hy4 (independent
+        # of trained base). Judge model+version recorded in manifest.
+        novel = self.suite.get("novel_reasoning")
+        if not novel:
+            return
+        rt = self._runtime()
+        tok = self.trainer.processing_class
+        try:
+            prompts = [it["text"] for it in novel]
+            resp = rt.batch_generate(self.trainer.model, tok, prompts, "novel")
+            import subprocess
+            key = subprocess.check_output(["pass", "show", "tencent/api-key"]).decode().strip()
+            verdicts = rt.judge_novel(novel, resp, key=key)
+            avg = sum(v["score"] for v in verdicts) / len(verdicts) if verdicts else 0
+            self.trainer.log({"novel_reasoning_judged_avg": avg, "judge_model": rt.JUDGE_MODEL})
+            rprint("FROZEN_SUITE_EVAL final: novel_reasoning judged avg=%.3f judge=%s"
+                   % (avg, rt.JUDGE_MODEL))
+            json.dump({"judge_model": rt.JUDGE_MODEL, "avg": avg, "verdicts": verdicts},
+                      open(os.path.join(args.output_dir, "novel_judged.json"), "w"), indent=1)
+        except Exception as e:
+            rprint("FROZEN_SUITE_EVAL final judge error (non-fatal): %r" % e)
 
 
 # =============================================================================

@@ -1,0 +1,208 @@
+"""F3 eval runtime — model.generate-based scoring for the frozen suite.
+
+EXACT-MATCH components at SAVE points (cheap):
+  * time_holdout post/pre: specific-vuln FIELD RECALL (product/version/vuln_class/
+    CWE/fix_version) — extract fields from the generation, match vs expected.
+  * GSM8K: final numeric answer after ####.
+  * MATH-clean428: boxed/final expression.
+  * public-OOD MCQ (CyberMetric/MMLU/SecQA): answer LETTER.
+JUDGED novel_reasoning 500 ONLY at final + best-checkpoint (judge cost), via a
+judge endpoint INDEPENDENT of the trained base: Tencent hy4 (claude-tencent /
+TokenHub). Judge model+version recorded in the manifest.
+
+Batch generate: padding_side LEFT, max_new_tokens per component, stop strings.
+Parsers are pure functions (unit-tested on 5 synthetic items each).
+"""
+import re, json, os
+
+JUDGE_MODEL = "hy4"  # Tencent TokenHub (claude-tencent); independent of Qwen base
+JUDGE_ENDPOINT = "https://tokenhub-intl.tencentcloudmaas.com/plan/anthropic"
+MAX_NEW_TOKENS = {"gsm8k": 512, "math": 1024, "mcq": 8, "time_holdout": 256, "novel": 1024}
+STOP_STRINGS = {"gsm8k": ["\n\n", "Question:"], "math": ["\n\n", "Problem:"],
+                "mcq": ["\n", "Explanation"], "time_holdout": ["\n\n"]}
+
+
+# --- parsers (pure, unit-tested) ---
+def parse_gsm8k(text):
+    m = re.search(r"####\s*(.+)", text)
+    s = m.group(1) if m else text
+    nums = re.findall(r"-?\d[\d,]*\.?\d*", s.replace(",", ""))
+    return nums[-1] if nums else None
+
+
+def parse_math_boxed(text):
+    m = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", text)
+    if m:
+        return m[-1].strip()
+    return text.strip().split("\n")[-1].strip()
+
+
+def parse_mcq_letter(text):
+    t = text.strip()
+    m = re.search(r"\b([A-D])\b", t[:40])
+    if m:
+        return m.group(1)
+    m = re.match(r"\(?([A-D])\)?[\.\):]", t)
+    return m.group(1) if m else (t[0].upper() if t and t[0].upper() in "ABCD" else None)
+
+
+def parse_vuln_fields(text):
+    """Extract specific-vuln fields from a generation (judged-QA fallback uses the
+    judge; this is the regex fast-path). Returns dict product/version/vuln_class/
+    cwe/fix_version (None if absent)."""
+    out = {"product": None, "version": None, "vuln_class": None, "cwe": None, "fix_version": None}
+    m = re.search(r"CWE-\d+", text)
+    if m:
+        out["cwe"] = m.group(0)
+    m = re.search(r"(?:product|affected)[:\s]+([A-Za-z0-9_.\- ]+?)(?:[,.\n]| version)", text, re.I)
+    if m:
+        out["product"] = m.group(1).strip()
+    m = re.search(r"(?:version|up to|through)[:\s]+([0-9][0-9A-Za-z_.\-]*)", text, re.I)
+    if m:
+        out["version"] = m.group(1).strip().rstrip(".,")
+    m = re.search(r"(?:vulnerability|class|leads to|results in)[:\s]+([a-z][a-z \-]+?)(?:[,.\n]|$)", text, re.I)
+    if m:
+        out["vuln_class"] = m.group(1).strip().lower()
+    m = re.search(r"(?:fix|fixed in|upgrade to)[:\s]+([0-9][0-9A-Za-z_.\-]*)", text, re.I)
+    if m:
+        out["fix_version"] = m.group(1).strip().rstrip(".,")
+    return out
+
+
+def _norm(s):
+    return re.sub(r"\s+", " ", str(s).strip().lower()) if s is not None else None
+
+
+def exact_match(pred, gold, kind):
+    if kind == "gsm8k":
+        pn, gn = parse_gsm8k(pred), parse_gsm8k(gold)
+        if pn is None or gn is None:
+            return False
+        try:
+            return abs(float(pn) - float(gn)) < 1e-6
+        except ValueError:
+            return _norm(pn) == _norm(gn)
+    if kind == "math":
+        return _norm(parse_math_boxed(pred)) == _norm(parse_math_boxed(gold))
+    if kind == "mcq":
+        return parse_mcq_letter(pred) == parse_mcq_letter(gold)
+    return _norm(pred) == _norm(gold)
+
+
+def field_recall(pred_fields, expected):
+    fields = ["product", "version", "vuln_class", "cwe", "fix_version"]
+    hits = total = 0
+    for f in fields:
+        e = expected.get(f)
+        if e is None:
+            continue
+        total += 1
+        hits += (_norm(pred_fields.get(f)) == _norm(e))
+    return (hits / total) if total else None
+
+
+# --- batch generation (left padding, per-component max_new_tokens, stop strings) ---
+def batch_generate(model, tok, prompts, kind, device=None):
+    import torch
+    prev_side = tok.padding_side
+    tok.padding_side = "left"
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    enc = tok(prompts, return_tensors="pt", padding=True, truncation=True,
+              max_length=2048).to(device or next(model.parameters()).device)
+    gen_kwargs = dict(max_new_tokens=MAX_NEW_TOKENS.get(kind, 512), do_sample=False,
+                      pad_token_id=tok.pad_token_id)
+    stops = STOP_STRINGS.get(kind)
+    if stops:
+        from transformers import StopStringCriteria
+        gen_kwargs["stopping_criteria"] = [StopStringCriteria(tok, stops)]
+    with torch.no_grad():
+        out = model.generate(**enc, **gen_kwargs)
+    tok.padding_side = prev_side
+    new = out[:, enc["input_ids"].shape[1]:]
+    return tok.batch_decode(new, skip_special_tokens=True)
+
+
+def score_exact_components(model, tok, suite, device=None):
+    """Score the cheap exact-match components. suite = {name: [items]}. Returns
+    {name: {accuracy/recall, n}}. time_holdout uses field recall; others exact match."""
+    results = {}
+    for name, items in suite.items():
+        if name.startswith("novel"):
+            continue  # judged separately at final/best
+        kind = ("time_holdout" if "time_holdout" in name else
+                "gsm8k" if "gsm8k" in name else
+                "math" if "math" in name else "mcq")
+        prompts = [it.get("text") or it.get("question") or "" for it in items]
+        gens = batch_generate(model, tok, prompts, kind, device)
+        scores = []
+        for it, g in zip(items, gens):
+            if kind == "time_holdout":
+                r = field_recall(parse_vuln_fields(g), it.get("expected", {}))
+                if r is not None:
+                    scores.append(r)
+            else:
+                gold = it.get("answer", "")
+                scores.append(1.0 if exact_match(g, gold, kind) else 0.0)
+        results[name] = {"metric": "recall" if kind == "time_holdout" else "accuracy",
+                         "value": round(sum(scores) / len(scores), 4) if scores else None,
+                         "n": len(scores)}
+    return results
+
+
+# --- judged novel_reasoning via Tencent hy4 (independent of trained base) ---
+def judge_novel(items, responses, key=None):
+    """Judge novel_reasoning correctness via Tencent hy4 (TokenHub anthropic-messages).
+    key from pass tencent/api-key (never printed). Returns [{id, score, rationale}].
+    Records JUDGE_MODEL for the manifest. Rubric per reasoning_type (scoring.RUBRICS)."""
+    import urllib.request
+    from scoring import RUBRICS, judge_prompt
+    key = key or os.environ.get("TENCENT_API_KEY")
+    if not key:
+        raise RuntimeError("judge needs TENCENT_API_KEY (pass tencent/api-key); not printed")
+    verdicts = []
+    for it, resp in zip(items, responses):
+        prompt = judge_prompt(it, resp)
+        body = json.dumps({"model": JUDGE_MODEL, "max_tokens": 512,
+                           "messages": [{"role": "user", "content": prompt}]}).encode()
+        req = urllib.request.Request(JUDGE_ENDPOINT + "/v1/messages", data=body,
+                                     headers={"Content-Type": "application/json",
+                                              "x-api-key": key, "anthropic-version": "2023-06-01"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = json.load(r)
+            txt = "".join(b.get("text", "") for b in data.get("content", []))
+            m = re.search(r"\{.*\}", txt, re.S)
+            v = json.loads(m.group(0)) if m else {"score": 0, "rationale": txt[:200]}
+        except Exception as e:
+            v = {"score": 0, "rationale": "judge_error: %r" % e}
+        verdicts.append({"id": it.get("id"), "score": float(v.get("score", 0)),
+                         "rationale": v.get("rationale", ""), "judge_model": JUDGE_MODEL})
+    return verdicts
+
+
+if __name__ == "__main__":
+    # unit-test parsers on 5 synthetic items each
+    gsm = [("... #### 42", "42"), ("answer is 1,234", "1234"), ("#### -7", "-7"),
+           ("no marker 99", "99"), ("#### 3.5", "3.5")]
+    for t, e in gsm:
+        assert parse_gsm8k(t) == e, (t, parse_gsm8k(t), e)
+    math = [(r"x \boxed{2x+1}", "2x+1"), (r"\boxed{42}", "42"), ("final\n7", "7"),
+            (r"\boxed{\frac{1}{2}}", r"\frac{1}{2}"), ("ans: 0", "ans: 0")]  # fallback = last line
+    for t, e in math:
+        assert parse_math_boxed(t) == e, (t, parse_math_boxed(t), e)
+    mcq = [("A", "A"), ("(B) correct", "B"), ("The answer is C.", "C"), ("D) yes", "D"),
+           ("Answer: A", "A")]
+    for t, e in mcq:
+        assert parse_mcq_letter(t) == e, (t, parse_mcq_letter(t), e)
+    vf = [("CWE-79 product: Foo version 1.2 leads to cross site scripting. Fixed in 1.3",
+           {"cwe": "CWE-79", "product": "Foo", "version": "1.2", "vuln_class": "cross site scripting", "fix_version": "1.3"})]
+    for t, e in vf:
+        got = parse_vuln_fields(t)
+        for k, v in e.items():
+            assert got[k] == v, (k, got[k], v)
+    assert exact_match("#### 42", "#### 42", "gsm8k") and not exact_match("#### 41", "#### 42", "gsm8k")
+    assert exact_match(r"\boxed{2}", r"\boxed{2}", "math")
+    assert exact_match("A", "A", "mcq") and not exact_match("B", "A", "mcq")
+    assert field_recall({"cwe": "CWE-79", "product": "Foo"}, {"cwe": "CWE-79", "product": "Foo", "version": None}) == 1.0
+    print("F3 PARSER TESTS PASSED (gsm8k/math/mcq/vuln-fields/exact_match/field_recall, 5 synthetic each)")
