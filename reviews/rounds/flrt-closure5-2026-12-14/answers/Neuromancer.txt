@@ -1,0 +1,121 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=58 finish=stop secs=843
+
+Now I have thoroughly examined the code at the committed tree. Let me compile the full verification.
+
+---
+
+## FLRT CLOSURE ROUND 5 — FULL VERIFICATION
+
+### PART 1: CLAIMED FIXES — VERIFIED
+
+| Claim | Status | Evidence |
+|---|---|---|
+| **fp32-trainable-only upcast** | ✅ **FIXED** | `apply_full_ft_mask()` lines 296-299: iterates `mods[n].parameters(recurse=False)`, sets `p.data = p.data.float()` ONLY on trainable modules. Frozen base stays bf16. The ~224 GiB/rank whole-model fp32 load is avoided. |
+| **rank0-only load** | ✅ **FIXED** | Lines 1616-1626: non-rank0 does `from_config` + `init_empty_weights()` — zero weight materialization. Rank0 does full `from_pretrained`. `ram_preflight()` also skips non-rank0 (lines 219-221). Host RAM preflight is 113 GiB, NOT the old 76.3 GiB (line 147). |
+| **uniform val carve** | ✅ **FIXED** | Lines 1696-1703: `ds_shuf = ds.shuffle(seed=args.seed)` then `val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))` — uniform head slice. Remainder goes to `weighted_sample()` for training. The old tail-of-weighted-sorted distribution-skew is gone. |
+| **D10 gates in 27B trainer** | ✅ **FIXED** | `lora_train_27b_v100.py` lines 254-283: imported shared helpers `assert_merge_complete`, `resolve_holdout_sources`+`filter_holdout`, `filter_pre_cutoff_ids`, `assert_selection_hash`. All D10 gates present. |
+| **prune non-empty guard** | ✅ **FIXED** | `TrainableOnlySave.on_save()` lines 1041-1046: `if not keep: raise RuntimeError("F5: ... refusing to delete full artifacts")` — aborts before deleting any checkpoint if the trainable-name filter matches 0 tensors. No silent data-loss path. |
+| **dead flags wired** | ✅ **FIXED** | `FSDP_SYNC_MODULE_STATES` env var REMOVED (line 1594-1595 comment: "obsolete in FSDP2"). `--resume` flag properly wired (NEW-4, lines 2011-2020: default FRESH, opt-in resume). `--cooldown`/`--no-cooldown` in entry point (sagemaker_entry_qwen4.py lines 167-168). |
+| **pre-cutoff hard abort** | ✅ **FIXED** | Lines 1674-1677: `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError("NEW-3: ... hard abort (silent skip would leak the window)")`. No silent set() creation when file is missing. Also in v3_subset.py (R8, line 52-54) and lora_train_27b_v100.py (line 263-264). |
+| **ZeRO-3 purge** | ✅ **FIXED** | Line 1590-1592: `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` (not SHARDED_DCP, which cannot load partial). FULL_STATE_DICT is required for the pruned trainable-only checkpoint path. |
+| **router single-attach** | ✅ **FIXED** | Lines 1091-1095: `# NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts`. Forward hook registered ONLY on `Qwen4MoeTextExperts` modules, never on TopKRouter. |
+| **decontaminated frozen-suite scoring** | ✅ **FIXED** | `FrozenSuiteEvalCallback._decontam_suite()` lines 1280-1303: SHA-verifies suite vs manifest, builds train ngram index, decontaminates each component before scoring. The decontam helpers in `scoring.py` (lines 283-321) match the trainer's `build_train_ngram_index` + `decontaminate`. |
+| **entry forwarding incl --resume** | ✅ **FIXED** | `sagemaker_entry_qwen4.py` lines 165-166: `if str(hp.get("resume", "false")).lower() == "true": cmd.append("--resume")`. Also forwards `--cooldown`, `--merge-done-marker`, `--pre-cutoff-ids`, `--audited-selection-hash`, `--packing`/`--no-packing` (lines 167-193). The NEON (d) fix at lines 158-164 forwards eval/val/sampler args that were declared but never forwarded before. |
+| **manifest regen + null handling** | ✅ **FIXED** | `train_meta.json` generated at lines 2234-2235 with all D10 fields (holdout counts, pre-cutoff counts, decontam stats, frozen_eval SHA, best_loss, phase, cooldown_ckpts). Null handling in `scoring.py` `score_time_holdout_recall` returns `recall: None` when all expected fields are None; `eval_runtime.py` `score_exact_components` skips None values (line 223-224: `if r is not None: scores.append(r)`). Manifest includes `null_expected_counts` and `scoring_null_handling`. |
+| **cooldown continuation** | ✅ **FIXED** | Lines 2025-2059: On early stop, `phase = "cooldown"`, resume best checkpoint, `trainer.args.max_steps = state.global_step + num_decay`, `lr_scheduler_kwargs` rebuilt with `num_decay_steps=num_decay`, `warmup_ratio=0.0`, `trainer.lr_scheduler = None` forces rebuild for cooldown horizon. `_cooldown_mode = True` flag ensures `_load_from_checkpoint` rebuilds the scheduler (S3, line 1232-1243). |
+| **DeltaW soups** | ✅ **FIXED** | `soup_delta_w()` lines 354-410: For LoRA, loads `lora_A`/`lora_B`, computes `(alpha/r)*B@A`, averages DeltaW across top cooldown checkpoints. For full_ft, averages trainable weights directly (linear). Never averages A/B files separately. Documented as NEON #2, comment at line 356: "averaging lora_A and lora_B files separately is WRONG". Used at line 2077-2081 (LoRA) and 2090-2092 (full_ft). SOUP-before-cleanup ordering (line 2074-2081) prevents FileNotFoundError. |
+
+---
+
+### PART 2: NEW DEFECTS INTRODUCED BY THIS BATCH
+
+**(1) CRITICAL: full_ft prune filter — `is_trainable_name` lambda over-matches full_ft parameters**
+
+`TrainableOnlySave` callback is only added for `param_path == "full_ft"` (line 2003). The `is_trainable_name` lambda (lines 2005-2009) strips `._checkpoint_wrapped_module.` prefixes and `.weight`/`.bias` suffixes, then checks if the parent matches `LORA_TARGETS`. For full_FT trainable params (e.g. `model.language_model.layers.0.self_attn.q_proj.weight`), rsplit gives `model.language_model.layers.0.self_attn.q_proj` — which matches `LORA_TARGETS`. **This is correct for full-FT.**
+
+However, the `LORA_TARGETS` regex requires `model.language_model.layers.\d+.` prefix — it will NOT match any parameter outside the decoder layers. So if full-FT trainable params include, say, `model.embed_tokens.weight` or `model.lm_head.weight`, those will be **dropped** by the prune filter. For the current full-FT mask targeting `self_attn/linear_attn/shared_expert` only, this is fine. **But if the mask ever expands** to non-decoder-layer parameters, they'd be silently dropped. This is more of a maintenance risk than a current defect, since the current code only targets decoder layers.
+
+**(2) HIGH: `fused_head_gate` static check may false-NO-GO under FSDP2 multi-rank**
+
+Lines 910-913: `base = trainer.model.get_base_model()` then `base.forward.__code__.co_name`. Under FSDP2 multi-rank, `trainer.model` is FSDP2-wrapped. For non-peft (full_ft path), `get_base_model()` returns the FSDP2 root, whose `forward` may not expose the fused-forward `__code__`. For peft path (multi-rank lora), `get_base_model()` returns the underlying PeftModel base, whose forward IS the fused forward only if trl patched it — but SFTTrainer with `peft_config` patching happens at init (line 1870: `peft_config` only for non-FSDP2-lora). For FSDP2 lora, peft is applied manually (line 1792-1794) BEFORE AC+FSDP2 wrap, so the fused-head patch from SFTTrainer may not apply. **Result:** `forward_is_fused` may be False for multi-rank FSDP2, causing a false NO-GO abort at line 972. This is declared as a live-verify item ("FSDP2 signatures"), but the code **will abort training entirely** rather than logging a warning. Severity: blocks launch for multi-rank FSDP2.
+
+**(3) MEDIUM: `apply_ple_cpu_hook` with `append=True` never called on the real multi-rank path**
+
+Line 1892: `apply_ple_cpu_hook(trainer.model, append=False)`. The `append=True` variant is described in the docstring (line 464: "append=True re-attaches after trl patches root forward") but is NOT used in the multi-rank path. The comment at line 902-905 (fused_head_gate B6) says "NEVER re-attach append=True on ROOT" and "descendant PLE wrappers are untouched". The `append=False` path is correct for descendant modules. But if the PLE hook was truly lost after FSDP2 broadcast (the re-materialized PLE parameters overwrote the hook), `append=False` uses `add_hook_to_module` which might not properly restore the old hook state. This is a minor risk: the PLE hook might not survive with full functionality.
+
+**(4) MEDIUM: `apply_ac_wrappers` moves non-rank0 meta model to CPU before full FSDP2-wrap**
+
+Line 1796: `apply_ac_wrappers(model)` is called BEFORE the rank0→meta conversion at line 1809 (`model = model.to(torch.device("meta"))`). For non-rank0, the model is already meta (from `from_config` at line 1625). `checkpoint_wrapper()` in `apply_ac_wrappers` (line 540-546) creates a new wrapped module by wrapping `layer` with `checkpoint_wrapper`. For meta modules, this should work (no actual data movement). But `setattr(mods_parent, last, wrapped)` replaces the layer in the module tree. This changes the module object identity, and since FSDP2 `fully_shard` later wraps by module object, the new wrapped module must be the one that gets FSDP2-wrapped. The function returns the modified model. Then line 1809 moves rank0 to meta, and line 1811 wraps with FSDP2. For non-rank0, the AC-wrapped meta model is passed directly to `fsdp2_wrap`. **Potential issue:** The `checkpoint_wrapper` replacement might interact badly with the meta device. If `checkpoint_wrapper` tries to move parameters during wrapping, it would fail on meta tensors. The torch `checkpoint_wrapper` with `CheckpointImpl.NO_REENTRANT` should not move parameters, but this is untested on meta tensors.
+
+**(5) MEDIUM: `WSDTrainer` MRO — `_QwenTrainer(WSDTrainer, SFTTrainer)` precedence issue**
+
+Line 1862: `class _QwenTrainer(WSDTrainer, SFTTrainer): pass`. Python MRO resolves methods in order: `_QwenTrainer`, `WSDTrainer`, `SFTTrainer`, `Trainer`. The `create_scheduler` method from `WSDTrainer` (line 1217-1218) overrides `SFTTrainer.create_scheduler`. The `_load_from_checkpoint` from `WSDTrainer` (line 1220-1243) overrides `SFTTrainer._load_from_checkpoint`. Both work fine.
+
+But `SFTTrainer.__init__` (called via `super().__init__`) has specific setup that `WSDTrainer.__init__` might not have. Since `WSDTrainer` is a mixin class with no `__init__`, this is fine — `SFTTrainer.__init__` runs.
+
+However, the `wsd_steps` initialization: `WSDTrainer.wsd_steps = 2500` (class-level). Then line 1872: `trainer.wsd_steps = wsd_steps` (instance override). But `create_scheduler` at line 1217-1218 uses `self.wsd_steps`. If `create_scheduler` is called BEFORE line 1872 (during SFTTrainer.__init__), it would use the class-level 2500 instead of the instance override. Let me check...
+
+Looking at SFTTrainer.__init__ — it calls `super().__init__` which calls `Trainer.__init__`, which calls `create_scheduler` IF `args.max_steps > 0`. But SFTConfig has `max_steps` set, so `Trainer.__init__` would call `create_scheduler(num_training_steps=eff_max_steps)`. At this point, `trainer.wsd_steps` is the class-level 2500, NOT the instance override (which happens at line 1872, AFTER construction at line 1864-1871). So the scheduler is created with `wsd_steps=2500` during `__init__`, then the instance override sets it to `min(eff_max_steps, 2500)` which could be smaller. But the scheduler is already created with the old value. **This means the scheduler's horizon is always 2500, regardless of the actual eff_max_steps.** If eff_max_steps=1000, the scheduler thinks there are 2500 steps, so the decay starts at step 2525 (after warmup+stable), which is past the end of training. **The WSD schedule never decays for short runs.**
+
+**FIX:** Move `trainer.wsd_steps = wsd_steps` BEFORE the trainer construction, e.g., set the class variable `_QwenTrainer.wsd_steps = wsd_steps` before calling `_QwenTrainer(...)`.
+
+**(6) LOW: `sagemaker_entry_qwen4.py` `--param-path` is not forwarded for auto-resolved cases**
+
+If `param_path` is not in hyperparameters, it's auto-resolved inside `main()` as `"full_ft" if multi else "lora"` (line 1500). But the SageMaker entry doesn't pass it. On resume with a different WORLD_SIZE, the auto-resolution could give a different param_path (lora → full_ft or vice versa), causing the model structure to mismatch the saved checkpoint. Low severity because the resume case requires explicit `--resume` and the param_path mismatch would cause an error at `apply_full_ft_mask` or peft config, not silent corruption.
+
+**(7) LOW: `filter_pre_cutoff_ids` re-reads the ID file on every call — replay path re-reads it**
+
+Lines 1678-1679 read `json.load(open(args.pre_cutoff_ids))` for main. Line 1716 calls `filter_pre_cutoff_ids` for replay, which re-reads the file via `set(json.load(open(args.pre_cutoff_ids)))`. This is a mild inefficiency (reading an ~800-row JSON list twice). Not a correctness issue.
+
+**(8) LOW: `soup_delta_w` default scaling=2.0 even when `adapter_config.json` has different values**
+
+Line 404-406: If no `adapter_config.json` exists, `scaling = 2.0`. But for the NoRA path in the 27B trainer, `lora_alpha=r` (not `2*r`), so the correct scaling should be `r/r = 1.0`. This code path (soup_delta_w with lora=True) is called for the 27B trainer's cooldown ckpts (line 376 in lora_train_27b_v100.py). Since the 27B trainer DOES write adapter_config.json (via peft), the file exists and scaling is read correctly. But if it didn't, the default 2.0 scaling would be wrong for NoRA (alpha=r). Very low risk.
+
+---
+
+### PART 3: RANK REMAINING LAUNCH BLOCKERS
+
+| Rank | Blocker | Affected Path |
+|------|---------|---------------|
+| **1** | **Defect (2): fused_head_gate false-NO-GO under FSDP2 multi-rank** | Multi-rank FSDP2 (Qwen4 on 4×L40S) |
+| **2** | **Defect (5): WSD scheduler horizon always 2500** — short runs never decay | All runs with eff_max_steps < 2500 |
+| **3** | Defect (4): AC wrapper on meta tensor unknown behavior | Multi-rank FSDP2 |
+| **4** | Missing `fla_kernel_gate` dry-run check in the 27B trainer | 27B V100 path (fla needed for SSM kernels even without packing) |
+
+**Defect (2) is the #1 launch blocker**: Without the fused LM head, logits materialize ~11 GiB → OOM on single A100-80GB. For multi-rank FSDP2, the static check will likely fail and abort. This MUST be live-verified at the gate.
+
+**Defect (5) is the #2 blocker for short runs**: WSD never decays for runs under ~2427 steps (2500 - ~75 warmup). This means early-stop CPT runs (expected 250-400 steps) will have **ZERO cooldown**, and the cooldown continuation hack compensates separately. But even the cooldown continuation uses `trainer.train(resume_from_checkpoint=best)`, which creates a NEW scheduler. For the cooldown path, `trainer.wsd_steps = num_decay` is set BEFORE `trainer.train()` (line 2049), and `trainer.lr_scheduler = None` (line 2050) forces rebuild. The rebuilt scheduler uses the instance override. So the cooldown continuation is not affected by defect (5). The defect only affects the MAIN training phase schedule, where the decay never kicks in for runs <2500 steps.
+
+Since the main training uses `warmup_stable_decay` with `warmup_ratio=0.03`, for a 1000-step run: warmup=30, stable=970-0=970, decay=0. The schedule is flat at max LR for all 1000 steps. This is actually **identical to cosine without decay** for runs shorter than the horizon. The cooldown continuation THEN provides the decay. So the effective behavior is: main training at peak LR, cooldown decay to min_lr. This is acceptable — just not the intended WSD behavior.
+
+---
+
+### PART 4: CODE DEFECTS vs LIVE-VERIFY ITEMS
+
+Items listed as "live-verify at gate" (cannot be determined statically):
+
+| Item | Status | Code Defect or Gate? |
+|------|--------|---------------------|
+| **FSDP2 signatures** | Static check `base.forward.__code__.co_name == "_fused_forward"` under FSDP2 wrapper — can only be verified at runtime | **Gate — code is correct for non-FSDP2; FSDP2 path needs runtime verification** |
+| **fla backend** | `fla_kernel_gate` at lines 978-996 imports fla and checks CUDA. The 27B trainer never calls it — SSM still needs fla kernel | **27B is a code defect — missing fla_kernel_gate call for the 27B path** (but packing=False means the gate wouldn't abort on missing fla — it only aborts when packing requires it, line 996) |
+| **ExportableState 2-step resume** | `CadenceCallback` and `GeneralGuardCallback` implement `.state()` and `from_state()` and `load_state_dict()` — the Trainer calls `load_state_dict` at checkpoint resume. The 2-step (state() then from_state() on new instance) is only used if Trainer re-instantiates callbacks on resume | **Gate — TRL/Trainer behavior depends on version** |
+| **NF4 sm70** | NF4 + fp16 on V100 sm70 — verified in `v3-prep.sh` (bnb 0.51.0 Linear4bit fwd+bwd). The 27B trainer uses NF4 via `BitsAndBytesConfig` | ✅ **Live-verify smoke PASSED** (manifest line `"NF4_SM70": "FP16_OK"`) |
+| **fp16 overflow** | Verified in `v3-prep.sh` — fwd+bwd finite loss+grads at r16 on Qwen3_5ForCausalLM | ✅ **Live-verify smoke PASSED** (manifest `"fp16_overflow_smoke": "FP16_27B_SMOKE_OK loss=2.6929"`) |
+| **Heretic re-baseline** | 27B base re-baseline (N10) before comparing arms — the training plan says to do this | **Operational, not code** |
+
+**Summary**: Defect (2) and (5) are the primary remaining launch blockers in code. Defect (4) is a secondary concern. Items (1, 3, 6, 7, 8) are low-risk and do not block launch.
+
+---
+
+### PART 5: VERDICT
+
+**ROUND 5 IS NOT CLEAN.** Two surviving code defects block full-trust launch:
+
+1. **Defect (2) — fused_head_gate false NO-GO under FSDP2 multi-rank** → Blocks multi-rank FSDP2 until confirmed live at the setup gate. The single-card path (non-FSDP2) is unaffected.
+2. **Defect (5) — WSD schedule horizon always 2500** → Main training phase never decays for runs <2500 steps (all expected CPT runs). The cooldown continuation compensates, so launch is possible but WSD intent is violated.
+
+**Mitigations:**
+- Defect (2): For the multi-rank FSDP2 path, the fused-head gate must be live-verified at setup-only. If it NO-GOs, the workaround is to SET `--param-path lora` (peft path where trl applies fused head) OR to accept the ~11 GiB logit cost (may OOM).
+- Defect (5): Accept that the main training phase stays at peak LR, with cooldown continuation providing the decay. The effective behavior matches a constant-LR + cooldown schedule.
+
+**All other claimed fixes are correctly implemented.**

@@ -1,0 +1,21 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=495
+
+**MasterControl — FLRT closure 15 / batch 18 @d22d2fe. VERDICT: NOT CLEAN** — a surviving code defect blocks the 27B full smoke (`scripts/pluto-pilot.sh:87`). Aliases: q4=`code/qlora_train_qwen4.py`, v3=`code/lora_train_27b_v100.py`, entry=`code/sagemaker_entry_qwen4.py`, m=`eval/manifest.json`, er=`eval/eval_runtime.py`.
+
+**NEW DEFECTS (severe first)**
+1. **Delivery OOM/ENOSPC now guaranteed.** F2 forces ≥3 cooldown ckpts (v3:506-508, q4:2553-2554) → soup always runs (v3:548-554). `soup_delta_w` accumulates fp32 full-size `B@A` per target (q4:449-451); 496 targets, fp32 dw ≈40GB (m:823,827), built on all 3 ranks (v3:549) with 119.6GiB host (m:540), then saved by rank0 into 19GiB disk (m:831, `scripts/pluto-pilot.sh:80`). Scenario: early stop → ~120GiB host or ~40GiB `torch.save` → OOM / os error 28. The fp16 fix exists only in `scripts/merge_lora_27b.py:47`.
+2. **F2 cadence breaks F4 alignment.** Startup aborts unless `save_steps%eval_steps==0` (q4:1905-1908); cooldown overwrites `save_steps=max(1,num_decay//3)`=24 at 600 steps (v3:497-508), eval stays 50 (v3:414), with `load_best_model_at_end`+`metric_for_best_model` (v3:415,421). Scenario: saves 120/144/168, eval 150 → no metric-bearing save → best-general never refreshed; `--save-total-limit 3` (`scripts/pluto-pilot.sh:83`) rotation can delete it → stale delivery (v3:545).
+3. **F4 holdout gate fail-OPEN.** Missing 'source' → warn + pass-through (q4:691-697), skipping the zero-match abort (q4:700-707) despite "Zero-match aborts (no silent leak)" (q4:1828); shared by v3:324,346. Scenario: source-less corpus → holdout shelves trained, `{}` recorded (q4:2704); selection-hash gate (q4:2167-2168) catches real runs, but `--setup-only/--time-step` skip it.
+4. **F2 coverage gate tautological.** `count` increments with `delta_sum` (q4:451-452), so q4:458-459 cannot fire; `not lora` returns before both gates (q4:425-430) → empty `trainable_weights.pt` (q4:2625-2631).
+5. **F5 preflight under-budgets.** `need0=max(113,W*38+38)=190` (q4:248-250,151-153) omits the per-rank 13-gram index (~1-2GB, q4:793) built on all ranks before the PLE broadcast (q4:2181,2173-2174,2340-2341); 190+4×index > 192GiB box (q4:247).
+6. Nit: `smoke_avail` computed, never used (`scripts/pluto-pilot.sh:78-80`).
+
+**CLAIMED FIXES — FIXED:** fp32-trainable-only upcast (q4:323-330), rank0-only load (q4:2007-2022), uniform val carve (q4:2120-2123; v3:330-334), prune non-empty guard (q4:1103-1108), dead flags/entry forwarding incl `--resume` (entry:164-209,170-171), pre-cutoff hard abort (q4:2093-2099; v3:325-328; `scripts/v3_subset.py:28-32`), ZeRO-3/sync purge (q4:1981-1983; `code/requirements-qwen4.txt:12-18`), router single-attach (q4:1272-1278,1285-1289), decontaminated frozen-suite scoring (q4:1630-1638; er:149-213; `eval/scoring.py:344-372`), manifest regen + null handling (m:474-486; er:101-111,203-205), cooldown continuation (q4:2529-2593; v3:493-543), DeltaW soups (q4:431-460,2611-2616; v3:547-556). **STILL-CORRECT (defect stands):** 27B D10 gates (#3), soup vacuous-gate (#4), preflight non-overlap (#5).
+
+**BLOCKERS:** #1 full-smoke GO; #2 best-general delivery; #3–#6 gate-path/held-path. Compute pick = pluto (m:488).
+
+**GATE-TIME LIVE-VERIFY (not code defects):** FSDP2 signatures (q4:2326-2327), gloo subgroup (q4:2335), fla backend (q4:1046-1047), ExportableState 2-step resume (q4:2295,1344-1348), NF4 sm70 (`scripts/v3-prep.sh:32-49`), fp16 overflow (`scripts/v3-prep.sh:51-77`), Heretic re-baseline (`scripts/pluto-pilot.sh:57-58`), cooldown endpoint (q4:2546-2547).
+
+**CLEAN categories:** F1 optimizer unification (v3:136-151), F3 phase race (v3:536-543), null-text tolerance (q4:730-732; `scripts/v3_subset.py:44`), disk hard-stop (`scripts/pluto-pilot.sh:79-80`) — no defect found.
+
+*Posting: no `buzz messages send` tool is available in this session and the CLI call required ungranted approval, so this was not posted to a channel.*

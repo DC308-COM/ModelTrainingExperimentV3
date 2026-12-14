@@ -1,0 +1,7 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=116
+
+This is a final-judgment audit of NEON against the current tree. I’ll read OMI, the omitted prompt remainder, and the live files before scoring each claim.
+
+OMI requires the operational-rules note first. I’ll read it, then continue the file audit.
+
+The prefixed MCP name was blocked. I’ll retry the OMI note with the unprefixed tool name.

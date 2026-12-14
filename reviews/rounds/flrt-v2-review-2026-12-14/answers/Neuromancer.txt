@@ -1,0 +1,140 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=18 finish=stop secs=366
+
+Now I have all the information needed. Let me compile the complete VERIFIED CLOSURE analysis.
+
+---
+
+# FLRT VERIFIED CLOSURE — Qwen4/Lamarck-v3 Trainer + Plan
+
+## (1) REAL CORRECTNESS/VRAM/RESUME/CHECKPOINT DEFECTS
+
+### DEFECT 1 (CRITICAL) — SageMaker entry overrides LR to 2e-4 for full-FT
+**File:** `code/sagemaker_entry_qwen4.py`, line 110
+**Code:**
+```python
+"--lr", str(hp.get("lr", "2e-4")),
+```
+**Failure scenario:** When `--param-path full_ft` is used (the default for multi-rank, line 1080), the main script auto-selects LR 2e-5 (line 1081). But the SageMaker entry always passes `--lr 2e-4` by default, which makes `args.lr = 2e-4` (not None), so the auto-selection is **bypassed**. Full-FT runs at 10× the intended LR (2e-4 instead of 2e-5). This causes instability/divergence in the 1.326B-parameter full-FT run. The fix: either pass no default LR from the entry point (let main script's auto-selection work) or pass `2e-5` for full_ft.
+
+### DEFECT 2 (CRITICAL) — `trainable_state_dict` returns partial shard under FSDP2
+**File:** `code/qlora_train_qwen4.py`, lines 315–322
+**Code:**
+```python
+def trainable_state_dict(model):
+    return {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad}
+```
+**Failure scenario:** Under FSDP2, `named_parameters()` returns only the **local shard** of each parameter on each rank. The final delivery at line 1466–1467 calls `trainable_state_dict(trainer.model)` and saves `trainable_weights.pt`. On a 4-rank run, each rank saves only ¼ of the parameters → the saved file is corrupt/incomplete. The TODO comment acknowledges this but the code has no gather. The `TrainableOnlySave` callback handles intermediate checkpoints correctly (uses `get_model_state_dict` with `full_state_dict=True`), but the final delivery path doesn't use it.
+
+### DEFECT 3 (HIGH) — `TrainableOnlySave` doesn't prevent full checkpoint save
+**File:** `code/qlora_train_qwen4.py`, lines 846–873
+**Failure scenario:** The callback fires *after* `Trainer._save_checkpoint` has already written the full (sharded) model state dict. It adds `trainable_only.safetensors` and `pytorch_model_fsdp.bin` (~8 GB) but the original checkpoint files remain (~28 GB/rank under FSDP2 SHARDED_STATE_DICT). The claim "~8 GB/checkpoint not 113 GB" in the docstring (line 852) is false — checkpoints are still ~28 GB/rank. The callback needs to delete the original full-state files after writing the pruned versions, or override the save path entirely.
+
+### DEFECT 4 (MEDIUM) — `apply_full_ft_mask` assert `total == dim_total` fragile
+**File:** `code/qlora_train_qwen4.py`, lines 290–303
+**Code:**
+```python
+dim_total = sum(mods[n].in_features * mods[n].out_features for n in targets ...)
+if total == 0 or total != dim_total:
+    raise RuntimeError("full_ft trainable mismatch: mask=%d dims=%d — abort")
+```
+**Failure scenario:** `total` (line 285–288) sums `p.numel()` for all direct parameters including bias. `dim_total` only counts `in_features * out_features` (weight matrix). If any targeted module has `bias=True`, the assert fires falsely. Qwen4's attention projections (`q_proj`, `k_proj`, etc.) typically don't have bias, but `linear_attn.in_proj_*` or `shared_expert.*_proj` might — this would cause a false abort on a valid model layout.
+
+### DEFECT 5 (LOW) — `sagemaker_entry_qwen4.py` default `max_steps=1000` overrides main script's 4000
+**File:** `code/sagemaker_entry_qwen4.py`, line 109
+**Code:**
+```python
+"--max-steps", str(hp.get("max_steps", "1000")),
+```
+**Failure scenario:** The main script defaults to 4000 (line 996). The entry point silently overrides to 1000 for all paths. While `eff_max_steps = min(args.max_steps, 1000)` for full_ft (line 1083) makes this moot for full_ft, the LoRA path (single-card) gets capped at 1000 instead of 4000. If the operator intends a 4000-step LoRA run, they must explicitly set `max_steps=4000` in hyperparameters. Not a crash, but silent truncation of training.
+
+---
+
+## (2) CODE-vs-PLAN DRIFT
+
+| Plan Claim | Code Reality | Verdict |
+|---|---|---|
+| "~132M trainable" for full-FT (plan line ~265) | `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` (1.326B, line 837) — code comment says "coordinator corrected 10x" | **CORRECTED** — plan had 10× error |
+| "LoRA r/alpha = 32/64" (plan table) | Default `lora_r=64`, `lora_alpha=128` (lines 1018, 1192) | **DRIFT** — roundtable raised to r=64 |
+| "lr 2e-4 cosine" (plan table) | full_ft gets 2e-5, lora gets 2e-4 (line 1081) | **DRIFT** — roundtable adopted different LR per path |
+| "seq/batch/accum = 1024/1/8" (plan table) | Auto-resolved from rank count + dtype (lines 1094–1104) | **DRIFT** — Decision A replaced fixed values with tokens/step invariant |
+| "eval/save every 50" (plan table) | `eval_steps=100`, `save_steps=50` (lines 1021, 1025) | **DRIFT** — roundtable changed eval to 100 |
+| "max-steps ceiling 1500" (plan table) | `eff_max_steps = min(args.max_steps, 1000)` for full_ft (line 1083) | **DRIFT** — roundtable capped full_ft at 1000 |
+| "model_init_kwargs={device_map: None, dtype: bfloat16}" (plan §FSDP recipe) | `load_kwargs` in `from_pretrained` (line 1153), not SFTConfig | **DRIFT** — code loads model manually, not via Trainer |
+| "10% general replay" (plan D1) | `replay_fraction=0.2` (20%, line 1032) | **DRIFT** — literature revised to 20% |
+| "30k SFT pairs" (plan D5) | Code comment says "8-12k" (line 81) | **DRIFT** — literature revised to 8-12k |
+| "grad checkpointing on" (plan table) | `activation_checkpointing=(not use_fsdp)` (line 1310) — off under FSDP2 | **DRIFT** — FSDP2 uses manual `checkpoint_wrapper` instead |
+| "PLE placement: GPU on 12xlarge; CPU on pluto/RunPod" (plan table) | Default `ple_on_cpu=True` for all paths (line 1059) | **DRIFT** — simplified to always-on CPU (safer) |
+
+---
+
+## (3) CONTESTED KNOBS — Evidence from Code
+
+### full-FT vs LoRA for factual injection
+**Code evidence:** The code implements both paths. full-FT (freeze-mask, 1.326B trainable, LR 2e-5) is default for multi-rank. LoRA (r=64, ~82M trainable, LR 2e-4) is default for single-card. The `FULL_FT_TRAINABLE_EXPECTED = 1.326B` (line 837) means bf16 weights = 2.65 GB + fp32 AdamW ≈ 5.3 GB = ~8 GB optimizer — fits on 4×L40S sharded (~2 GB/card) but NOT on 1×A100-80 (total ~122 GB > 80 GB). Hence the code's `optim = "adamw_bnb_8bit"` for single-card full-FT (line 1087). **JUDGMENT:** full-FT is the primary path for multi-rank; LoRA is the fallback for single-card. The operator must decide whether to invest in single-card 8-bit full-FT or accept LoRA's lower capacity.
+
+### Replay 20% vs 5%
+**Code evidence:** `replay_fraction=0.2` (line 1032). The literature (arXiv:2603.04964, arXiv:2505.07796) supports 5–30%. The 20% value is at the higher end but within range. **JUDGMENT:** Kept per roundtable decision. The 20% replay consumes 8k of the 40k sample budget (line 1224: `n_replay = ceil(40000 * 0.2) = 8000`). If forgetting is low, the operator can reduce replay to reclaim budget.
+
+### Re-warm vs linear
+**Code evidence:** `warmup_ratio=0.03` (line 1297) with `lr_scheduler_type="cosine_with_min_lr"` (line 1295). The 3% re-warm = 60 steps warmup (at T_max=2000). The SELMA dissent for linear-only is noted but overruled by CPT dynamics literature. **JUDGMENT:** Kept. The `cosine_with_min_lr` scheduler with `min_lr_rate=0.1` (line 1296) provides a floor at 10% of peak LR, which prevents the LR from decaying to zero during extended training beyond T_max.
+
+### 13-gram rate decontam
+**Code evidence:** Implemented at lines 585–635. Thresholds: drop rate≥0.5 OR run≥100; quarantine [0.1,0.5) OR [50,100). The codex RE-MEASURED thresholds after finding the earlier ≥4-run rule dropped 27–31% of CLEAN items (false positives). The current thresholds have false-positive rates: ≥100 run → 0.20%, ≥50 run → 2.30%. **JUDGMENT:** The code implements the corrected thresholds. The `_normalize` function (line 556–560) handles lowercasing, punctuation stripping, and whitespace collapsing. The index is built over the CONCATENATED training stream (line 569), which correctly catches cross-chunk n-gram boundaries.
+
+### Ceiling 4000 vs exposure
+**Code evidence:** `max_steps=4000` default (line 996) but `eff_max_steps = min(args.max_steps, 1000)` for full_ft (line 1083). So full_ft is capped at 1000 steps (~33M tokens intended exposure). LoRA gets the full 4000 ceiling. The roundtable raised the ceiling to ~4000 for the token budget, but the code limits full_ft to 1000 due to VRAM/cost constraints. **JUDGMENT:** The 1000-step cap for full_ft is a practical compromise. The operator should measure the 100-step pilot and re-price before extending.
+
+### Long-context in CPT vs SFT
+**Code evidence:** No long-context handling in the CPT code. The comment at line 81 says "D5 (SFT 8-12k high-fit, self-distill) is Stage-2 data prep, not this file." The plan's roundtable decision moved long-context into CPT with intra-doc masking, but this is NOT implemented. **JUDGMENT:** Long-context remains in SFT (Stage 2) as originally planned. The operator must decide whether to implement intra-doc masking for CPT or keep long-context exclusively in SFT.
+
+---
+
+## (4) MEASUREMENT PLAN for 27B Lamarck-v3 Smoke on 3×V100
+
+The following experiments turn opinions into measurements. Run `--setup-only` then `--time-step` on the 3×V100 fp16 path (`torchrun --nproc_per_node=3 qlora_train_qwen4.py --dtype fp16 --ple-on-cpu --time-step`).
+
+### Experiment 1: Tok/s and VRAM baseline
+**What to measure:** `--setup-only` prints VRAM per card, host RAM peak, and a single fwd/bwd loss. `--time-step` measures median micro-step time over 5 reps after 2 warmup steps.
+**Report:** `tok/s = seq_len * batch_size * grad_accum * WORLD / (micro_median * grad_accum)`. Compare to the 23–30 tok/s decode baseline (plan line 133). If step tok/s < 500, the 4000-step ceiling is too expensive.
+
+### Experiment 2: full-FT vs LoRA PPL curves (factual probe)
+**What to measure:** Run two 100-step pilots: (a) `--param-path full_ft --lr 2e-5` and (b) `--param-path lora --lr 2e-4` (or the default auto-select). Log per-step loss. Compare convergence speed and final loss.
+**Report:** If full-FT loss drops faster AND reaches lower PPL, full-FT is justified despite higher VRAM. If LoRA matches full-FT at 100 steps, the operator can save VRAM with LoRA.
+
+### Experiment 3: Forgetting guard (replay 20% vs 0%)
+**What to measure:** Run two 100-step pilots: (a) `--replay-fraction 0.2` and (b) `--replay-fraction 0.0`. Evaluate on GSM8K/MMLU subset (general capability) before and after. Compare general PPL regression.
+**Report:** If regression >2% with 0% replay, the forgetting guard is needed. If <1% with 20% replay, the operator can reduce replay to reclaim sample budget.
+
+### Experiment 4: Re-warm vs linear warmup
+**What to measure:** Run two 100-step pilots: (a) `--warmup-ratio 0.03` (current) and (b) `--warmup-ratio 0.0` (no re-warm, linear LR from step 1). Compare loss curves.
+**Report:** If the re-warm pilot shows a loss spike at step 60 (end of warmup), the re-warm is harmful. If it shows smoother convergence, keep it.
+
+### Experiment 5: Kernel support check
+**What to measure:** `--setup-only` on the V100 fp16 path. The `fla_kernel_gate` (line 1363) checks that fla CUDA hub kernel is selected (not pure-torch fallback). The `fused_head_gate` (line 1352, 1366) checks that trl's fused LM head is active (no logit materialization).
+**Report:** If either gate FAILs, the fp16 V100 path needs kernel fixes before any training. The fused-head gate is especially critical — without it, ~11 GiB logits OOM the 32 GB V100.
+
+### Experiment 6: Decontam false-positive rate
+**What to measure:** On the frozen eval suite (when available), run `decontaminate` and print the distribution of overlap rates and max runs. Count how many eval items are dropped.
+**Report:** If >5% of eval items are dropped, the decontam thresholds are too aggressive. If <0.1% are dropped, they may be too lax. The operator should manually inspect quarantined items (rate 0.1–0.5 or run 50–100) to calibrate.
+
+### Experiment 7: Checkpoint size under FSDP2
+**What to measure:** After `--setup-only` with multi-rank, check the size of files saved in `/opt/ml/checkpoints/checkpoint-*`. Compare `pytorch_model_fsdp.bin` (pruned, ~8 GB expected) vs the original sharded state dict files.
+**Report:** If the original files are present and total >20 GB/rank, Defect 3 is confirmed — the `TrainableOnlySave` callback doesn't actually prune checkpoints.
+
+---
+
+## FINAL VERDICT
+
+| Finding | Type | Evidence |
+|---|---|---|
+| SageMaker entry overrides LR to 2e-4 for full-FT | **CORRECT** (real defect) | `sagemaker_entry_qwen4.py:110` — default `--lr 2e-4` bypasses main script's auto-selection at `qlora_train_qwen4.py:1081` |
+| `trainable_state_dict` returns partial shard under FSDP2 | **CORRECT** (real defect) | `qlora_train_qwen4.py:315-322` — no gather; final `trainable_weights.pt` incomplete on multi-rank |
+| `TrainableOnlySave` doesn't prevent full checkpoint save | **CORRECT** (real defect) | `qlora_train_qwen4.py:846-873` — fires after full save; original files remain |
+| `apply_full_ft_mask` assert fragile for biased modules | **CORRECT** (real defect) | `qlora_train_qwen4.py:302-303` — `total` includes bias, `dim_total` doesn't |
+| SageMaker entry caps max_steps at 1000 for LoRA | **CORRECT** (real defect) | `sagemaker_entry_qwen4.py:109` — overrides main script's 4000 default |
+| Plan "~132M trainable" for full-FT | **WRONG** — code corrects to 1.326B | `qlora_train_qwen4.py:837` — 10× error in plan |
+| Plan "model_init_kwargs" | **WRONG** — code uses `load_kwargs` | Intentional drift, code loads model manually |
+| full-FT vs LoRA path selection | **JUDGMENT** | Code auto-selects based on world size; operator must decide single-card 8-bit full-FT vs LoRA |
+| Replay 20%, re-warm 3%, 13-gram decontam | **JUDGMENT** | All kept per roundtable; literature supports ranges; measure in smoke test |
+| Ceiling 4000 vs 1000 for full-FT | **JUDGMENT** | Code caps full_ft at 1000; operator can raise after pilot measurement |
+| Long-context in CPT vs SFT | **JUDGMENT** | Not implemented in CPT code; remains SFT-only unless operator adds intra-doc masking |

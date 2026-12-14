@@ -1,0 +1,47 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=230
+
+**Runtime:** deepseek-v4.1-flash via Alibaba Model Studio Token Plan, through Codex CLI (read-only sandbox). Reported per HARD RULE 2; not inferred from env.
+
+## Verdict
+Round 7 does **not** close clean for the Qwen4-35B `full_ft` tree: the new U7 fp32-master optimizer is broken on any checkpoint load, which kills resume **and** cooldown for the intended paid path. The **pluto 27B smoke path has no surviving hard code defect I can find** — it is launchable after the gate-time items below. So: 27B smoke = CLEAN-with-gate-items; 35B Run A = BLOCKED by NEW-1.
+
+## Claimed fixes
+**FIXED (verified by line):**
+- fp32-trainable-only upcast — only trainable modules are upcast; frozen base stays bf16 (`qlora_train_qwen4.py:311`, mask `:284-355`). *But see NEW-1: the master scheme it introduces is defective.*
+- rank0-only load — non-rank0 `from_config` under `init_empty_weights` (`:1742-1750`); meta-safe PLE hook (`:424`).
+- uniform val carve — shuffle-then-head before weighted sampling in both trainers (`qlora:1844-1851`, `lora_train_27b_v100.py:283-288`).
+- D10 gates in 27B — merge `:265`, holdout `:278`, pre-cutoff `:282`, selection-hash `:301`, general carve `:306-315`.
+- prune non-empty guard — `raise` before any delete (`:1055-1060`).
+- pre-cutoff hard abort — NEW-3 (`:1822`), R8 (`v3_subset.py:27`).
+- router single-attach — Experts only (`:1108`).
+- DeltaW soups — `(alpha/r)*B@A` scaling, full_ft wiring, soup-before-cleanup (`:419`, `421-430`).
+- null handling — `field_recall`→None, `score_exact_components` skips None; all 10 component sha256 in `manifest.json` verify against disk.
+
+**PARTIAL (claim overstated):**
+- manifest regen — `audit_v2` block is real (`manifest.json:532`), **but** `selection_gate.audit_v2` still says `"PENDING"` (`:455`) and the top-level `audit` block still carries v1 numbers (kept 3117 / 16.5M grams) unlabeled. Contradicts the regenerated block.
+- cooldown continuation — wired, but NEW-1 (full_ft) and NEW-2 (scheduler rebuild ordering) mean it likely does not resume *best* / anneal to min_lr as claimed.
+- decontaminated frozen-suite scoring — wired, but reads `trainer.train_dataset["text"]` (`:1390`) after TRL preprocessing; see NEW-4.
+
+**N/A:** "ZeRO-3 purge" — no ZeRO-3 remains in code (only an unrelated docs "Stage 3"). Nothing to purge; consistent.
+
+## New defects introduced by this batch (≤8)
+1. **NEW-1 (HIGH, 35B full_ft) — masters never resynced on load.** `Fp32MasterOptimizer` clones masters once (`:1231`) and every `step()` overwrites the shards from them (`:1256`), but `_load_from_checkpoint` (`:1303-1317`) restores only the FSDP shards, never `self.masters`. On `--resume` and on cooldown `train(resume_from_checkpoint=best)`, the first optimizer step clobbers the restored weights with stale (initial/previous-phase) masters → resume corrupts, and cooldown starts from *final* weights, not *best*. This defeats the entire cooldown-continuation decision for full_ft.
+2. **NEW-2 (MED, 27B + 35B) — cooldown scheduler rebuild likely clobbered.** The rebuild lives inside `_load_from_checkpoint` (`35B:1316`, `27B:142-147`), but Trainer reloads optimizer+scheduler *after* `_load_from_checkpoint` via `_load_optimizer_and_scheduler`, so the pre-cooldown scheduler state can overwrite the cooldown-horizon scheduler → LR resumes the stable WSD schedule instead of the decay. I could not confirm Trainer ordering offline (no transformers installed) — flag as **verify at gate**, not proven.
+3. **NEW-3 (MED, manifest) — stale/contradictory regen.** `manifest.json:455` "PENDING" + unlabeled v1 `audit` block conflict with the populated `audit_v2` (`:532-535`).
+4. **NEW-4 (MED, 35B frozen-suite) — hard-crash path outside try/except.** `_decontam_suite` reads `self.trainer.train_dataset["text"]` (`:1390`); with packing/TRL tokenization that column may be gone (and it diverges from the pre-trainer `train_ds` the main() index was built from). The call is **before** the `try` in `on_save` (`:1433` vs `:1437`), so a KeyError aborts training at first save instead of degrading.
+5. **NEW-5 (MED, 35B paying path) — checkpoint volume under-sized.** AdamW over 1.326B fp32 masters = ~10.6 GB states + ~2.65 GB pruned weights ≈ 13 GB/ckpt; entry budgets `8×limit+20` (`sagemaker_entry_qwen4.py:203-205`) → ~68 GB vs ~78 GB needed + the 5.3 GB masters are not checkpointed at all (resume-fidelity, ties to NEW-1).
+6. **NEW-6 (LOW, single-card full_ft) — 8-bit fallback dead.** `create_optimizer` always uses `Fp32MasterOptimizer(torch.optim.AdamW)` for full_ft (`:1282-1299`), ignoring `optim="adamw_bnb_8bit"` chosen for single-card; that path is already NO-GO, but the flag is now inert.
+7. **NEW-7 (LOW, 27B) — train-texts path without `--val-texts`** falls back to `train_ds.head` for val (`:269-271`), i.e. train/val leakage. Pilot passes `--val-texts`, so not blocking.
+8. **(methodology, not code)** paired pilot conflates three variables: NoRA(alpha=r, loraplus 4.0) vs vanilla(alpha=2r, loraplus 1.0) — cannot attribute the result (`pluto-pilot.sh:47-49`).
+
+## Launch blockers ranked
+1. **27B smoke (imminent):** no surviving hard code defect; must satisfy gate items — N10 Heretic re-baseline still a TODO (`pluto-pilot.sh:38-39`), `SEL_HASH`=`588604…` must bind, MemAvailable≥70/earlyoom/strata, prep smokes pass. NEW-7/NEW-2 are quality, not launch.
+2. **35B Run A (paid):** **NEW-1 is a blocking defect** (resume + cooldown corrupt). Then NEW-4 (crash risk if frozen-suite wired) and NEW-5 (disk) before spend.
+3. **Manifest:** fix stale `PENDING`/v1 block before anyone reads `selection_gate` as truth.
+
+## Code defects vs gate-time live-verify
+- **Real code defects (must fix):** NEW-1 (blocking 35B), NEW-4, NEW-5, NEW-2 (pending ordering confirm), NEW-3/NEW-6/NEW-7 (cleanup).
+- **Still live-verify (no code defect claimed):** FSDP2 `fsdp2_load_full_state_dict` signatures + `fully_shard` `ignored_params`; fla packed-path actually selecting the hub kernel (gate prints, doesn't assert); ExportableState 2-step resume; **Heretic re-baseline (N10)** — outstanding.
+- **Already verified per manifest (not open):** NF4 sm70 `FP16_OK`, fla sm70 `TRITON35_OK` (triton 3.5.0), fp16 overflow smoke `loss=2.6929 / 23.57 GiB`. Treating these as "pending" would be stale.
+
+If you want, I can patch NEW-1 (add a `sync_masters_from_model()` called after `set_model_state_dict`/`super()._load_from_checkpoint`) and NEW-4 (move `_decontam_suite` inside the try + source the index from the same `train_ds`) next.

@@ -1,0 +1,49 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=336
+
+**SHODAN — FLRT closure round 14 verdict**
+
+Runtime: `deepseek-v4.1-flash` via the Alibaba Model Studio Token Plan, driving the Codex CLI (read-only sandbox).
+
+**Bottom line: the 27B path is code-sound (no crash on the launch config) but round 14 is NOT clean.** All 14 claimed fixes are present in the committed tree; the surviving blockers are one launch-affecting config/methodology defect on the 27B paired pilot (vanilla arm) and a degenerate "soup," plus a 35B host-RAM preflight that exceeds the planned instance. Note: the OMI MCP tools are cancelled in this exec mode, so I could not re-read vault notes; I proceeded from the injected standing capsules.
+
+**Claim verification (all FIXED unless noted)**
+- fp32-trainable-only upcast — FIXED: `code/qlora_train_qwen4.py:320-326` upcasts only `LORA_TARGETS` modules; frozen base stays bf16. Whether fp32 precision survives `MixedPrecisionPolicy(bf16)` is gate-time (T7 at `code/qlora_train_qwen4.py:2348`).
+- rank0-only load — FIXED: `code/qlora_train_qwen4.py:1991-2004` (non-rank0 `from_config` under `init_empty_weights`, rank0 `from_pretrained`).
+- uniform val carve — FIXED: `code/qlora_train_qwen4.py:2104-2107` (shuffle→head val; weighted sample on remainder).
+- D10 gates in 27B — FIXED: `code/lora_train_27b_v100.py:311` merge gate, `:318-323` holdout+pre-cutoff, `:329-334` carve+weighted, `:355` selection hash, `:359-372` general guard, `:434-439` frozen suite.
+- prune non-empty guard — FIXED: `code/qlora_train_qwen4.py:1089-1092` raises before any write/delete.
+- dead flags wired — FIXED: `code/sagemaker_entry_qwen4.py:164-171` (eval/val/sampler/resume), `:206-209` (time-warmup/reps).
+- pre-cutoff hard abort — FIXED: `code/lora_train_27b_v100.py:320-322`, `code/qlora_train_qwen4.py:2078-2082`, `scripts/v3_subset.py:47-50`.
+- ZeRO-3 purge — FIXED (docs/claims; landed in `ff35854`): no ZeRO-3 path remains — only a DeepSpeed comment at `code/qlora_train_qwen4.py:941`.
+- router single-attach — FIXED: `code/qlora_train_qwen4.py:1245-1253` attaches once, Experts-only.
+- decontaminated frozen-suite scoring — FIXED: `code/qlora_train_qwen4.py:1659-1660` runs `_decontam_suite` then scores kept+quarantined.
+- entry forwarding incl `--resume` — FIXED: `code/sagemaker_entry_qwen4.py:170-171`.
+- manifest regen + null handling — FIXED: `eval/eval_runtime.py` `field_recall` returns `None` for all-null and `score_exact_components` skips `None`; I verified `eval/manifest.json` `null_expected_counts` (post 31, pre 20) exactly match `eval/time_holdout_post.jsonl` / `_pre.jsonl`.
+- cooldown continuation — FIXED: `code/qlora_train_qwen4.py:2517-2571`, `code/lora_train_27b_v100.py:488-536`.
+- DeltaW soups — FIXED formula `(alpha/r)*B@A` at `code/qlora_train_qwen4.py:439`; `code/lora_train_27b_v100.py:539-545`. Two caveats below (D2, D5).
+
+The E-list batch itself (`4285d53`, +81/−22) introduced no crash; E1–E6 are genuine improvements. AST parse passes on all six Python files; `bash -n` passes on the three shell scripts.
+
+**Surviving defects (new/latent, evidenced)**
+- D1 — vanilla paired arm runs the wrong optimizer (27B). `create_optimizer` only uses bnb `AdamW8bit` when `loraplus_ratio > 1.0` (`code/lora_train_27b_v100.py:136-137`), so `--no-nora --loraplus-ratio 1.0` (`scripts/pluto-pilot.sh:68`) falls through to `optim="adamw_torch"` (`:410`) = fp32 AdamW. This confounds NoRA-vs-vanilla (memory/precision differ, not just init) and risks OOM at r32/seq768 (29.2 GiB was measured with non-paged 8-bit). The `--time-step` gate (`scripts/pluto-pilot.sh:62`) only exercises the ratio-4.0 8-bit path, so it will not catch this — and the winner may be vanilla (`WINNER_FLAGS` at `:76-78`).
+- D2 — "soup" degenerates to one checkpoint. 27B `num_decay=int(0.12*600)=72` (`:494`) with `save_steps=50` (`:210`) gives exactly one save in `(cooldown_start, cooldown_start+72]` (`:529`), so `soup_delta_w` averages a single adapter. Same for 35B full_ft (`code/qlora_train_qwen4.py:2522,2565`, save_steps 100, num_decay ≤120 ⇒ 1 ckpt).
+- D3 — E6 turns a diagnostic into a fatal (35B). `RouterLoadHook.load_cv` raises if Experts are hooked but 0 counts captured (`code/qlora_train_qwen4.py:1264-1277`); if `top_k_index` isn't in Experts input/output on 5.27.1, every eval aborts a paid run. Held on 35B, not on 27B.
+- D4 — cutoff date-key set inconsistent: `_decontam_suite` reads only `published`/`pub_date` (`code/qlora_train_qwen4.py:1634`) while `load_frozen_eval` also accepts `date`/`published_date` (`:919`). Today's JSONL uses `published`, so latent; a `date`-keyed suite would silently drop all post items (eval void, not fail-closed).
+- D5 — 35B LoRA soup keeps the `base_model.model.` prefix (`code/qlora_train_qwen4.py:2590-2593`); only 27B strips it (`code/lora_train_27b_v100.py:543`). Merge-tool inconsistency for the 35B lora delivery.
+- D6 (low) — `batch_generate` builds one `StopStringCriteria` and reuses it across chunked batches (`eval/eval_runtime.py:130-131`); criteria can carry per-generation state.
+- D7 — 35B FSDP2 multi-rank preflight exceeds the planned host: `RAM_PREFLIGHT_GIB=113` + `(WORLD-1)*40` = 233 GiB for 4 ranks (`code/qlora_train_qwen4.py:149,248`), vs the `docs/QWEN4-35B-TRAINING-PLAN.md:49` 192 GB g6e.12xlarge ⇒ hard abort. Held, but the 35B cannot run 4-rank as configured.
+- D8 (minor) — `--val-corpus` is applied only in the raw branch (`code/lora_train_27b_v100.py:372`), silently ignored when `--train-texts` is used (same in 35B at `:2109`).
+
+**Ranked launch blockers**
+- BLOCKER-1 (27B, active launch): D1. Route the vanilla/ratio≤1 arm through bnb `AdamW8bit` too and gate the actual winner optimizer in `--time-step`. Blocks a valid paired-pilot/winner decision.
+- BLOCKER-2 (35B, when un-held): D7 — reconcile the preflight with rank0-freeing-`original_sd`-before-broadcast, or downsize to 2 ranks / stream PLE.
+- BLOCKER-3 (delivery, both): D2 — increase cooldown save cadence (~`num_decay/3`) so the soup is a real average, or drop the "soup" claim and deliver the single cooldown ckpt.
+
+**Code defects vs declared gate-time live-verify**
+- Code defects above (D1–D8) are real; D1/D2 are the ones that matter for this round.
+- Declared live-verify, not code defects: FSDP2 signatures (`fsdp2_load_full_state_dict` `code/qlora_train_qwen4.py:2315`; `set_model_state_dict` `:1508`), fla backend (`:1025` `fla_kernel_gate`), ExportableState 2-step resume (`CadenceCallback` `:1330-1345`; `GeneralGuardCallback` `code/lora_train_27b_v100.py:78-95`), NF4 sm70 (`scripts/v3-prep.sh:35-45`, CLOSED), fp16 overflow (`scripts/v3-prep.sh:54-78`, CLOSED), Heretic re-baseline (N10 — `scripts/pluto-pilot.sh:57-58` is still a TODO, not run).
+
+**Round verdict**
+- 27B structure is launch-ready modulo D1 (must-fix) and D2 (delivery). No crash-class defect on the launch config; `eval/MERGE_QWEN4_DONE`, `pre_cutoff_window_ids.json`, and `general_val.jsonl` all exist and are tracked.
+- 35B remains unclosable until D7 is reconciled; it is HELD, so it does not gate this round.
+- Round 14 closes **NOT clean** solely because of D1 (blocks winner selection) and D2 (voids the soup deliverable); D3–D8 are 35B/latent and do not block the 27B smoke once D1/D2 are addressed.

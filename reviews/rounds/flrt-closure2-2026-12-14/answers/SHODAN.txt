@@ -1,0 +1,74 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=264
+
+**Verdict**
+The batch fixes most defects, but it is not closure-ready. Three of the claimed fixes are broken at the seam (F3, F5, N6/N7), the fp16/V100 policy is still wrong (F15/F17), and one advertised flag is dead (NEW-D). Details below; I only cite files I opened.
+
+**Per-item status**
+
+- `F1` FIXED — entry passes recipe knobs only when an hp is set (`code/sagemaker_entry_qwen4.py:129-138`). Residual: it still forces `--replay-fraction 0.2`, `--max-samples 40000`, `--val-samples 2000`, `--seed 42`, `--dtype bf16` unconditionally (`:107-114`), which pins trainer defaults.
+- `F2` PARTIAL — held-out Wikipedia guard exists (`code/qlora_train_qwen4.py:1520-1523`) but the fallback to security-val is a warning only (`:1524-1527`), and there is no dedup of `general_val_corpus` against the replay corpus (`:1477-1490`). A general PPL can silently be measured on replay text.
+- `F3` STILL-CORRECT — decontaminated `frozen_items` are computed then discarded (`:1503-1512`); the eval callback is added only for `--frozen-suite-dir`/`--gsm8k-val` (`:1718-1719`) and `_gsm8k_accuracy` returns `None` (`:1157-1160`). Supplying the documented `--frozen-eval` alone evaluates nothing.
+- `F4` FIXED — `save_steps % eval_steps` guard (`:1310-1312`).
+- `F5` STILL-CORRECT — prune writes `keep` and deletes full artifacts with no non-empty/count assertion (`:950-968`); a name-filter miss silently yields a 0-tensor checkpoint and the real one is deleted.
+- `F6` FIXED (final delivery) — collective `full_tensor()` gather + rank0 save + barrier (`:326-339`, `:1763-1769`); checkpoint path still depends on F5.
+- `F7` FIXED — WSD clamps to `min_lr_ratio` (`:1106-1109`); the docstring still describes the withdrawn 2500 cosine sizing (`:1108-1109`).
+- `F8` FIXED — WSD schedule + `eff_max_steps` decay sizing (`:1567-1571`, `:1605`, `:1115-1116`).
+- `F9` PARTIAL/live — `state`/`load_state_dict` present (`:1052-1067`); callback-state persistence is unproven, and `from_state` builds an instance with no `trainer`/`router_hook` (`:1059-1063`) that would `AttributeError` if Trainer used it.
+- `F10` FIXED — abort on all paths (`:883`).
+- `F11` FIXED — text scan independent of source (`:584-586`) and applied to replay (`:1485-1486`).
+- `F12` FIXED — weighted sampler without replacement (`:603-625`, `:1467-1470`).
+- `F13` PARTIAL — code is seq≤2048, but docs still claim 8–32k / 5k long-context (`docs/QWEN4-35B-TRAINING-PLAN.md:116`, `:175`) against the F13 note (`:397-398`), and "enforced in stage-2 prep" references code that does not exist.
+- `F14` PARTIAL/live — per-eval reset fixed (`:1008`); the hook only reads `top_k_index` from dict/attr (`:988-994`), which likely never fires on the expert module, and counts are not all-reduced across ranks.
+- `F15` PARTIAL — single-card `device_map` dict fixed (`:1391-1395`); broadcast call present (`:1619-1620`) but signature is TODO; **fp16 policy is not fixed** (see ND2).
+- `F16` FIXED — bias-inclusive dim assert + constant assert (`:291-314`).
+- `F17` PARTIAL — fp32 master load set (`:1306`) but preflight is still 76.3 GiB and ignores the fp32 full-model footprint (ND5).
+- `F18` FIXED — PLE-on-CPU fixed true (`:1277-1281`).
+- `F19` FIXED — `<n` word items dropped as `too_short`.
+- `F20` FIXED — tokens/step computed and logged (`:1320-1358`, `:1632`).
+- `F21` FIXED — PEFT applied before wrap and `peft_config` omitted (`:1543-1545`, `:1612`).
+- `F22` PARTIAL/live — gate runs on the train path (`:1736`) but only asserts CUDA, not that the hub kernel was selected (declared TODO).
+- `N1` FIXED (script exists) but API-inconsistent with qwen4 (ND7).
+- `N3` STILL-CORRECT — docs still specify ZeRO-3 (`docs/QWEN4-35B-TRAINING-PLAN.md:29`, `docs/VERIFICATION-PLAN.md:64`); no `deepspeed` installed, trainer is FSDP2.
+- `N4` PARTIAL/live — NF4+fp16 DDP plausible; `device_map={"": LOCAL_RANK}` + `ddp_find_unused_parameters=False` (`code/lora_train_27b_v100.py:114`, `:156`) need the fp16 smoke gate.
+- `N6` PARTIAL — streaming reservoir fixed (`scripts/v3_subset.py:37-56`); output is incompatible with the trainer (ND4).
+- `N7` PARTIAL — val handoff present both sides (`:62-64`, qlora `:1473-1475`); but the trainer re-samples the subset (ND4).
+- `N8` STILL — qwen4 default replay is `combined_corpus` category tags, not Wikipedia (`:1451-1456`); only the subset defaults to `v3_replay_general.jsonl`.
+- `N9` PARTIAL — weighting is applied after a uniform reservoir, so audit binding breaks (ND4).
+- `N10` LIVE (declared).
+- `N11` FIXED-ish — one cadence tick per eval (`:1019-1029`, `:1069-1099`); still gate-verify dict-eval semantics.
+- `N12` FIXED — WSD sized to `eff_max_steps` (`:1570-1571`).
+- `N13` PARTIAL — final barrier present; per-checkpoint prune has none, and the post-run cleanup loop runs `rmtree` on every rank (`:1746-1748`).
+- `N16` FIXED — smoke rc propagated (`scripts/v3-prep.sh:27-30`).
+- `NEW-A` FIXED — tick only on metric-bearing call (`:1024-1028`).
+- `NEW-B` FIXED — suffix regex discovers PeftModel-prefixed layers (`:363-364`).
+- `NEW-C` PARTIAL — see F9.
+- `NEW-D` STILL-CORRECT — `--fsdp-layer-cls` is parsed (`:1275`) and advertised (`code/sagemaker_entry_qwen4.py:48`, `:170-171`) but never read.
+- `NEW-E` FIXED — decay from `eff_max_steps` (`:1570-1571`, `:1605`); docstring stale.
+
+**New defects introduced by the fixes**
+
+- `ND1` Silent empty checkpoint prune (F5): no `len(keep)`/tensor-count assertion before deleting the full artifacts (`code/qlora_train_qwen4.py:950-968`), and resume loads with `strict=False` (`:1126-1127`). If `get_model_state_dict` returns prefixed/renamed keys (the `checkpoint_wrapper` `_checkpoint_wrapped_module` risk), you save zero tensors, delete the real ones, and resume with unchanged weights — no error.
+- `ND2` fp16 policy still hardcoded bf16: `fsdp2_wrap` sets `MixedPrecisionPolicy(param_dtype=torch.bfloat16, ...)` regardless of `--dtype` (`:359`). The documented pluto path `torchrun ... --dtype fp16` (`code/sagemaker_entry_qwen4.py:53-54`) forces bf16 params on V100 (sm_70) and fails. F15's "fp16 policy" item is not fixed.
+- `ND3` F3 wiring disconnected: `frozen_items` after decontam are never passed to `FrozenSuiteEvalCallback` (`:1503-1512` vs `:1718-1719`); the callback re-reads a raw directory and is skipped entirely if only `--frozen-eval` is given. The decontaminated suite is what D10 claims is evaluated; it isn't.
+- `ND4` subset↔trainer incompatibility: `v3_subset.py` strips `satellite`/`2600` (`scripts/v3_subset.py:21,31`), then the trainer's default `filter_holdout(..., abort_on_zero=True)` aborts on that output because the sources are gone (`code/qlora_train_qwen4.py:1443-1445`). Even with `--holdout-shelves ''`, the trainer re-samples and re-splits, so its `selection_hash` (`:1496`) cannot equal the subset's `selection_hash` (`scripts/v3_subset.py:94`) → audit gate abort or silent 2k-row loss.
+- `ND5` fp32 full-FT RAM preflight gap: full_ft loads fp32 (`:1306`, ≈227 GB for a 113.7 GB bf16 model) plus the ~76 GiB PLE concat peak, but the preflight still only checks 76.3 GiB. Host OOM before the gate on a 4×L40S box is plausible.
+- `ND6` general guard contamination/labeling: no dedup of `general_val_corpus` against replay (`:1477-1490`, `:1520-1523`); if replay and general-guard are the same Wikipedia source, the "general" PPL is measured on training text, and the security-val fallback is only a warning.
+- `ND7` TRL pin inconsistency: qwen4 uses `activation_checkpointing`/`activation_checkpointing_kwargs` (`:1585-1586`) while the 27B script uses `gradient_checkpointing`/`gradient_checkpointing_kwargs` (`code/lora_train_27b_v100.py:151`) at the same `trl==1.20.0`. One of the two fails at `SFTConfig` construction.
+- `ND8` single-card full-FT trap remains: `--param-path full_ft --no-fsdp` loads fp32 onto `cuda:0` via `device_map={"": "cuda:0"}` (`:1392`, `:1306`) → OOM at load, never reaching the "NO-GO at <75 gate" the comment promises (`:1296-1298`).
+
+**Launch blockers, ranked**
+
+- `F5`/`ND1` empty or corrupt pruned checkpoint with silent `strict=False` resume — data-loss class, code-fixable now.
+- `F3`/`ND3` frozen suite not actually evaluated / decontam discarded — invalidates the generalization claim, code-fixable wiring plus live harness.
+- `N6`/`N7`/`ND4` subset→trainer holdout abort and selection-hash mismatch — blocks the whole v3 subset pipeline, code-fixable.
+- `F15`/`F17`/`ND2` fp16 multi-rank forced to bf16 and fp32 RAM preflight gap — blocks pluto/V100 and risks host OOM, code-fixable.
+- `F2`/`ND6` general guard contamination and warn-only same-dist fallback — invalidates the forgetting signal, code-fixable.
+- `N8` replay-is-security default for qwen4 — fix the default/data wiring.
+- `N3`/`F13` doc contradictions (ZeRO-3, 8–32k) — doc-only but misleading launch instructions.
+
+**Gate-time / live-verify (not code defects unless scaffold wrong)**
+
+- `F22` fla backend-selection attribute; `F15` `fsdp2_load_full_state_dict` signature and PLE device after broadcast; `F5` `full_tensor` signature (but add the non-empty guard now); `F3` generation+judge harness; `N10` base re-baseline; `N4` fp16 overflow smoke + DDP `device_map` behavior; `F14` router `top_k_index` capture path + cross-rank aggregation; `F9`/`NEW-C` ExportableState restore (and fix `from_state` to carry `trainer`/`router_hook`); `F21` `activation_checkpointing` vs `gradient_checkpointing` arg name at the pinned TRL.
+
+**Snapshot note**
+HEAD is `65ef79c`, but the working tree is dirty: `eval/time_holdout_pre.jsonl` has 94 changed lines (`git diff --stat`), so the on-disk frozen data no longer matches the committed tree. Confirm the suite sha256 before trusting any `--frozen-eval` run.

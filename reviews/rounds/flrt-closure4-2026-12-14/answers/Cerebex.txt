@@ -1,0 +1,99 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1387
+
+**RESUMED — full round-4 verdict below (prior partial output superseded by this complete deliverable).**
+
+---
+
+# FLRT CLOSURE ROUND 4 — AUDIT VERDICT @1f148d1
+
+**Overall Grade: D+ (Structurally Flawed — several "fixes" contain the defects they were written to prevent).** The batch is not fabrication; most claimed fixes are genuinely present in code. But three of the flagship paths (multi-rank FSDP2, cooldown, 27B smoke) carry landmines that the committed gates demonstrably cannot catch, and one smoke result in `eval/manifest.json` is *internally impossible* given the pinned smoke script. **The round does NOT close clean.**
+
+---
+
+## PART 1 — CLAIMED-FIX VERIFICATION
+
+| Claimed fix | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** (with caveat → ND-1) | `apply_full_ft_mask` upcasts only target-module params (`p.data = p.data.float()`), frozen base stays bf16; assert vs `FULL_FT_TRAINABLE_EXPECTED`; recurrent-state assert present. Meta tensors survive `.float()` on non-rank0. |
+| rank0-only load | **PARTIAL** | Meta-init branch correct (R1 guard skips `m.to("cpu")` on meta). But the F15 capture/broadcast stage introduces ND-1 and ND-2 below. |
+| uniform val carve | **FIXED** | Both trainers: `ds.shuffle(seed)` → head=val, remainder=train_pool, then weighted sample. Matches NEON (c). |
+| D10 gates in 27B trainer | **FIXED, with one live abort risk** | `_shared.exec_module` + merge gate/holdout/pre-cutoff/selection-hash wired. **But** default `--holdout-shelves satellite_corpus,digest2600` + `abort_on_zero=True` hard-aborts if the 27B corpus is the *canonical* `combined_corpus.jsonl` — which the plan doc itself says uses **category source tags, no satellite/2600** (`filter_holdout` raises). Conditional on which corpus the pluto smoke feeds. |
+| prune non-empty guard (F5) | **FIXED** | `TrainableOnlySave.on_save` raises before write/delete when `keep` empty. |
+| dead flags wired (NEON d) | **FIXED** | Entry forwards `general_val_corpus/val_corpus/gsm8k_val/frozen_suite_dir/shelf_weights`, `--resume`, `--no-cooldown`, WSD knobs. |
+| pre-cutoff hard abort (NEW-3) | **FIXED** (with residual → ND-8 nit) | Main-corpus branch hard-aborts on missing file. Residual: `filter_pre_cutoff_ids` still silently returns `(ds, 0)` when the corpus lacks a `source` column — the F11 "scan text regardless of source" intent is defeated by its own guard. |
+| ZeRO-3 purge | **CONSISTENT** | No deepspeed/ZeRO references remain in any code file. |
+| router single-attach (NEW-6) | **FIXED** | `RouterLoadHook.attach` hooks `Qwen4MoeTextExperts` only; `load_cv` resets per window (F14). Class-name/tensor-name still declared live-verify. |
+| decontaminated frozen-suite scoring (F3n) | **PARTIAL** | Decontam-vs-selected-texts is wired, but the **sha-verify silently verifies nothing nested** (ND-5), and quarantined items are excluded from scoring despite the manifest's "ALL KEEP" review decision. |
+| entry forwarding incl `--resume` | **FIXED** | Confirmed in `sagemaker_entry_qwen4.py`. |
+| manifest regen + null handling | **FIXED** | `audit_v1` marked SUPERSEDED; `null_expected_counts`/`scoring_null_handling` present; `audit_v2: PENDING` honestly declared (gate-time, not code). |
+| cooldown continuation (NEON 1/2) | **BROKEN IN EFFECT** | Wired, but the LR anneal is defeated by scheduler-state restoration — ND-3. The headline NEON #1 promise ("anneal to min_lr") does not survive contact with `save_only_model=False`. |
+| DeltaW soups (R7) | **FIXED** | `soup_delta_w` computes `scaling*(B@A)`, scaling read from `adapter_config.json`. Note: full_ft soup branch exists but is never called (dead). |
+
+---
+
+## PART 2 — NEW DEFECTS INTRODUCED/EXPOSED BY THIS BATCH (8, ranked)
+
+**ND-1 — Rank0 RAM preflight understates the F15 capture peak by ~2× (multi-rank 35B → OOM *after* the gate passes).**
+`RAM_PREFLIGHT_GIB = 113.0` covers only the load peak. The multi-rank branch then requires, co-resident on rank0: resident bf16 model (~105.9 GiB) + `original_sd` clone (~67.7 GiB non-PLE) + `ple_sd` clone (~38 GiB) ≈ **~212 GiB** before `model.to("meta")` releases the resident copy. Any host with 120–200 GiB available passes the preflight and OOMs mid-`main`. The manifest's own "SATISFIED — pluto 119GiB" figure would fail on this path by ~90 GiB. Failure scenario: 4-rank run on a 256 GiB host → preflight OK → OOM at the `original_sd` clone.
+
+**ND-2 — `torch.distributed.broadcast_object_list(..., device=torch.device("cpu"))` under an NCCL-only process group raises (the R2 "fix" crashes).**
+Both the PLE (38 GiB) and buffer broadcasts use CPU byte-tensor broadcasts against the default PG. NCCL cannot broadcast CPU tensors; unless accelerate 1.16 created a `cpu:gloo,cuda:nccl` composite group (it does not by default in `PartialState`), the 4-rank run dies at F15 — *and the buffer broadcast hits the same crash even with `ple_on_cpu=False`*. Failure scenario: `RuntimeError` on first multi-rank launch. Verify with a 2-rank CPU-broadcast repro before any paid spend.
+
+**ND-3 — Cooldown resumes the phase-1 scheduler from `scheduler.pt`, so LR never anneals to min_lr.**
+`trainer.lr_scheduler = None` forces rebuild — but `_inner_training_loop` then calls `_load_optimizer_and_scheduler(best)`, which loads the best checkpoint's `scheduler.pt` (present because `save_only_model=False`) into the freshly built scheduler, restoring `last_epoch` and the *original* WSD state (stable ≈ peak LR). The mutated `lr_scheduler_kwargs`/`warmup_ratio=0.0`/`wsd_steps` are all inert afterward. The code's own comment concedes the endpoint was never tested ("unit test asserts endpoint == min_lr" — TODO). Net: NEON #1's mandatory cooldown delivers more peak-LR steps, and the soups average peak-LR checkpoints — the opposite of the amendment's intent.
+
+**ND-4 — `EarlyStopOnceCallback` / `EarlyStopOnGeneral` are constructed without the required first `trainer` argument.**
+Through transformers 4.x, `EarlyStoppingCallback.__init__(self, trainer, early_stopping_patience=1, ...)` — `trainer` is required *and* load-bearing (`__init__` reads `trainer.args.metric_for_best_model`). Both call sites pass only kwargs (`qlora_train_qwen4.py` `EarlyStopOnceCallback(...)`, `lora_train_27b_v100.py` `EarlyStopOnGeneral(...)`). If 5.27.1 preserved the signature, every 35B real training run dies with `TypeError` at `add_callback` — **and the 35B `--setup-only`/`--time-step` gates return *before* the callback block, so the gates are structurally incapable of catching it.** (The 27B gate *would* catch it: its callbacks are added before the `--time-step` branch.) If 5.27.1 truly changed the signature, show the source; until then this is the #1 blocker.
+
+**ND-5 — Frozen-suite sha-verification silently skips every nested `public_ood/*` component.**
+`_decontam_suite` does `os.path.join(self.frozen_suite_dir, os.path.basename(comp["file"]))`. For `"public_ood/cybermetric_500.jsonl"`, basename flattens to `cybermetric_500.jsonl`, `os.path.exists()` is False, and the check is *silently skipped* — 7 of 10 manifest components are never hash-verified, while the R6 walk *does* load them from nested paths. The claimed "SHA-verify suite vs manifest" is a no-op for the majority of the suite. Failure scenario: a tampered/truncated CyberMetric or MMLU file is scored as if frozen.
+
+**ND-6 — `WORLD==1` with default FSDP is a broken path; Decision A's own "1-rank → seq2048 b2 accum2" config is unreachable.**
+All FSDP2 machinery (env, `PartialState`, manual wrap, AC wrappers, SD capture) is gated on `use_fsdp and multi`. With `WORLD==1` and no `--no-fsdp`: `device_map=None` (CPU load), **no** `fully_shard`, **no** AC (`activation_checkpointing=(not use_fsdp)` → False, even though there is no FSDP2 to justify it), then accelerate prepare moves the whole ~106 GiB model to one GPU → OOM; and the SageMaker entry runs the script directly (no torchrun) for `SM_NUM_GPUS==1`. Failure scenario: any 1-GPU host without `--no-fsdp` OOMs at prepare.
+
+**ND-7 — LORA + multi-rank has no checkpoint pruning, and the entry's volume math assumes it does.**
+`TrainableOnlySave` is added only under `if param_path == "full_ft":`. For `param_path=lora` + torchrun, FSDP2 DCP checkpoints carry the full sharded model (no prune), × `save_total_limit=6` ≈ hundreds of GB — while the entry computes `_pruned_gb = 1 if lora else 8` → `VolumeSizeInGB >= 26`. Failure scenario: lora multi-rank job exhausts the SageMaker volume around checkpoint #2 and dies mid-run. (Moderate confidence on the transformers save internals — verify at the setup gate, but the pruning asymmetry itself is plainly visible in the committed code.)
+
+**ND-8 — The recorded 27B fp16 smoke result cannot have come from the declared base (evidence-integrity contradiction).**
+`v3-prep.sh`'s smoke pins `target_modules=r".*language_model\.layers\.\d+\...."` — prefix **required**. `eval/manifest.json → 27b_base_arch` declares the Heretic v3-base is text-only `model.layers.N`, "NO language_model prefix", class `Qwen3_5ForCausalLM` — and records `FP16_27B_SMOKE_OK loss=2.6929`. Both cannot be true: on the declared base, peft matches zero modules and the smoke fails. Either the smoke ran on the huihui/multimodal variant (the very confound N10 was opened to eliminate) or `27b_base_arch` is wrong. Additionally the smoke imports `Qwen3_5ForConditionalGeneration` for a supposedly text-only model. Until reconciled with a committed transcript, the "CLOSED sm70" fp16 gate rests on unattributable evidence. (`lora_train_27b_v100.py` itself uses a prefix-*optional* regex and is fine either way — the contradiction is in the smoke script + manifest pair.)
+
+---
+
+## PART 3 — RANKED LAUNCH BLOCKERS
+
+1. **ND-4** (constructor arg) — kills every 35B training run at startup; invisible to the 35B setup gate.
+2. **ND-2** (NCCL CPU broadcast) — kills 4-rank FSDP2 at F15.
+3. **ND-1** (preflight 113 vs ~212 GiB) — OOM after the gate passes on realistic hosts.
+4. **ND-6** (WORLD==1 default-FSDP broken) — kills 1-rank Decision-A config and 1-GPU SageMaker.
+5. **audit_v2 PENDING** (declared gate-time; their own hard gate `selection_hash == audit_v2` blocks any real launch until the operator re-runs the audit on the trainer's actual selection).
+6. **27B default `--holdout-shelves` abort** on category-tagged canonical corpus (conditional on corpus choice for the pluto smoke).
+7. **ND-3** (cooldown anneal defeated) — blocks the NEON #1 deliverable and the soup provenance story, not the run itself.
+8. **ND-7** (lora+multi disk) — kills the lora multi-rank path mid-run.
+9. **ND-5/ND-8** — integrity defects; not launch-blocking but invalidate claims the round is supposed to certify.
+
+---
+
+## PART 4 — CODE DEFECTS vs DECLARED GATE-TIME LIVE-VERIFY
+
+**Code defects (must be fixed pre-launch):** ND-1 through ND-8 above, plus nits: `filter_pre_cutoff_ids` silent no-source-column bypass (contradicts `filter_holdout`'s loud abort); `--max-steps` help says "CEILING ~4000" while full_ft hard-caps at 1000 (documented in-code, but contradicts the roundtable adoption and will silently trim); full-dict 2000-row eval every 100 steps vs the adopted 512-subset cadence (~4× eval overhead); plan doc still says `trainable_weights.pt ~264MB` (actual ≈5.3 GB fp32 at 1.326B) and `host-RAM>=76.3GiB` in `selection_gate.gate_list` (superseded by 113, itself wrong per ND-1); 27B trainer has **no cooldown phase at all** despite `compute_pick.launch_gate` demanding "full smoke ~600 + cooldown".
+
+**Correctly declared live-verify (do not treat as defects):** `fsdp2_load_full_state_dict` signature; PLE device post-broadcast; fla kernel-backend attribute; TRL dict-eval recursion (trainer.py:2899-2908); ExportableState two-step restore; router class/`top_k_index`; fused-head static booleans — **note `checks["loss_type"] == "nll"` will false-NO-GO *every* launch if `SFTConfig.loss_type` defaults to `None`; one-line check at the $1 gate**; Heretic re-baseline (N10, blocks arm comparisons only); NF4 sm70 + fp16 overflow — closed per manifest, but see ND-8 on the provenance of the fp16 result.
+
+---
+
+## CITATION AUDIT (uncited load-bearing claims)
+
+`trainer.py:2899-2908`, `optimization.py:331-334/505`, `peft layer.py:2559-2733` — line pins with no committed diffs; `82.043M exact`, `1,326,126,720` — arithmetic with no committed derivation script; bnb#1849/#2162, transformers#51981, peft#4161/#3942/#4247, trl#8294 — issue numbers, no snapshots; arXiv:2407.01906 / 2608.31036 / 2405.09673 — no library-path verification in this snapshot; "pluto 119GiB MemAvailable" and "FP16_27B_SMOKE_OK" — self-reported manifest entries with no transcript artifact (the latter contradicted, ND-8); "$197.60 credits", "$15/h" — asserted live-verified, no capture committed.
+
+## MANDATORY REVISION REQUIREMENTS
+
+1. Pass `trainer` to both early-stop callbacks (or commit the 5.27.1 source showing the new signature); **move callback construction before the gate return** in the 35B file so gates exercise it.
+2. Replace both `broadcast_object_list(device=cpu)` calls with per-tensor CUDA broadcasts or a gloo group; prove with a 2-rank repro.
+3. Recompute `RAM_PREFLIGHT_GIB` to the true rank0 capture peak (~212 GiB) or restructure capture to avoid the clone.
+4. Fix cooldown scheduler restoration (delete/rename `scheduler.pt` pre-resume, or rebuild after `_load_optimizer_and_scheduler`); ship the unit test asserting final LR == min_lr that the code itself admits is missing.
+5. Gate FSDP machinery on `use_fsdp`, not `use_fsdp and multi`; force `--no-fsdp` semantics for `WORLD==1` otherwise.
+6. Fix `_decontam_suite` path join (relpath, not basename); fail loudly on missing component files.
+7. Reconcile the smoke regex with `27b_base_arch`; commit the smoke transcript; resolve the 27B corpus/holdout default.
+8. Produce audit_v2 bound to the trainer's actual selection; decide lora+multi checkpoint policy and correct the volume formula.
+
+Until items 1–4 and audit_v2 land, **closure round 4 cannot close clean, and "launch gate: round 3 closes clean" is not satisfied by this tree either.**

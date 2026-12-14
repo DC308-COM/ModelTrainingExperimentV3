@@ -1,0 +1,29 @@
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1, "end_line": 50}
+  [Neuromancer] tool grep {"pattern": "fp32|float\\(\\)|\\.float\\(\\).*data|upcast.*trainable|trainable.*upcast|fp32.*master|param_dtype=fp32", "
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 290, "end_line": 320}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 960, "end_line": 990}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "rank0.*load|rank0.*only|non-rank0|rank.*=.*0"}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1616, "end_line": 1660}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1660, "end_line": 1730}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1200, "end_line": 1280}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1092, "end_line": 1120}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1730, "end_line": 1800}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1800, "end_line": 1900}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2070, "end_line": 2160}
+  [Neuromancer] tool read_file {"end_line": 350, "path": "code/lora_train_27b_v100.py", "start_line": 250}
+  [Neuromancer] tool read_file {"end_line": 420, "path": "code/lora_train_27b_v100.py", "start_line": 370}
+  [Neuromancer] tool read_file {"end_line": 1050, "path": "code/qlora_train_qwen4.py", "start_line": 1040}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "FULL_FT_TRAINABLE_EXPECTED|1_326_126_720"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "dead.*flag|unused.*flag|dead_flag|REMOVED|removed.*flag"}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1936, "end_line": 1975}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1280, "end_line": 1310}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "ZeRO.*3|zero.*3|zero3|ZERO3"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "prune.*empty|F5.*assert|F5.*empty|F5.*refusing"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "zeRO|zero.*purge|purge.*zero|SHARDED_STATE|FULL_STATE|FULL_STATE_DICT"
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1048, "end_line": 1090}
+  [Neuromancer] tool read_file {"path": "eval/scoring.py", "start_line": 170, "end_line": 210}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1588, "end_line": 1618}
+  [Neuromancer] tool grep {"path": "code/sagemaker_entry_qwen4.py", "pattern": "resume|train_texts|val_texts|replay_texts|corpus_prefiltered"}
+  [Neuromancer] tool read_file {"end_line": 2115, "path": "code/qlora_train_qwen4.py", "start_line": 2100}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1920, "end_line": 1975}
+  [Neuromancer] tool read_file {"end_line": 2316, "path": "code/qlora_train_qwen4.py", "start_line": 2280}

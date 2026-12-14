@@ -1,0 +1,47 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=258
+
+## FLRT closure round 11 — SHODAN verdict
+
+**Does NOT close CLEAN.** One surviving *code* defect blocks the primary multi-rank path; everything else is either fixed, doc-stale, or a declared gate-time live-verify. Verified against HEAD `735a17c` in the snapshot.
+
+### Claim-by-claim
+
+- **fp32-trainable-only upcast — FIXED.** `apply_full_ft_mask` upcasts only `recurse=False` params of targeted modules (`code/qlora_train_qwen4.py:324`); frozen base stays bf16. Note: the *precision* actually comes from `Fp32MasterOptimizer`, because `MixedPrecisionPolicy(param_dtype=bf16)` recasts shards back to bf16. That makes the manifest caveat `fp32_master_design.verifier_caveat` **inverted** (it says shards "may already be fp32"; MP makes them bf16) — doc bug, code correct.
+- **rank0-only load — PARTIAL → defect N1.** Implemented at `qlora_train_qwen4.py:1917-1923`, but see N1.
+- **uniform val carve — FIXED** (`qlora_train_qwen4.py:2023-2026`): shuffle → head val → weighted-sample remaining. Correct.
+- **D10 gates in 27B — FIXED** (`lora_train_27b_v100.py:289,300-346`): shared `assert_merge_complete`/`filter_holdout`/`filter_pre_cutoff_ids`/`assert_selection_hash`/`weighted_sample`/`build_train_ngram_index` wired.
+- **prune non-empty guard — FIXED** (`qlora_train_qwen4.py:1080-1082`): refuses to delete full artifacts when `keep` empty.
+- **dead flags wired — FIXED** (`sagemaker_entry_qwen4.py:163-204`): `resume`(170), `no-cooldown`(173), `no-pre-cutoff`(182), `allow-train-guard`(184), `audited-selection-hash`(186), `target-tokens-per-step`(188), `setup-only`(202), `time-step`(204), plus eval/val/sampler at 163-169.
+- **pre-cutoff hard abort — FIXED** (`qlora_train_qwen4.py:1997-2002`; `lora_train_27b_v100.py:307-309`).
+- **ZeRO-3 purge — UNVERIFIABLE.** No `zero` token anywhere in `code/ docs/ eval/`; consistent with a purge but I cannot confirm the prior state. Insufficient evidence.
+- **router single-attach — FIXED** (`qlora_train_qwen4.py:1203-1209`): hooks `Qwen4MoeTextExperts` only. Minor: no abort if zero matched → silent no-CV (N6).
+- **decontaminated frozen-suite scoring — FIXED** (`qlora_train_qwen4.py:1502-1598`): sha-verifies recursively, decontams the loaded items against the prebuilt `train_index`, fails closed if index missing (`:1537`). Generation on the FSDP model at every save is a live-verify.
+- **entry forwarding incl --resume — FIXED** (see dead-flags).
+- **manifest regen + null handling — PARTIAL.** Null handling FIXED (`eval/eval_runtime.py:110` returns None; `:184` skips None). Manifest populated with `audit_v2` (`eval/manifest.json:549-551`) but stale text remains: `selection_gate.audit_v2` still `"PENDING"` (`:472`), `gate_list` `"host-RAM>=76.3GiB"` (`:468`) vs code `113.0`, `launch_gate` `"closure round 3"` (`:492`).
+- **cooldown continuation — FIXED functionally** (`qlora_train_qwen4.py:2421-2465`; `lora_train_27b_v100.py:454-482`) but see N3.
+- **DeltaW soups — FIXED** (`soup_delta_w`; `qlora_train_qwen4.py:2483-2498`, `lora_train_27b_v100.py:488-494`): averages `(alpha/r)·B@A` per cooldown ckpt before cleanup. Low note (N7).
+
+### New defects (introduced by batch 13)
+
+- **N1 (BLOCKER) — rank-heterogeneous attention on the packed bf16 multi-rank path.** Rank0 loads with `attn_implementation="flash_attention_2"` (`qlora_train_qwen4.py:1911`) when `packing` (the bf16 default), but non-rank0 builds `from_config(_cfg)` with **no** `attn_implementation` and no dtype (`:1922`). Because `packing = bf16` and `WORLD>=4` on AWS, rank0 runs FA2 while ranks 1–3 default to eager/sdpa. Different attention module subtrees → `fully_shard` wraps inconsistent structures, the `fsdp2_load_full_state_dict` broadcast mismatches, and forward compute diverges. This kills the primary AWS/case path. *Failure:* state-dict key mismatch at broadcast, or silent gradient corruption across ranks.
+- **N2 (HIGH RISK / gate) — RAM preflight does not actually aggregate.** `ram_preflight` (`:222-256`) has each rank compare its *own* need against the *same* `MemAvailable` (all ranks colocated). It never sums rank0 (`ple_sd 38 + pickle 38 ≈ 76`) with the 3×38 GiB receives. True peak ≈190 GiB vs the 192 GiB AWS host; the "per-host aggregate" comment (`:229-232`) is not enforced. *Failure:* OOM during PLE broadcast *despite* a green preflight on a host that's marginal for 4 ranks.
+- **N3 (minor) — cooldown loses callback refs.** Y9 re-attach (`qlora_train_qwen4.py:2409`; `lora_train_27b_v100.py:442`) runs *before* the cooldown `train(resume_from_checkpoint=best)` (`:2448`/`:468`); with `restore_callback_states_from_checkpoint=True` the resume rebuilds `CadenceCallback`/`GeneralGuardCallback` with `trainer=None`. Cooldown-phase per-domain PPL isn't logged and router-CV is skipped; EarlyStopping and the >2% regression stop still fire (injection isn't gated on `trainer`), so **not** a blocker.
+- **N4 (doc/audit) — stale manifest gate text** (`eval/manifest.json:468,472,492`) contradicts the code and the populated `audit_v2`. Claim 12 is only partial.
+- **N5 (perf) — decontam index built on every rank** (`qlora_train_qwen4.py:2084`, TODO inline): ×4 time/memory of a ~16.6M-int set on the RAM-constrained host; adds pressure near N2.
+- **N6 (minor) — `RouterLoadHook.attach` doesn't abort on 0 Experts modules** (`:1206-1209`); a layout change silently yields no CV.
+- **N7 (low) — 35B LoRA soup keys keep `base_model.model.` prefix**; only the 27B strips it (`lora_train_27b_v100.py` W7). Default-adapter keys still match `endswith("lora_A.weight")`, so soup is non-empty; the merge consumer must strip. Delivery-only.
+
+### Launch blockers, ranked
+
+1. **N1** — fix rank0/non-rank0 parity (`from_config(..., attn_implementation=load_kwargs.get("attn_implementation"), torch_dtype=compute_dtype)` on non-rank0). Hard blocker for 4-rank bf16 packing.
+2. **N2** — host-RAM: gate must verify true aggregate (~190/192) or reduce PLE-broadcast footprint (e.g., per-rank shard load instead of full-object pickle).
+3. **Gate-time live-verify (not code defects):** fused-head GO/NO-GO on the manually-`fully_shard`-wrapped root; `fsdp2_load_full_state_dict` signature + PLE device post-broadcast; gloo CPU-subgroup init on 4-rank; FLA hub-kernel selection; `Fp32MasterOptimizer` under FSDP2 DTensor (T7 gate exists); ExportableState 2-step/Cadence restore; frozen-suite generation on the FSDP model per-rank. If any NO-GO, the F10 fail-closed abort halts launch.
+4. **Data gate:** `selection_hash == audit_v2` (`588604dc…`) must pass at runtime; manifest now carries it.
+5. For the actually-approved pluto 27B smoke: NF4-sm70/fla-sm70/fp16-overflow/Heretic-rebaseline are all CLOSED in the manifest; remaining gate is RAM (119.6 GiB ≥ 70) + `--audited-selection-hash` for the full smoke (time-step allows missing).
+
+### Code defects vs declared gate-time items
+
+- **Code defects (must fix):** N1 (blocking), N2 (preflight logic), N4 (audit doc). Minor: N3, N5, N6, N7.
+- **Declared gate-time live-verify (correctly deferred, not defects):** FSDP2 signatures/double-wrap, fla backend, ExportableState 2-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline, fused-head-on-FSDP-root, gloo subgroup, Fp32Master DTensor behavior, per-rank suite generation.
+
+Note: OMI MCP was unreachable (calls returned "interactive approval unavailable in exec mode"), so I proceeded from the injected capsules plus the repo snapshot per the bootstrap fallback.

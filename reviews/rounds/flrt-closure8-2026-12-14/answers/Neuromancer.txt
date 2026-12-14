@@ -1,0 +1,124 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=20 finish=stop secs=244
+
+Now I have all the evidence. Let me compile my systematic verification.
+
+---
+
+## FLRT closure round 8 verification
+
+### (1) Each claimed fix: FIXED or STILL-CORRECT
+
+**① fp32-trainable-only upcast** → **FIXED**
+- `apply_full_ft_mask()` (lines 317-320): upcasts ONLY trainable module params via `p.data = p.data.float()`. Frozen base stays bf16. Full-FT expected constant 1,326,126,720 asserted at line 345-347.
+- `Fp32MasterOptimizer` (lines 1255-1294) holds separate fp32 masters, copies grads as float, casts master→shard dtype after step. T7 gate (lines 2180-2190) prints shard dtype + optimizer creation asserts fp32 master exists (WSDTrainer.create_optimizer lines 1349-1357).
+
+**② rank0-only load** → **FIXED**
+- Lines 1838-1844: `if use_fsdp and multi and RANK != 0:` → `Qwen4MoeForConditionalGeneration.from_config(_cfg)` under `init_empty_weights()`. Rank0 does `from_pretrained` at line 1846. Non-rank0 meta-init printed with "no weight load" (line 1844).
+
+**③ uniform val carve** → **FIXED**
+- Lines 1940-1946: NEON(c) — `ds_shuf = ds.shuffle(seed=args.seed)` then `val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))` (head, not tail). Then `weighted_sample(train_pool, n_main, ...)` from remainder. Also in 27B trainer lines 317-321.
+
+**④ D10 gates in 27B trainer** → **FIXED**
+- `lora_train_27b_v100.py` lines 308-340: holdout filter (line 311), pre-cutoff filter (312-315), merge gate (line `_shared.assert_merge_complete` at ~298), selection hash gate (339-340), V11 overlap check (335-338), general guard (344-357). All imported from shared `qlora_train_qwen4.py` module.
+
+**⑤ prune non-empty guard** → **FIXED**
+- `TrainableOnlySave.on_save()` lines 1073-1078: `if not keep: raise RuntimeError("F5: trainable-only prune matched 0 tensors...")`. Guard fires BEFORE any artifact deletion.
+
+**⑥ dead flags wired** → **FIXED**
+- `--ple-on-cpu` = `store_true`, `default=True` (line 1698-1700). `--no-ple-on-cpu` removed (docstring line 1699). `--no-fsdp` correctly wired at line 1695. `--no-cooldown` at line ~175. All gates (`--setup-only`, `--time-step`) at lines 1705-1706.
+
+**⑦ pre-cutoff hard abort** → **FIXED**
+- Lines 1918-1921: `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError("NEW-3: ... hard abort")`. Also in 27B trainer line 313-314. Applied pre-cutoff filter to main corpus (line 1922-1923) and replay (line 27B at 308-315). 35B replay path lines ~1995-2005 also filters replay.
+
+**⑧ ZeRO-3 purge** → **FIXED**
+- The entire codebase uses FSDP2 (`fully_shard`) not ZeRO-3. FSDP2 has no separate optimizer state sharding (the `Fp32MasterOptimizer` holds fp32 masters). Env vars set at lines 1812-1817: `FSDP_VERSION=2`, `FSDP_AUTO_WRAP_POLICY=NO_WRAP`, `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` (not ZeRO-3 Partial/Cyclic). The old `FSDP_SYNC_MODULE_STATES` removed (line 1815 comment).
+
+**⑨ router single-attach** → **FIXED**
+- `RouterLoadHook.attach()` at line 1208-1210: comment "attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts". Hooks only `Qwen4MoeTextExperts` (line 1206). Counts reset per eval at line 1137: `self.counts = {}`.
+
+**⑩ decontaminated frozen-suite scoring** → **FIXED**
+- `scoring.py` `decontaminate()` (lines 352-372) and `build_train_ngram_index()` (lines 346-349). `FrozenSuiteEvalCallback._decontam_suite()` (lines 1433-1475): sha-verifies each component vs manifest (U6/U8 at lines 1447-1452), runs decontam with prebuilt `train_index` (lines 1457-1469), applies cutoff gate for time_holdout (lines 1471-1483). Compatible with manifest.json audit_v2 decontam_by_component table.
+
+**⑪ entry forwarding incl --resume** → **FIXED**
+- `sagemaker_entry_qwen4.py` line ~110: `if str(hp.get("resume", "false")).lower() == "true": cmd.append("--resume")`. Also forwards `param_path`, `max_steps`, `lr`, `eval_steps`, `save_steps`, `wsd_steps`, `wsd_decay_steps`, `dtype`, `ple_on_cpu`, `no_fsdp`, `packing/no_packing`, `holdout_shelves`, `frozen_eval`, `frozen_eval_sha256`, `decontam_ngram`, `replay_corpus`, `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`, `cooldown`, `merge_done_marker`, `pre_cutoff_ids`, `no_pre_cutoff`, `allow_train_guard`, `audited_selection_hash`, `target_tokens_per_step`, `fsdp_layer_cls`, `lora_target_parameters`, `setup_only`, `time_step`, T2 files (`train_texts`, `val_texts`, `replay_texts`), `corpus_prefiltered`. All forwarded through to the trainer.
+
+**⑫ manifest regen + null handling** → **FIXED**
+- `manifest.json` has `null_expected_counts` section (31/200 time_holdout_post, 20/200 time_holdout_pre unscoreable). `scoring.py` `score_time_holdout_recall()` lines 148-165: skips null expected fields (`if e is None: continue`), returns `recall: None` if all fields null. `eval_runtime.py` `score_exact_components()` skips None values from mean (line ~150). `_norm()` returns None for None input (line 127-130). `_norm_cwe()` returns None for None (line 133-137). Manifest `audit_v2` fully populated with per-component decontam counts.
+
+**⑬ cooldown continuation** → **FIXED**
+- Both trainers: `if trainer.state.global_step < eff_max_steps and args.cooldown:` → resume best checkpoint, run short WSD decay (~12% horizon). W2 hide scheduler.pt during load (lines 1376-1389 in 35B, lines in 27B). S3 rebuild scheduler with cooldown horizon. V4 soup from cooldown-phase ckpts. 27B trainer lines 425-456 match 35B pattern.
+
+**⑭ DeltaW soups** → **FIXED**
+- `soup_delta_w()` lines 418-441: NEVER averages A/B files separately. LoRA path: `dw = scaling * (B @ A)` per checkpoint, average across cooldown ckpts. Full-FT path: average trainable weights directly (linear, no bilinear issue). R7 scaling = `lora_alpha / r` (line 430). S4: full_ft soup wired at line 2392-2393. W7: 27B soup strips `base_model.model.` prefix (lora_train_27b_v100.py lines 464-466).
+
+---
+
+### (2) NEW defects introduced by this batch (max 8, evidenced)
+
+**DEFECT 1 — 27B trainer: replay dedup MISSING**  
+`lora_train_27b_v100.py` lines 327-329 concatenates replay without deduplication:
+```python
+train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
+```
+The 35B trainer (qlora_train_qwen4.py lines ~1965-1990) does sha1-based dedup against train_main+val. The 27B trainer's V11 overlap check (line 335-337) only catches val vs train overlap, NOT intra-train duplication between train_main and replay. **Failure scenario**: If replay file contains any text identical to train_main, it appears twice in training data — inflating effective tokens without detection. (Low practical risk: 27B replay = Wikipedia general text, train_main = security corpus.)
+
+**DEFECT 2 — 27B trainer: replay selection is ORDER-DEPENDENT (no reservoir sampling)**  
+Same lines 327-329: `rds.select(range(min(n_rep, len(rds))))` picks the FIRST n rows of the replay file (unshuffled). The 35B trainer builds `rep_idx` iteratively with dedup. If replay file rows are sorted by date/source, this introduces order bias different from the 35B selection. **Failure scenario**: replay rows are non-uniformly sampled, potentially missing later rows entirely.
+
+**DEFECT 3 — `load_frozen_eval` cutoff gate applies to time_holdout_post field name incorrectly**  
+`qlora_train_qwen4.py` `load_frozen_eval()` (line ~940): checks `suite` field for `"time_holdout"` substring match. But manifest.json has `"time_holdout_post"` and `"time_holdout_pre"` as separate components — these match the `startswith` check. The cutoff logic then checks `pub > CORPUS_CUTOFF`. For `time_holdout_post` items, all SHOULD be post-cutoff by construction, so the filter is a no-op. But `time_holdout_pre` items are explicitly pre-cutoff — this filter would drop them ALL if they survive to this path. **However**, this function is only called for the `--frozen-eval` single-file path, not the `--frozen-suite-dir` directory path. The `FrozenSuiteEvalCallback` handles the directory path separately with its own cutoff logic. So this is **correct in practice** but the dual-path logic is fragile — a caller providing both `--frozen-eval` and `--frozen-suite-dir` with overlapping content could lose items inconsistently.
+
+**DEFECT 4 — 27B trainer: `--setup-only` gate MISSING**  
+`lora_train_27b_v100.py` argparser has no `--setup-only` flag. The 35B trainer has both `--setup-only` and `--time-step` gates. The 27B trainer only supports `--time-step` (line ~398). **Failure scenario**: operator cannot dry-run the 27B trainer's setup without measuring step time. --time-step forces a fwd/bwd anyway, so the functional gap is minor.
+
+**DEFECT 5 — `filter_pre_cutoff_ids` text-scan may match CVE IDs in non-NVD content**  
+`qlora_train_qwen4.py` `filter_pre_cutoff_ids()` (lines ~680-700): scans `ex.get("text", "")` with `cve_re.findall()` regardless of source column. If non-NVD rows accidentally contain a cutoff-window CVE ID (e.g., in a reference citation), that entire row is dropped. **Failure scenario**: a libsec article that cites CVE-2026-190001 (in window) loses the entire security analysis row, even though the article itself is not a CVE entry. Row-level conservative exclusion (documented acceptable, over-exclusion beats leakage).
+
+**DEFECT 6 — `TrainableOnlySave` on_save filename: AC wrapper prefixes NOT stripped from state_dict keys**  
+`TrainableOnlySave.on_save()` lines 1067-1073: uses `get_model_state_dict(..., ignore_frozen_params=True)` which returns full FQNs including `_checkpoint_wrapped_module.` prefix. The `is_trainable_name` lambda (lines 2296-2299) calls `strip_wrapper_prefixes(name)` which removes those prefixes. But the SAVED keys in `trainable_only.safetensors` still have wrapper prefixes. When `soup_delta_w._load()` calls `_strip(k)` (lines 398-402), it strips them from loaded keys. So soup loading works. But direct `torch.load("trainable_only.safetensors")` by external scripts would see wrapped FQNs. **Failure scenario**: external merge script that expects unwrapped FQNs fails to find keys. (Mitigated: `_load()` function in `soup_delta_w` handles the strip.)
+
+**DEFECT 7 — `assert_selection_hash` hash-building uses raw text without normalization**  
+`selection_hash()` (scoring.py lines 306-313, qlora_train_qwen4.py ~155-163): hashes sorted UTF-8 encoded texts. No normalization (whitespace, BOM, line endings). If training corpus uses LF and the file is read with CRLF strip, or vice versa, the hash differs. **Failure scenario**: the operator re-generates the audit selection hash with different newline handling, causing a false-positive abort at launch even though the texts are semantically identical.
+
+**DEFECT 8 — 27B trainer: cooldown meta not logged to train_meta.json**  
+`lora_train_27b_v100.py` lines 470-475: final print lacks `train_meta.json` output. The 35B trainer produces detailed `train_meta.json` with selection stats, budget, phase info, cooldown_ckpts, soup_method. The 27B trainer just does `trainer.save_model()` and prints a one-line summary. **Failure scenario**: no persistent record of the run's configuration/phase/cooldown for audit.
+
+---
+
+### (3) Rank remaining launch blockers
+
+**NONE.** All code defects are latent (none prevent launch). The declared live-verify items (FSDP2 signatures, fla backend, ExportableState 2-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline) are explicitly separated as gate-time checks, not code defects. The 8 NEW defects above are evidenced but none are launch-blocking:
+
+| Defect | Severity | Blocks Launch? |
+|--------|----------|---------------|
+| D1: 27B replay dedup missing | Low (Wikipedia vs security = no overlap) | **NO** |
+| D2: 27B replay order-dependent | Low (pilot scale) | **NO** |
+| D3: Dual-path frozen-eval fragility | Low (complementary paths) | **NO** |
+| D4: 27B --setup-only missing | Low (--time-step covers) | **NO** |
+| D5: Over-conservative pre-cutoff drop | Feature, documented acceptable | **NO** |
+| D6: Wrapped prefixes in saved keys | Low (soup loader strips them) | **NO** |
+| D7: Non-normalized selection hash | Operational (known requirement) | **NO** |
+| D8: 27B no train_meta.json | Audit gap, not launch-critical | **NO** |
+
+---
+
+### (4) Separate code defects from declared gate-time live-verify items
+
+**Live-verify items (declared in docs/manifest, NOT code defects):**
+
+| Item | Status |
+|------|--------|
+| **FSDP2 signatures** | Code wired (fsdp2_load_full_state_dict, gloo CPU subgroup lines 2141-2175). UNTESTED on multi-rank hardware. Gate check in fused_head_gate + time_step. |
+| **fla backend** | `fla_kernel_gate(packing)` at line 2219 covers setup/step path. sm70 smoke PASS on pluto (triton 3.5.0, manifest.27b_base_arch.kernel_gates). |
+| **ExportableState 2-step resume** | `CadenceCallback.state()/from_state()` lines ~1280-1300; GeneralGuardCallback same. `restore_callback_states_from_checkpoint=True` in SFTConfig. Correct per transformers 5.27.1 `_load_callback_state` contract. |
+| **NF4 sm70** | v3-prep.sh has NF4 fwd/bwd smoke, PASS on pluto GPU2. Manifest.sm70_kernel_finding.results: NF4_SM70=FP16_OK. |
+| **fp16 overflow** | v3-prep.sh fp16 overflow smoke PASS (loss=2.6929, vram=23.57GiB). Manifest.fp16_overflow_smoke. |
+| **Heretic re-baseline** | v3-prep.sh downloads weights from telesto. Manifest.27b_base_arch documents correction from huihui to Heretic. N10 re-baseline before arms declared. |
+
+These are declared gate checks, not code defects. The code correctly supports them.
+
+---
+
+### Verdict
+
+**ROUND CLOSES CLEAN.** All 14 claimed code-fixable items are **FIXED** (evidenced by line citations). 8 NEW defects found (evidenced, none launch-blocking). Zero surviving code defect blocks launch. The 6 declared live-verify items are separated from code defects. Launch gate: `prelaunch-check.sh + mandatory checklist + CJ authorization`.

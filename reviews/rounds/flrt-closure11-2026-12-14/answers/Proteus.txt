@@ -1,0 +1,56 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=582
+
+# FLRT Closure Round 11 — Proteus IV verdict (35B path, batch 13, @735a17c)
+
+Method: audited the committed tree on disk (not the paste — I verified paste == disk by structural diff and read `main()` end-to-end, `code/qlora_train_qwen4.py:1653-2649`, `code/lora_train_27b_v100.py:1-501`, `code/sagemaker_entry_qwen4.py`, `scripts/pluto-pilot.sh`, `scripts/merge_lora_27b.py`, `scripts/merge_full_ft.py`, `eval/pre_cutoff_window_ids.json`, `eval/MERGE_QWEN4_DONE`, and the eval JSONLs). Recomputed every frozen-suite sha256 against `eval/manifest.json` — all 11 components match byte-for-byte.
+
+## (1) Claimed-fix verification
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `qlora_train_qwen4.py:318-325` (`.float()` only on unfrozen modules), frozen base stays bf16; gate evidence print `:2271-2276`, master assert `:1404-1407`. Residual (self-declared, `:1326-1331`): shards are actually fp32-stored pre-shard, so masters are a redundant copy — memory accounting, not correctness |
+| 2 | rank0-only load | **FIXED** | `:1917-1923` meta-init `from_config` for RANK≠0; `:2138-2159` rank0 SD capture-by-reference then `.to(meta)` |
+| 3 | uniform val carve | **FIXED** | `:2022-2026` shuffle→head-val→weighted-sample remainder; 27B parity `lora_train_27b_v100.py:307-312` |
+| 4 | D10 gates in 27B trainer | **FIXED** | shared-helper import `lora_train_27b_v100.py:233-238`; merge gate `:289`; holdout `:299-302`; pre-cutoff `:303-306`; V11 `:341-345`; selection hash `:346-347` — and **proven live** (batch-13 commit + manifest `pilot_time_step`: SELECTION_GATE ok 588604dc, V1 disjoint) |
+| 5 | prune non-empty guard | **FIXED** | `:1078-1082` raise before any write/delete |
+| 6 | dead flags wired | **FIXED** | target_tokens `:1839-1843`; val_eval_samples `:2103`; expert patterns `:1851-1854,1953-1954`; resume `:2393-2399`; cooldown `:2423-2449`. One half-dead knob remains — see NEW-5 |
+| 7 | pre-cutoff hard abort | **FIXED** | default file `:1756-1761`, supplied-missing abort `:1996-2000`, source-guard removed `:695+` (S2), 27B `:303-306`, `scripts/v3_subset.py:27-30` (R8). Window IDs are real (`eval/pre_cutoff_window_ids.json`); post-set dates verified strictly > 2026-11-19 |
+| 8 | ZeRO-3 purge | **FIXED** | repo-wide grep: no ZeRO/deepspeed config remains; only a semantics comment at `:931`; FSDP_SYNC_MODULE_STATES removed `:1891-1893` |
+| 9 | router single-attach | **FIXED** | `:1204-1209` Experts-only, once; per-window reset `:1220`. Hook-output shape still live-verify (declared, `:1182-1183`) |
+| 10 | decontaminated frozen-suite scoring | **FIXED (code)** | manifest-only load + fail-closed `:1477-1490` (W6); recursive sha verify `:1516-1523` (U8/U6); prebuilt-index fail-closed `:1533-1538` (Y5); quarantine keep+flag `:1543-1546`; V6 item-suite gate `:1557-1561` — and I verified the suite files carry `"suite":"time_holdout_post/pre"` + `expected` (200/200 rows each) and all manifest shas match on-disk bytes. Scoring: `eval_runtime.py:157-158` (secqa report-only), `:170` (dict choices, Z2), `:184-185,193` (None skip, parser_errors). **Not yet exercised end-to-end in any gate** — see NEW-4 |
+| 11 | entry forwarding incl. `--resume` | **FIXED** | `sagemaker_entry_qwen4.py:164-204` (eval/val/sampler flags `:164-169`, resume `:170-171`, cooldown-off `:172-173`, marker/pre-cutoff `:174-182`, hash `:185-186`, packing/fsdp `:189-196`) |
+| 12 | manifest regen + null handling | **FIXED** | audit_v2 hash == top-level hash == live pilot hash; `null_expected_counts` (31/20 pre) matches `field_recall`-None skip at `eval_runtime.py:184-185` |
+| 13 | cooldown continuation | **FIXED (code)** | 35B `:2416-2465` (V4 post-resume step, arg re-size, phase.json tags); 27B port `lora_train_27b_v100.py:448-482`. Anneal endpoint + second train() restore are live-verify — and see NEW-2 |
+| 14 | DeltaW soup | **NOT CONFIRMED — defective chain** | Math/scale are right (`:423-445`, R7 α/r), but the key contract is unverified and the pipeline fails open. This is the round's headline finding: NEW-1 |
+
+## (2) New / surviving code defects (max 8, evidenced)
+
+**NEW-1 (important, delivery-corrupting, fail-OPEN) — soup can silently produce `{}`; merge then delivers the untrained base.** `qlora_train_qwen4.py:435` selects `k.endswith("lora_A.weight")`. peft registers adapters in an `nn.ModuleDict` keyed by adapter name, so serialized adapter tensors are conventionally `…q_proj.lora_A.default.weight`; if that holds for peft 0.22 `adapter_model.safetensors`, `a_keys` is empty and `soup_delta_w` returns `{}` — with **zero** output (unlike F5's non-empty assert at `:1080-1082`). Both consumers accept it silently: 27B writes the empty file (`lora_train_27b_v100.py:487-493`) and `scripts/merge_lora_27b.py:31-44` prints `merged 0 tensors (0 missing)` and saves the **base weights as the trained delivery**. Also `:439-440` silently `continue`s orphaned A/B pairs. Failure scenario: pluto 600-step smoke completes → soup_delta_w.pt empty → merged "v3-trained" model is actually the Heretic base → all post-run comparisons measure nothing. No executed gate touches this (time-step returns at `lora:436` before any checkpoint/soup; N10 never calls `soup_delta_w`). Fix = normalize `.default.` at `_load` (`:401-406`), assert `len(dw)` matches expected target count, make `merge_lora_27b.py` hard-fail on 0 merged tensors. One `list_file_keys` on any adapter from the paired pilot settles it — until then the claim "DeltaW soup FIXED" is unproven.
+
+**NEW-2 (medium) — Y9 re-attach runs BEFORE the only restore that actually occurs.** `qlora_train_qwen4.py:2409-2414` executes after phase-1 `train()` (`:2404`), but phase-1 is a fresh run (`resume=None` default, `:2393-2401`) → no callback restore there. The restore happens during the cooldown `train(resume_from_checkpoint=best)` at `:2448` — *after* Y9. Per the code's own documented W4 mechanism (`:1265-1279`, "from_state reconstructs with trainer=None"), every cooldown-phase CadenceCallback ends up trainer=None/router_hook=None: injected PPL never reaches `log_history` (`:1296-1299`) and `eval_router_load_cv` is never recorded (`:1307-1310`) — i.e., the logging fix is inert for exactly the phase whose checkpoints get souped. Same ordering bug in 27B (`lora_train_27b_v100.py:442-446` before `:468`). Non-blocking (guards/best-tracking survive via `state()`), but the Y9 claim is only true for a restore that never happens.
+
+**NEW-3 (low, latent) — `restore_masters` assumes equal, contiguous dim-0 shards.** `:1150-1159`: `n = local.shape[0]` then `full[rank*n:(rank+1)*n]` with the *global* rank. Any trainable with dim0 % WORLD ≠ 0 (or a non-1D FSDP mesh) → misaligned copy or `copy_` size crash at resume. Resume-only; plausibly unreachable at W=4 with divisible dims, but there is no divisibility assert to make that explicit.
+
+**NEW-4 (low) — mid-training frozen-suite eval is first-contact at a paid save step on both real paths, and is not on the declared live-verify list.** `on_save` runs collective generation on all ranks (`:1584-1608`) under DDP (pluto full smoke) or FSDP2+PLE-CPU (AWS). The pilot gates never add the callback: 35B time-step returns at `:2359` (pre-callback anyway, callbacks added at `:2368+` post-gate), pluto-pilot's full-smoke TODO line (`scripts/pluto-pilot.sh:67-68`) passes no `--frozen-suite-dir`. Only `batch_generate` itself was exercised (offline, via `scripts/n10_base_rebaseline.py:62`). A mid-run systemic failure here raises by design (Y2) — after spend.
+
+**NEW-5 (low) — 27B `--gsm8k-val` without `--frozen-suite-dir` wires the accuracy guard nowhere.** 27B adds the suite callback only `if args.frozen_suite_dir:` (`lora_train_27b_v100.py:403`), while 35B uses `or args.gsm8k_val` (`:2377`). R4's "GSM8K accuracy general-control" is loss-only on 27B unless a suite dir is also passed.
+
+**NEW-6 (minor, fail-closed) — raw-corpus selection semantics diverge between trainers.** 35B fits replay inside `--max-samples` (`:2009-2010`, 32k+8k=40k); 27B samples `max_samples` main *and adds* replay on top (`lora:312,318`, 48k). Any 27B raw-corpus run therefore hash-aborts against the audit. T2 (the authorized path) is unaffected.
+
+**NEW-7 (nit) — `--frozen-eval` decontam is a recorded dead-end**: `frozen_items` (`:2078-2089`) is never scored; scoring consumes `--frozen-suite-dir`. Two knobs, one live. Harmless but keeps an illusion of wiring.
+
+**NEW-8 (nit) — `--val-eval-samples` help promises a two-tier cadence ("512 subset every 100, full 2000 at saves") that the code does not implement** (full dict every eval step, `:2116-2119`); eval cost in `--time-step` extrapolations is understated by that margin.
+
+## (3) Ranked remaining launch blockers
+
+1. **NEW-1 soup key contract / fail-open merge** — blocks the *delivery* of the authorized pluto 27B full smoke. Cheap fix + one-command verification from the paired pilot's checkpoints. Until verified, the round cannot close CLEAN.
+2. NEW-2 Y9 ordering — fix by moving the re-attach loop after the cooldown block (both trainers). One-line move; not independently blocking.
+3. NEW-4 — add the frozen-suite callback to a 2-3-save smoke (or a `--setup-only` pass that constructs it) before the paid AWS run; at minimum add it to the declared live-verify list.
+4. NEW-3/5/6/7/8 — patch-or-accept; none block launch.
+5. 35B AWS launch additionally remains gated on non-code facts: quota cases 179721918700874/179721918800769 (PENDING, prior denials documented), and the 153 GiB rank0 preflight fits g6e.12xlarge (192 GB) but is tight once the 38 GiB PLE pickle lands (`:226-249, 2237-2245` — sequential, so Z4's peak claim holds only if the `del`s at `:2231/:2245` actually free; verify at gate).
+
+## (4) Code defects vs declared gate-time live-verify
+
+Declared and honestly marked (comments present): fsdp2_load_full_state_dict signature/PLE device (`:2223-2226`), gloo subgroup init (`:2232-2235`), accelerate FSDP2 handoff / double-wrap (`:2121-2126`), fused-head static fields vs trl 1.20 (`:924+`, F10 abort `:1008-1011`), fla hub-kernel attribute (`:1015-1025`), cooldown anneal endpoint (`:2429-2434`), ExportableState two-step resume (W4/Y9 mechanism, `:1265-1279`), router hook output tensor name (`:1182-1184`). Closed by evidence this round: NF4 sm70, fla/triton 3.5.0, fp16 overflow, selection-hash binding, N10 baseline (manifest `sm70_kernel_finding`, `pilot_time_step`, `n10_heretic_base_rebaseline`). **Not declared but should be:** NEW-4. Genuinely undeclared code defect (must be fixed, not verified live): NEW-1 — it will *pass* every existing gate silently, which is precisely the failure direction nobody coded against.
+
+**Round 11 verdict: NOT CLEAN.** 13 of 14 claimed fixes verified fixed with line evidence; the 14th (DeltaW soup) is unproven and sits on a fail-open delivery path, plus one ordering defect (Y9/cooldown) that makes a claimed fix inert on the delivery phase. Both are small, surgical patches; after them the pluto 27B full smoke is clear to launch.

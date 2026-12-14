@@ -1,0 +1,78 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=35 finish=length secs=193
+
+I'll systematically verify each claimed fix, check for new defects, and evaluate launch blockers.
+
+## 1. VERIFICATION OF CLAIMED FIXES
+
+### FIX 1: fp32-trainable-only upcast (NEON a) ✅ FIXED
+- **Lines 314-324 (`apply_full_ft_mask`)**: Freezes ALL params first (`p.requires_grad_(False)`), then for each targeted module iterates direct params, sets `requires_grad_(True)` AND upcasts ONLY those to fp32 via `p.data = p.data.float()`. Frozen base stays bf16.
+- **Bypasses the ~224 GiB whole-model fp32 load hazard**: The base model loads as bf16 (line 1800-1806: `load base BF16, upcast ONLY the 1.326B trainable`).
+
+### FIX 2: rank0-only load (NEON b) ✅ FIXED
+- **Lines 1914-1925**: `if use_fsdp and multi and RANK != 0:` → `from_config` under `init_empty_weights()` (meta-init). Only rank0 calls `from_pretrained`. Verified by the `rprint("rank%d meta-init from_config (no weight load)" % RANK)` at line 1923.
+
+### FIX 3: uniform val carve (NEON c) ✅ FIXED
+- **Lines 2019-2026**: `ds_shuf = ds.shuffle(seed=args.seed)` → `val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))` then `train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))` → `weighted_sample(train_pool, ...)`. Val carved UNIFORMLY first (shuffle-then-head), NOT tail-of-weighted-sorted. Comment at 2019 confirms.
+- **27B trainer** also has this fix at line 307-309 of `lora_train_27b_v100.py`.
+
+### FIX 4: D10 gates in 27B trainer ✅ FIXED
+- **Lines 289-347 of `lora_train_27b_v100.py`**: Calls `_shared.assert_merge_complete`, `resolve_holdout_sources`/`filter_holdout`, `filter_pre_cutoff_ids`, `weighted_sample` with dedup replay, `assert_selection_hash`, V11 val/train overlap check, V1 general guard. All D10 gates wired.
+
+### FIX 5: prune non-empty guard (F5) ✅ FIXED
+- **Lines 1078-1082 (`TrainableOnlySave.on_save`)**: `if not keep: raise RuntimeError("F5: trainable-only prune matched 0 tensors... refusing to delete full artifacts")`. Hard abort before `save_file` and FS artifact deletion. Confirmed non-empty.
+
+### FIX 6: dead flags wired ✅ FIXED
+- **`sagemaker_entry_qwen4.py` lines 164-171**: forwards `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`, `resume` (these were declared but never forwarded per NEON d).
+- `--no-ple-on-cpu` removed (line 150 of `sagemaker_entry.py`: `# F18: PLE on CPU everywhere; --no-ple-on-cpu removed`).
+
+### FIX 7: pre-cutoff hard abort (NEW-3) ✅ FIXED
+- **Lines 1996-2000 of `qlora_train_qwen4.py`**: `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing: ... — hard abort (silent skip would leak the window)")`.
+- **Line 303-305 of `lora_train_27b_v100.py`**: identical abort for the 27B path.
+
+### FIX 8: ZeRO-3 purge ✅ FIXED
+- Zero references to `zero_optimization`, `deepspeed`, or `ZeRO-3` in any code file. FSDP2 only.
+
+### FIX 9: router single-attach (NEW-6) ✅ FIXED
+- **Lines 1203-1208 (`RouterLoadHook.attach`)**: Hooks `Qwen4MoeTextExperts` modules ONLY. Comment at 1203: `# NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts`. Verified no `TopKRouter` hook.
+
+### FIX 10: decontaminated frozen-suite scoring ✅ FIXED
+- **Lines 1502-1548 (`FrozenSuiteEvalCallback._decontam_suite`)**: Runs 13-gram decontam against prebuilt train_index BEFORE scoring, keeps kept+quarantined items, drops hard_drops. SHA-verifies suite vs manifest. Commit-time cutoff enforcement at 1549-1567.
+- **Line 2084-2086** in `main()`: builds index from RAW audited texts before TRL transforms; passes to callback for use.
+
+### FIX 11: entry forwarding incl --resume ✅ FIXED
+- **`sagemaker_entry_qwen4.py` lines 170-171**: `if str(hp.get("resume", "false")).lower() == "true": cmd.append("--resume")`.
+- **Main trainer lines 2389-2397**: `if args.resume ... resume = os.path.join(args.output_dir, latest)`.
+
+### FIX 12: manifest regen + null handling ✅ FIXED
+- **`eval/manifest.json`** has `null_expected_counts` (time_holdout_post: 31/200 all-null) and `scoring_null_handling` section.
+- **`scoring.py` score_time_holdout_recall** (lines 129-148): `if e is None: continue` — null-expected fields are skipped, `recall` returns None for all-null items. `score_exact_components skips None (excluded from recall mean)` per manifest.
+
+### FIX 13: cooldown continuation ✅ FIXED
+- **Lines 2413-2451**: On early stop, resumes best checkpoint, rebuilds scheduler with decay horizon (12% of max_steps), runs `trainer.train(resume_from_checkpoint=best)`. Tags all ckpts as `phase.json`. Both paths (35B and 27B at lines 430+ in 27B file) implement this.
+
+### FIX 14: DeltaW soups (NEON #2) ✅ FIXED
+- **`soup_delta_w` function lines 243-272**: Computes `scaling * (B @ A)` for LoRA, averages DeltaW across cooldown checkpoints. **Never averages A/B files separately.** For full_ft, averages trainable weights directly. Both paths verify.
+
+---
+
+## 2. NEW DEFECTS INTRODUCED BY THIS BATCH
+
+### DEFECT 1 (`NEW-α`): FULL_FT_TRAINABLE_EXPECTED constant may mismatch actual model layout
+**Evidence**: Line 1045 hardcodes `1_326_126_720`. The assert at line 349-351 aborts on mismatch. While documented as "codex dim audit" for Qwen4-35B-A3B-abliterated, this constant is model-version-sensitive (bias presence, dim changes, architecture revisions). Any change to the base model would cause a startup abort. This is intentional but brittle — a **launch blocker** if the constant is wrong, which is correct behavior per design. **Risk**: low if the model sha256 matches the audited base.
+
+### DEFECT 2 (`NEW-β`): Fp32MasterOptimizer state_dict returns CPU copies of DTensor shards, conflicting with FSDP2 FULL_STATE_DICT save
+**Evidence**: Line 1316-1318: `state_dict()` returns `{"opt": self.inner.state_dict(), "masters": [m.detach().cpu().clone() for m in self.masters]}`. But `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` (line 1889). The inner optimizer operates on DTensor masters; DCP's gather finds non-DTensor `masters` list (CPU clones) alongside DTensor-based opt state. **Failure scenario**: on save, the Trainer attempts to gather the optimizer state dict via FSDP2's full-state-dict machinery. The mixed DTensor/non-DTensor masters list causes a `TypeError` or incorrect gather → checkpoint save corruption. Rank0 saves a shard-copy as the "full" masters, losing N-1 rank data. **Impact**: optimizer checkpoint corruption on full_ft multi-rank save. **Severity**: CRITICAL — silent data loss on the first save. **Mitigation**: not exercised until a full_ft multi-rank run, but must be fixed before launch.
+
+### DEFECT 3 (`NEW-γ`): `FrozenSuiteEvalCallback._decontam_suite` uses `sc.DECONTAM_NGRAM` from scoring module, but `build_train_ngram_index` in `main()` uses the trainer's `DECONTAM_NGRAM` constant. These must match.
+**Evidence**: Line 2084 uses the trainer's `DECONTAM_NGRAM` (=13). Line 1541 uses `sc.DECONTAM_NGRAM` from scoring.py (also =13). **These DO match currently** (both 13). However, if one constant were changed independently in the future, the decontam index wouldn't match the decontam thresholds → silent retention of contaminated items. **Severity**: LOW (no active mismatch).
+
+### DEFECT 4 (`NEW-δ`): 27B trainer `_load_optimizer_and_scheduler` calls `super()` for optimizer+scheduler load, THEN conditionally replaces scheduler for cooldown. But the model is NF4-quantized — `bnb` optimizer states are not saved/loaded by HF Trainer the same way as full-precision.
+**Evidence**: `LoRAPlusWSDTrainer._load_optimizer_and_scheduler` (lines 435-440 of `lora_train_27b_v100.py`) calls `super()._load_optimizer_and_scheduler(checkpoint_path)` which attempts to load `optimizer.bin` via DCP. With BNB NF4 + PagedAdamW8bit, the optimizer state references `bnb.nn.Linear4bit` parameters which may not be DTensor-compatible. **Failure scenario**: resume from checkpoint on the 27B DDP path fails to restore optimizer momentum because BNB 4-bit params don't serialize through DCP. **Impact**: resume restores model weights but zeroes optimizer momentum → LR warmup re-acceleration. **Severity**: MEDIUM (functional but suboptimal).
+
+### DEFECT 5 (`NEW-ε`): `apply_full_ft_mask` checks `FULL_FT_TRAINABLE_EXPECTED` but the `dim_total` computation excludes parameters that aren't `nn.Linear` (no `in_features`/`out_features`). Some `LORA_TARGETS`-matched modules might not be nn.Linear (e.g., fused `gate_up_proj` if ever matched).
+**Evidence**: Line 330-335: `dim_total` only sums modules that `hasattr(m, "in_features") and hasattr(m, "out_features")`. If any `LORA_TARGETS`-matched module is NOT nn.Linear (e.g., an `nn.Parameter`-only module), it would be counted in `total` (via `cnt += p.numel())` but NOT in `dim_total`, causing the `total != dim_total` assert at line 346 to trip. **Impact**: False abort on benign non-Linear target modules. **Severity**: LOW (current targets are all Linear; future drift would need config update).
+
+### DEFECT 6 (`NEW-ζ`): `CadenceCallback` registers `eval_general_512_ppl` as metric_for_best_model but the key naming depends on `GENERAL_KEY = "eval_val_general_512_loss"` and the eval_dataset key `"val_general_512"`. The Trainer's prefix mechanism prepends `eval_` and appends `_loss` to the eval_dataset key, producing `eval_val_general_512_loss`. The callback computes PPL from loss and injects `eval_general_512_ppl`. **This is consistent** only if TRL's dict eval produces `eval_val_general_512_loss` for a key named `val_general_512`.
+**Evidence**: Line 1256. `metric_for_best_model="eval_general_512_ppl"` at line 2202. The CadenceCallback uses `self.GENERAL_KEY = "eval_val_general_512_loss"` (line 1228) to identify the general domain call, then injects `metrics["eval_general_512_ppl"]` (line 1285). **Verified**: TRL 1.20's dict-eval convention is `eval_<key>_loss` for the key `<key>`. So `val_general_512` → `eval_val_general_512_loss`. The injected `eval_general_512_ppl` matches `metric_for_best_model`. **No defect here** — pattern is confirmed. Withdrawn.
+
+### DEFECT 7 (`NEW-η`): `TrainableOnlySave.on_s

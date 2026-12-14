@@ -1,0 +1,112 @@
+# TheDixieFlatline (gemini-4-hydrogen-high, cli) status=ok tool_calls=None finish=stop secs=218
+
+The trainer isn’t ready to touch silicon yet, boy. It crashes on startup under its own default flags, silently writes empty or unpruned checkpoints under FSDP2, and blasts full-FT weights at 10× the planned LR if launched through the SageMaker entrypoint.
+
+One workspace note before the scalpel goes in: the live repo file [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py) is **1,599 lines** (dirty working tree carrying uncommitted Codex A/B/C callbacks, `fla_kernel_gate`, and `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` on top of `7a5e2e5`), whereas the prompt pasted an earlier snapshot. Every line citation below is from the live files opened on disk.
+
+---
+
+### 1. Code Defects (`CORRECT`) & Refuted Claims (`WRONG`)
+
+1. **Startup crash from `save_steps=50` vs `eval_steps=100` with `load_best_model_at_end=True` — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1021-L1025), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1315-L1320)
+   - Failure: `SFTConfig` sets `load_best_model_at_end=True` with defaults `save_steps=50` and `eval_steps=100`. HuggingFace `TrainingArguments.__post_init__` requires `save_steps % eval_steps == 0` (`50 % 100 != 0`), raising `ValueError` before training starts.
+
+2. **`CadenceCallback` corrupts early stopping, misses `full_every=250`, still runs full 2k eval every `eval_steps`, and evaluates the wrong slice — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L914-L956), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1420-L1427)
+   - Failure:
+     - `on_step_end` calls `self.trainer.evaluate(self.general_512, metric_key_prefix="cadence")` at line 932 **before** updating `self.last_general_ppl` at line 934. That inner `evaluate()` invokes `on_evaluate` across all callbacks—injecting a **missing** (`None` at first eval) or **stale** `eval_general_512_ppl` and triggering `EarlyStoppingCallback` once; then `Trainer._maybe_log_save_evaluate` runs `self.evaluate()` over the **entire 2,000-row dict `eval_dataset`** every `eval_steps` anyway, firing `EarlyStoppingCallback` a **second** time per step (double-burning patience).
+     - Line 930 returns early whenever `global_step % args.eval_steps != 0`, so with `eval_steps=100` and `full_every=250`, step 250/750 are skipped (only multiples of 500 fire). When it fires, `metric_key_prefix="full"` produces `full_val_*_loss`, which line 948 (`startswith("eval_val_")`) ignores.
+     - `general_512` (line 1420) slices `val_ds[:512]`—the security-expanded `combined_qwen4_corpus.jsonl` validation carve, **not** a general/replay validation slice.
+     - `RouterLoadHook` ([qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L876-L911)) never resets `self.counts`, mixing train+eval tokens into a cumulative all-run average instead of a per-checkpoint CV.
+
+3. **`checkpoint_wrapper` mangles module names, breaking `TrainableOnlySave` and multi-rank `LoRA` — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L440-L446), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L869-L871), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1282-L1338), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1430-L1431)
+   - Failure: `fsdp2_wrap` wraps every `layers.N` in `checkpoint_wrapper`, inserting `._checkpoint_wrapped_module.` into all submodule/parameter names.
+     - Under `full_ft`, `TrainableOnlySave`'s predicate `re.fullmatch(LORA_TARGETS, name.rsplit(".", 1)[0])` matches **zero** parameters (`keep == {}`, 0 tensors saved to `pytorch_model_fsdp.bin` / `trainable_only.safetensors`).
+     - Under `--param-path lora` with `multi=True`, `fsdp2_wrap` runs at line 1283 **before** `SFTTrainer(..., peft_config=lora)` at line 1337, so `get_peft_model` hits mangled `DTensor`-wrapped layers and fails to match `LORA_TARGETS` (or leaves LoRA adapters outside FSDP2 shards).
+
+4. **Checkpoint pruning, FSDP2 resume, single-card save, and multi-rank cleanup race — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L315-L322), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L857-L873), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L969-L982), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1428-L1476)
+   - Failure:
+     - `TrainableOnlySave.on_save` runs after `Trainer._save_checkpoint` and writes two extra files without deleting the full DCP model shards already written (`~113 GB` still hits disk/S3).
+     - On single-card (`--param-path full_ft --no-fsdp`), line 1428 still attaches `TrainableOnlySave`, whose `get_model_state_dict(..., broadcast_from_rank0=True)` crashes because `torch.distributed` isn't initialized.
+     - `TMaxTrainer._load_from_checkpoint` calls `set_model_state_dict(..., strict=False)` without `ignore_frozen_params=True`, forcing rank 0 to iterate/broadcast frozen + 38 GiB CPU PLE keys.
+     - `trainable_state_dict` (line 322) never gathers FSDP2 `DTensor`s (saves local shard/DTensor on every rank), and lines 1451–1476 run `shutil.rmtree`, `torch.save`, `tok.save_pretrained`, and `shutil.copytree` unguarded across all ranks simultaneously.
+
+5. **`sagemaker_entry_qwen4.py` overrides `full_ft` LR (`2e-4` vs `2e-5`), ceiling (`1000` vs `4000`), and cadence (`50` vs `100`) — `CORRECT`**
+   - Where: [sagemaker_entry_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/sagemaker_entry_qwen4.py#L109-L111)
+   - Failure: Unconditionally passes `--max-steps 1000 --lr 2e-4 --eval-steps 50`. On 4×L40S (`multi=True`), `qlora_train_qwen4.py` defaults to `full_ft` (1.326B weights) and trains it at **10×** its intended `2e-5` LR.
+
+6. **Silent `1000`-step clamp, hardcoded `TMaxTrainer.t_max=2000`, and false `train_meta.json` — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L964-L967), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1083), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1497), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1558), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1583)
+   - Failure: `eff_max_steps = min(args.max_steps, 1000)` silently caps `full_ft` at 1,000 steps even when `--max-steps 4000` is passed; `TMaxTrainer` forces `T_max=2000`, leaving LR ~half-decayed at step 1,000 and stretching warmup to 60 steps; `train_meta.json` then logs `max_steps=4000`, `intended_exposure_tokens=32.77M`, and `early_stopped=True` when hitting the 1,000 clamp.
+
+7. **Host-RAM OOM on multi-rank load & GPU OOM on `WORLD=1` without `--no-fsdp` — `CORRECT` (and refutes [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1135-L1153) — `WRONG`)**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1138-L1178)
+   - Failure:
+     - Setting `os.environ["FSDP_CPU_RAM_EFFICIENT_LOADING"]="true"` before `PartialState()` does **nothing** for a direct `Qwen4MoeForConditionalGeneration.from_pretrained(..., device_map=None)` call (line 1170)—all 4 ranks materialize 113.7 GB on CPU simultaneously (>450 GB host RAM -> OOM kill).
+     - On 1 GPU (`WORLD=1`), omitting `--no-fsdp` skips both `load_kwargs["device_map"]` (line 1154) and `fsdp2_wrap` (line 1282); `AlignDevicesHook` does not set `model.hf_device_map`, so `Trainer` calls `model.to("cuda:0")`, moving the 38 GiB PLE table onto GPU -> instant OOM.
+
+8. **V100/`--dtype fp16` FSDP2 crashes on hardcoded `bfloat16` policy and `fp16` `GradScaler` — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L422), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1080), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1153), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1301)
+   - Failure: `fsdp2_wrap` hardcodes `MixedPrecisionPolicy(param_dtype=torch.bfloat16, ...)` even when `--dtype fp16` is passed for V100 (Volta SM70 lacks native bf16). Moreover, multi-rank V100 defaults `param_path` to `full_ft` with `fp16` base weights, causing PyTorch `GradScaler.unscale_()` to raise `ValueError: Attempting to unscale FP16 gradients`.
+
+9. **Dataset slicing, silent pre-cutoff bypass, and un-wired decontam/eval — `CORRECT`**
+   - Where: [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L597), [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1215-L1272)
+   - Failure: `rds.select(range(n_replay))` (line 1248) takes the first unshuffled rows of `combined_corpus.jsonl` instead of sampling across categories; `available < needed` (line 1228) doesn't scale `n_replay` and can yield `n_main <= 0` when `available < 100`; `--pre-cutoff-ids` silently no-ops if the file path is missing (line 1215); `decontaminate` ignores `prompt`/`answer`/`messages` fields (line 597), `build_train_ngram_index` builds 4× in RAM across ranks (line 1265), and `frozen_items` is discarded after decontamination rather than evaluated or saved.
+
+10. **Refuted Run A resource claim (`~132M` / `~264 MB` / `1×A100 full_ft`) — `WRONG`**
+    - Refuted by [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L835-L837) (`FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720`, 10× larger: ~2.65 GB bf16 weights + ~5.3 GB AdamW sharded) and [qlora_train_qwen4.py](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1077-L1080) (`1xA100 full-FT ~79.5 GiB = practical OOM`).
+
+---
+
+### 2. Code-vs-Plan Drift (`docs/QWEN4-35B-TRAINING-PLAN.md` vs `code/`)
+
+| Claim in [QWEN4-35B-TRAINING-PLAN.md](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md) | Code reality | Status |
+|---|---|---|
+| Run A = `full_ft` default, `~132M` (`~264MB`), feasible on 1×A100 ([L392-393](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L392-L393), [L418-420](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L418-L420)) | `1.326B` trainable ([L837](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L837)); 1×A100 defaults back to `lora` ([L1080](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1080)), while comments still print `~132M` ([L301](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L301), [L1507](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1507)) | **Drift / Plan WRONG** |
+| CPT ceiling `4000`, LR `2e-5`, eval `100` ([L396-399](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L396-L399)) | `qlora_train_qwen4.py` clamps `full_ft` to `1000` ([L1083](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1083)); `sagemaker_entry_qwen4.py` passes `--max-steps 1000 --lr 2e-4 --eval-steps 50` ([L109-111](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/sagemaker_entry_qwen4.py#L109-L111)) | **Drift (Defect)** |
+| Cosine `T_max` sized to expected stop / WSD ([L398](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L398)) | Hardcoded `t_max = 2000` regardless of `eff_max_steps` ([L964](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L964)) | **Drift** |
+| `>2%` general-slice forgetting early stop + `512` subset / `2000` at saves ([L399-400](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L399-L400)) | `general_512` uses security `val_ds[:512]`, `full_every=250` unreachable at `eval_steps=100`, full 2k eval still runs every `eval_steps` ([L930-943](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L930-L943), [L1420](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1420)) | **Drift (Defect)** |
+| D1 security-weighted shelf sampling ([L141-145](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L141-L145)) | Trainer takes flat `ds.select(range(needed))` with no shelf weights; assumes merge script handled it ([L1235](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1235)) | **Unverified / Drift** |
+| Run B = ESFT top-K experts (`arXiv:2407.01906`) ([L394-396](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L394-L396)) | Explicitly unimplemented; old `--lora-target-parameters` scaffold still present ([L269-272](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L269-L272), [L1062](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1062)) | **Drift (TODO)** |
+| Frozen suite + RULER + tool-exec + CIs + offline paraphrase ([L400-403](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L400-L403)) | Only `filter_pre_cutoff_ids` + `decontaminate` run at startup; `paraphrase_preflight` uncalled; no eval harness wired ([L638](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L638), [L1260-1272](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1260-L1272)) | **Scaffold only** |
+| Internal doc drift: Stage 1 table & `qlora_train_qwen4.py` header still quote `r=32/64`, `2e-4`, `1000/1500`, `10%` replay | Superseded by bottom roundtable section ([L383-432](file:///home/akclark/source/repos/ModelTrainingExperimentV2/docs/QWEN4-35B-TRAINING-PLAN.md#L383-L432)) | **Stale docs** |
+
+---
+
+### 3. Contested Knobs (Evidence & Verdict)
+
+- **Full-FT (`self_attn + linear_attn + shared_expert`) vs LoRA (`r=64`) for factual injection — `JUDGMENT` (compute-gated)**
+  - `LoRA` without experts (82M params) under-delivers on CPT factual injection (*Biderman et al.* `arXiv:2405.09673`; *LoRA Without Regret* requires MLP/expert coverage), and `peft#4161` blocks fused-expert LoRA under FSDP2.
+  - Now that `full_ft` is verified as **1.326B** trainable (16× larger than `r=64`, concentrated in `shared_expert` + attention), it gives real capacity for CPT **on multi-card FSDP2 (4×L40S)**, provided SSM stability params (`RECURRENT_PARAM_SUFFIXES`, line 839) stay frozen and general PPL is gated. On **1×A100-80GB**, `full_ft` (~79.5 GiB) is practically OOM, forcing `lora r64`. If Run A `full_ft` still misses the factual probe, the fix is ESFT top-K expert full-FT (`Run B`), not `peft#4161`.
+- **Replay 20% vs 5% — `JUDGMENT` (keep 20% for `full_ft`, 5–10% only for `lora`)**
+  - CPT replay consensus (`arXiv:2603.04964`, `arXiv:2505.07796`) is 5–30%. With **1.326B** unfrozen weights (10× more plastic than the assumed 132M), 5% risks capability drift before step 1,000; 20% costs ~20% domain tokens (32k vs 38k samples) as cheap insurance. For `lora r=64` (stronger implicit regularizer), 5–10% is viable.
+- **Re-warm 3% + cosine vs linear — `CORRECT` (3% re-warm) / `JUDGMENT` (`T_max` vs WSD)**
+  - Starting CPT with cold AdamW second moments (`v_t = 0`) on a shifted distribution spikes initial updates; 3% warmup prevents early weight shock, especially at 1.326B `full_ft`. Linear-only risks early drift; either tie `cosine` `T_max` strictly to actual `max_steps` (not hardcoded `2000`) or use WSD if early stopping makes stop-step unpredictable.
+- **13-gram rate decontam (`drop >= 0.5` / `run >= 100`, `quarantine 0.1–0.5` / `run 50–100`) — `CORRECT` (with conditions)**
+  - Empirically justified over any-hit (34.9% FP) and `>=4`-run (27–31% clean drop) on overlapping book chunks (`run >= 100` = 0.20% clean drop). **Condition:** index scope is only the selected 40k+replay (not total corpus), so it audits CPT-run leakage only, and it misses paraphrases unless `paraphrase_preflight` is actually run and QA answer/prompt fields are included.
+- **Ceiling 4000 vs exposure — `JUDGMENT` (remove the `1000` clamp once `--time-step` prices it)**
+  - At `8,192 tok/step`, `1000 steps` = `8.19M` tokens (~25% of the 40k samples, ~0.25 epochs); `4000 steps` = `32.77M` tokens (~1.0 epoch of the 40k selection). The `1000`-step clamp ([L1083](file:///home/akclark/source/repos/ModelTrainingExperimentV2/code/qlora_train_qwen4.py#L1083)) leaves three-quarters of the curated 40k subset untouched; let early stopping + `>2%` general PPL stop the run rather than an arbitrary 1,000 cap, once `--time-step` confirms budget.
+- **Long-context in CPT vs SFT (`<=1000` pairs `<=8k` in SFT) — `CORRECT`**
+  - Moving long-context exposure into CPT avoids 5k × 8–32k SFT pairs dominating runtime/tokens (>80M unpacked tokens) and fits LIMA/high-fit 8–12k SFT sizing. **Caveat:** `seq_len=2048` (or `1024`) CPT won't train 8k–32k retrieval; use RULER 8/16/32k to verify base range didn't regress.
+
+---
+
+### 4. Free 27B Lamarck-v3 Smoke on 3×V100 — Exact Experiments & Transfer Limits
+
+Remember: V100 (`SM70`) has **no bf16, no FA2 varlen (`packing=False`), and `fp16` `full_ft` breaks `GradScaler`**, and 27B Lamarck-v3 lacks Qwen4's 38 GiB PLE table, 256 fused experts, and 30 gated-delta SSM layers. Run these exact measurements on 3×V100 (`$0`) to settle the **training-dynamics and pipeline** knobs, and isolate the hardware/arch checks for the first target-GPU `--setup-only` gate:
+
+1. **Throughput & eval overhead (`--time-step` + 100-step run):** Measure median micro-step (`s`), optimizer step (`tok/s`), host RSS peak during load + decontam index build, and wall-clock cost of 512-subset eval vs 2,000-row dict eval (replace the guessed `~10–15%` overhead at line 1407 with measured %/eval).
+2. **Replay 20% vs 5% (two matched 300-step pilots @ `8,192 tok/step`):** Log security-domain val PPL and **a dedicated replay/general val split PPL** (not `val_ds[:512]`) every 50 steps + GSM8K at step 0/150/300. Measure dip-recovery step and whether 5% breaches the `>2%` general PPL regression floor while 20% holds.
+3. **3% LR Re-warm vs 0-warmup Linear (first 200 steps):** Log step 1–50 `grad_norm`, loss spikes, and step-200 general PPL. Settles whether cold AdamW momentum on shifted CPT data causes early forgetting without warmup.
+4. **Capacity vs forgetting (`full_ft` equivalent—requires `bf16` or `GradScaler`-free fp32-master, else higher-rank `lora r=128` vs `r=32/64` on V100):** Measure delta on a **100-item trained-source factual probe** vs general-val PPL regression at matched tokens.
+5. **Checkpoint pruning & exact resume (`save_only_model=False`):** Save at step 50, kill, resume to step 100; verify pruned checkpoint byte size (full DCP shards gone), non-zero tensor count, and exact LR/loss continuity vs an uninterrupted 100-step control.
+6. **Kernel support on SM70:** Run `flash-linear-attention==0.6.0` + `triton==3.4.0` micro-op sanity on V100 (or confirm fallback behavior if testing SSM kernels), verifying `fp16` `LoRA` doesn't `GradScaler`-NaN.
+
+**Explicitly NOT settled by 27B on 3×V100 (must gate on 1×A100 / 4×L40S `--setup-only`):**
+- Qwen4 38 GiB PLE `AlignDevicesHook` CPU-offload latency & host-RAM peak (`>=76.3 GiB`) during 128-shard concat;
+- `trl` `_fused_forward` `<75 GiB` dry-microbatch gate on 1×A100;
+- `fla` `cu_seqlens`/`seq_idx` state resets under FA2 `packing=True` (`bf16`);
+- `bf16` `full_ft` (1.326B) VRAM/step-time under FSDP2 and 256-expert `RouterLoadHook` load-CV stability.

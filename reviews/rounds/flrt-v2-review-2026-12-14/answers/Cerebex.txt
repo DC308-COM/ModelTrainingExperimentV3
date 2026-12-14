@@ -1,0 +1,147 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=836
+
+# THE AUDITOR — FLRT verified-closure round, Qwen4/Lamarck-v3 trainer + plan
+
+**Audited artifact:** the *disk tree* at HEAD `7a5e2e5` ("Add 90-day pre-cutoff window training-exclusion filter") of `/home/akclark/source/repos/ModelTrainingExperimentV2` — not the pasted text. This distinction is not a formality. See finding T-1.
+
+---
+
+## T-1. Transport integrity — the submission's own framing fails audit. **WRONG.**
+
+The prompt asserted "FILES VERBATIM FOLLOW (no elisions)." Falsified four times over by `git log` + file reads:
+
+1. `filter_pre_cutoff_ids` — **code/qlora_train_qwen4.py:512-534** — present on disk, absent from the paste.
+2. `--pre-cutoff-ids` argparse — **code/qlora_train_qwen4.py:860-863** — absent from the paste.
+3. The main() wiring of it — **code/qlora_train_qwen4.py:1014-1018** — and its manifest fields — **1309-1311** — absent from the paste.
+4. The entry-point plumb — **code/sagemaker_entry_qwen4.py:150-152** — absent from the paste.
+
+HEAD (`7a5e2e5`) postdates the paste's apparent snapshot (`02132bf`). The omission happens to be exactly the block that would have shown one roundtable-adopted mechanism as (partially) implemented. Whether this is a stale snapshot carelessly labeled "verbatim" or a curated excerpt, the consequence is identical: every downstream auditor who trusted the paste would have concluded the 90-day pre-cutoff window was *unimplemented* and issued a false defect. I nearly did. Verify transports, not intentions.
+
+---
+
+## Overall Grade: **D+ — Structurally Flawed, with two launch-blocking defects that invalidate the headline claims**
+
+The discipline is real — gates, aborts, verified constants, honest TODO markers. But the plan's two headline claims ("full-FT learns more," "eval 100/512-subset cadence implemented") are respectively *numerically void as written* and *false as written*, and the default AWS launch path crashes at step 100.
+
+---
+
+## ASK 1 — Real correctness / VRAM / resume / checkpoint defects
+
+**C-1. `metric_for_best_model="eval_loss"` is unfindable under the dict eval_dataset the code itself builds → hard crash at first eval. CORRECT.**
+`build_val_by_domain` (**code/qlora_train_qwen4.py:445-464**) returns a *dict* keyed `val_<domain>` whenever the corpus carries a `source` column — which is the designed corpus state (the holdout alias map exists precisely because `source` tags are load-bearing). transformers prefixes dict-dataset metrics per dataset (`eval_val_satellite_loss`, …) and emits **no aggregate `eval_loss`**. Yet **:1116** sets `metric_for_best_model="eval_loss"` with `load_best_model_at_end=True` (**:1115**). Failure scenario: gates pass (the `--setup-only` gate at **:1148-1201** never calls `evaluate()`), training runs 100 steps, first eval at step 100 coincides with a save, `_save_checkpoint` looks up `eval_loss` in a dict that contains only prefixed keys → **KeyError, job dies after a full model load plus 100 steps**. `EarlyStoppingCallback` (**:1206-1209**) additionally goes inert on the same missing key. The author flagged "confirm TRL 1.20 accepts dict eval_dataset" (**:448**) and missed the metric-name collision one layer above it.
+
+**C-2. Full-FT in bf16 with `adamw_torch` at LR 2e-5 has no fp32 master weights — most optimizer updates underflow to zero. CORRECT (mechanism; magnitude must be measured).**
+The model is loaded in `compute_dtype` (**:888**, **:954**), i.e., bf16 params; `optim="adamw_torch"` (**:1108**); `MixedPrecisionPolicy(param_dtype=bf16, …)` (**:413**) is moot because the storage is *already* bf16 — there is no fp32 master anywhere in the full_ft path. Adam's per-step update is `±lr ≈ 2e-5` regardless of gradient scale; a projection weight of typical magnitude |w|~0.01–0.05 gives a relative update of 4e-4–2e-3, below bf16's relative resolution (~2⁻⁸ ≈ 3.9e-3). Most weight elements round back to their old value on `w += -lr·m̂/√v̂`. Failure scenario: the roundtable's entire pivot ("full-FT of 132M params learns more than r64 LoRA") executes as a near-no-op on the majority of weights, and the run "converges" to barely-moved weights while looking healthy on loss curves. Note the same argument *mostly* spares the LoRA path (LR 2e-4 → relative update ~2e-2, above resolution) — which is precisely why this bug was invisible in v2. The fp16/V100 path is marginal (fp16 resolution ~4.9e-4).
+
+**C-3. Full-FT delivery artifact: written by every rank, containing DTensor shards, to one path. CORRECT.**
+`sd = trainable_state_dict(trainer.model)` → `torch.save(sd, …/trainable_weights.pt)` at **code/qlora_train_qwen4.py:1244-1247** has **no `RANK == 0` guard** — contrast the meta write at **:1366** which has one. Under FSDP2 (the default AWS 4×L40S path), `named_parameters()` yields DTensors; `p.detach().cpu()` (**:313**) produces CPU DTensor *local-shard views* — no `.to_local()`, no `full_tensor()` gather. Failure scenario: four ranks concurrently open and write the same `trainable_weights.pt`, last-writer-wins, content = one rank's shard slice of 132M params serialized as unpicklable-without-mesh DTensors. The docstring's TODO (**:309-312**) admits the gather is unimplemented but *does not mention the all-ranks write race at all*. On the single-card path this works; on the path the plan calls primary, the ~264 MB deliverable is garbage.
+
+**C-4. The 90-day pre-cutoff exclusion (the new code) is not applied to the replay corpus, and its source gate is a single hardcoded tag. CORRECT.**
+`filter_pre_cutoff_ids` is wired for main only (**code/qlora_train_qwen4.py:1016-1018**). The replay block (**:1039-1050**) applies `filter_holdout` (**:1044-1046**) but never the pre-cutoff filter. Meanwhile the filter itself only inspects rows with `source == "nvd"` (**:526**). Failure scenario: the original `combined_corpus.jsonl` replay feed — whose shelves per plan D1 include CVE/NVD material — contains window CVEs (2026-09-01..11-19) under any tag other than exactly `"nvd"`, or via the unfiltered replay channel entirely → the "time-holdout" test set is trained on → the pre-cutoff generalization claim, adopted *specifically because it is "genuinely unseen,"* is contaminated by construction. The docstring's own rationale ("over-exclusion beats leakage," **:517-518**) is violated by its wiring.
+
+**C-5. `--val-eval-samples` is a dead flag; the claimed 512-subset eval cadence does not exist. CORRECT.**
+Defined at **code/qlora_train_qwen4.py:815-817**, help text asserts "Frequent eval (every 100 steps) on this val subset"; `--eval-steps` help repeats it (**:834**); the plan asserts "eval 100/512-subset" as implemented (**docs/QWEN4-35B-TRAINING-PLAN.md:421**). Grep over the file: `args.val_eval_samples` has **zero references**. Eval therefore runs the *full* per-domain dict (2,000 rows split across many small datasets, per **:445-464**) every `eval_steps` — the expensive configuration the cadence design was invented to avoid — and the roundtable's "full 2000 at saves" distinction is meaningless because there is only one cadence. This is not merely missing; the help text and plan affirmatively lie about it.
+
+**C-6. `WORLD==1` without `--no-fsdp`: no AC, no device_map, no wrap — a trap configuration. CORRECT.**
+`use_fsdp = not args.no_fsdp` (**:885**), `multi = WORLD > 1` (**:886**). On a 1-GPU host launched without `--no-fsdp`: the env/FSDP block is skipped (**:939**, `multi` False), the single-card `device_map` dict is skipped (**:955**, `use_fsdp` True), the manual wrap is skipped (**:1083**), and `activation_checkpointing=(not use_fsdp)` → **False** (**:1105**) — so there is *no* AC anywhere (manual `checkpoint_wrapper` also absent). Failure: the full model loads to CPU (`device_map=None`), accelerate moves ~68 GiB non-PLE weights to cuda:0 (PLE hooked to CPU, **:978-979**), and the first step OOMs on un-checkpointed activations at seq 2048 × batch 2. The RunPod doc line (**sagemaker_entry_qwen4.py:57**) includes `--no-fsdp`, but nothing enforces it and the flag matrix has a hole exactly at "fsdp, one rank."
+
+**C-7. `--no-ple-on-cpu` is broken on both paths, and the plan's "PLE on GPU for the 12xlarge" is unimplementable. CORRECT (defect) / plan claim WRONG.**
+Single-card: the device_map dict pins the PLE subtree to `cpu` unconditionally (**:960-962**), so opting out leaves PLE weights on CPU with *no* AlignDevicesHook → device-mismatch at first forward. Multi-FSDP: no hook, PLE loaded to CPU via `device_map=None`, same mismatch. Meanwhile the plan's Stage-1 table says "PLE placement: GPU on 12xlarge" — no code path expresses that. The escape hatch advertises a choice the code cannot honor.
+
+**C-8. Checkpoint volume math is unpriced: 6 × ~114 GB vs a default SageMaker volume. CORRECT (operational).**
+`save_total_limit=6` (**:838**, **:1111**) with full-model sharded checkpoints (PLE included) ≈ 114 GB each until mechanic (A) lands — the plan itself says "~264 MB not 113 GB" is *pending* (**docs:421-423**). Failure: default SageMaker ML storage volume (tens of GB) fills at the step-50 save; job dies; nothing in either file mentions `volume_size`. The plan quantifies the *fix*, never the *failure*.
+
+**C-9. The entry point force-feeds LoRA's LR to the full-FT default. CORRECT.**
+`sagemaker_entry_qwen4.py:110` always passes `--lr` (default `"2e-4"`), overriding the trainer's path-aware auto-resolution (**code/qlora_train_qwen4.py:890**: 2e-5 for full_ft). Failure: the default AWS launch runs a 132M-param full-FT at 2e-4 — nearly 7× the plan's own stated ceiling of 3e-5 (**code:829**) — the classic recipe for loss divergence in the first hundred steps. One-line fix, launch-blocking.
+
+**C-10. Entry defaults contradict the roundtable: `max_steps` 1000 (entry:109) vs 4000 (code:809), `eval_steps` 50 (entry:111) vs 100 (code:833). CORRECT (minor).** The hp override exists; the silent defaults do not.
+
+**C-11. Short MCQ items are silently *dropped* from the frozen suite. CORRECT (low).**
+`decontaminate`'s field fallback (`text`/`question`/`input`, **:588**) then drops anything <13 normalized words as `_decontam="too_short"` (**:590-592**), conflating shortness with contamination. CyberMetric/MMLU-style questions routinely fall under 13 words after punctuation stripping ("what port does smb use?" is 6). Failure: the OOD suite quietly shrinks toward verbose items; stats log it, but nothing aborts or flags a drop-fraction above e.g. 20%. The plan's own text offers "items <13 words dropped *or token-gram scored*" — only the destructive branch is implemented.
+
+**C-12. Latent startup abort on biased projections. CORRECT (latent).**
+`apply_full_ft_mask` counts `parameters(recurse=False)` — biases included — against a `dim_check` of `in_features × out_features` only (**:284-290**), then asserts strict equality (**:301-302**). If *any* target Linear carries `bias=True`, a *correct* mask aborts the run as "mismatch." Holds today only if every matched projection is bias-free.
+
+**C-13. Nitpicks (each verified, each minor):** `fsdp2_wrap` accepts `ignored_params` and ignores it, recomputing per-layer (**:400** vs **:427**); `--fsdp-layer-cls` is parsed and referenced nowhere (**:869-870**; grep-confirmed); the frozen suite is mutated (cutoff-gate drops) *after* sha256 verification, so the evaluated set ≠ the hashed artifact (**:681-704**; logged, at least); `filter_holdout`/`filter_pre_cutoff_ids` run per-row Python over the full ~37 GB corpus on every invocation including gates (**:506**, **:530**); entry docstring "lora_target_parameters … auto: ON world>1" is false — code is OFF unless the flag is set (**entry:49-50** vs **code:912-915**); trainer header still says "lr 2e-4 cosine" under KEPT-from-v2 (**code:89**), contradicting its own full_ft default three hundred lines later; duplicate contradictory `ple_on_cpu` handling in the entry (**entry:133-134** vs **:159-160**).
+
+---
+
+## ASK 2 — Code-vs-plan drift
+
+| Plan claim | Code reality | Verdict |
+|---|---|---|
+| "eval 100/512-subset" implemented (docs:421) | Dead flag; full dict eval every eval_steps (C-5) | **WRONG** |
+| "90-day pre-cutoff window … being added" (docs:430) | Added at 7a5e2e5 for main only; replay leak (C-4) | **CORRECT as drift** |
+| "long-context moved into CPT with intra-doc masking" (docs:397) | seq 2048 + bfd packing; no >2048 path, no long-doc pipeline anywhere | **CORRECT drift** — at seq 2048 the claim is vacuous: a packed 2048 window cannot teach 8k retrieval |
+| "router-load + PPL curves logged" (docs:399) | Exists only as a TODO *string* in the manifest (code:1349-1352); no logging code | **CORRECT drift** (self-declared TODO, but the ADOPTED section reads as done) |
+| D1 "security-weighted sampling … the sampling weights decide what the adapter learns" (docs:143) | Prefix `select(range(needed))` (code:1036-1037) + prefix replay `select(range(n_replay))` (:1049). Corpus-order is the only sampler | **CORRECT drift / JUDGMENT** — the plan's central D1 mechanism is implemented as "whatever order the merge wrote" |
+| "delivery = trainable_weights.pt (~264 MB)" as done (docs:421) | Broken on the FSDP2 path (C-3) | **WRONG** |
+| PLE placement "GPU on 12xlarge" (Stage-1 table) | Inexpressible; CPU pinned everywhere (C-7) | **WRONG** |
+| Ceiling 4000 / LR 2e-5 full_ft | Trainer defaults correct (code:809, :890); entry defaults betray them (C-9/C-10) | **CORRECT drift** |
+| ESFT Run B "NOT implemented here (separate path)" (code:271) | Honestly declared; indeed absent | **CORRECT (honest scaffold)** |
+| Fused-head gate, merge gate, RAM preflight, decontam thresholds, cutoff 2026-11-19, decision-A token resolution | All present and internally consistent (code:383-397, :710-795, :210-220, :179-186, :168, :892-911) | **CORRECT (implemented as claimed)** |
+
+---
+
+## ASK 3 — Contested knobs, judged
+
+**Full-FT vs LoRA for factual injection — JUDGMENT, contingent on C-2.** The cited basis (Biderman et al., arXiv:2405.09673; "LoRA Without Regret") supports full-FT *learning more* on CPT and LoRA *forgetting less*. "LoRA Without Regret" conditions parity on LoRA covering *all layers incl. MLP/MoE* — with routed experts blocked (peft#4161), that condition is unsatisfiable here, so full-FT is the only configuration that even *can* satisfy the parity condition. But 132M/35B ≈ 0.4% of the model is "full" in name only, and none of it matters if the optimizer cannot move bf16 weights (C-2). Verdict: full-FT is the defensible default *only after* fp32 master weights for the trainable modules (or an any-precision optimizer) land; the smoke in ASK 4 settles the magnitude question empirically.
+
+**Replay 20% vs 5% — JUDGMENT (lean 20%, cheap to A/B).** Literature range 5–30% (arXiv:2603.04964; 2505.07796; survey). At a 33.5M-token budget (8,192 × 4,000, code:810), replay directly purchases forgetting-insurance with domain exposure: 20% = 6.6M general tokens vs 1.65M at 5%. With an abliterated base and a domain shift this sharp, 20% is the conservative pick; but this is a two-run experiment, not a doctrine.
+
+**Re-warm 3% vs linear — JUDGMENT (keep re-warm).** CPT-dynamics support for re-warm after distribution shift (2505.07796) is the stronger evidence class; SELMA's linear-only dissent is preference. 3% of 4000 = 120 steps, standard. The *real* interaction risk is unexamined by all lanes: early stop at patience 3 × eval 100 = 300 steps can fire *inside* the dip, and cosine T_max=4000 never decays if the run stops at 1500 — mechanic (C), correctly flagged open (docs:421-425).
+
+**13-gram rate decontam — JUDGMENT (keep, with a provenance asterisk).** The threshold chain (drop ≥0.5 or run ≥100; quarantine 0.1–0.5 or 50–100) is anchored to codex's corpus-specific measurements (34.9% any-hit FP; ≥100-run clean-drop 0.20%) — the right *kind* of evidence, GPT-3's 13-gram precedent plus Tulu-3's 8-gram dissent noted. But those measurements are cited from a chat, not archived: no scripts, no logs, in the repo. An engineering threshold resting on an unarchivable measurement is indistinguishable from folklore. Index scope (selected 40k+replay only, code:554-559, :1316-1317) is *correctly* scoped — untrained rows cannot leak.
+
+**Ceiling 4000 vs exposure — JUDGMENT (fine, but state epochs).** 8,192 × 4,000 ≈ 33.5M tokens ≈ 0.8 epoch of the estimated ~41M-token selection. Against Chinchilla-optimal for 132M trainable params (~2.6B tokens) it is budget-bound and fine for adaptation. The reconciliation should log epochs, not just steps — the code's `TOKEN_BUDGET` print (code:1263-1264) does this. Good.
+
+**Long-context CPT vs SFT — JUDGMENT (current code forces the SFT answer).** At seq 2048 the "long-context in CPT" adoption is unimplemented and arguably unimplementable at acceptable VRAM on the chosen cards without measurement. Keep the ≤8k SFT slice; buy CPT long-context only if the RULER-8k delta in the smoke justifies the seq-length VRAM tax on the 11 full-attn layers.
+
+---
+
+## ASK 4 — What the free 27B Lamarck-v3 smoke on 3×V100 must MEASURE
+
+Ordered by what kills the run first. All fp16, seq 1024, no packing (no FA2 varlen on Volta), decision-A fp16 resolution (b1, accum 8 → 8,192 tok/step).
+
+1. **Kernel viability, before anything:** does `flash-linear-attention==0.6.0`'s gated-delta triton kernel compile and run on SM70? One decoder layer, one fwd/bwd. If triton refuses V100, the entire fp16 path is dead and every other measurement is moot.
+2. **`--time-step`** (already built, code:1171-1198): median micro-step × accum × 3 ranks → tok/s at 8,192/step → hours for 4000 steps → the free-vs-paid go/no-go, measured not extrapolated. Also time **one full dict `evaluate()`** to calibrate the per-100-step eval tax that C-1/C-5 make mandatory to fix first.
+3. **Update-precision probe (settles C-2):** per trainable module, log ‖ΔW‖/‖W‖ and the count of bit-unchanged weights after K steps at LR 1e-5 / 2e-5 / 3e-5. *Caveat stated honestly:* V100 has no bf16; fp16's 10-bit mantissa is 8× finer than bf16's 7. An fp16 pass does **not** clear bf16 — it bounds it; bf16 clearance needs the A100 gate or the fp32-master fix directly.
+4. **Val-dip duration:** eval every 100 for ≥800 steps; record evals-to-recovery. This converts "expect a dip, patience NOT tightened" (code:836) from a slogan into a measured patience.
+5. **full_ft vs lora-r64 A/B** at matched token budget (~300–500 steps each, same three module families): Δ on the 200-item factual probe, Δ val, Δ GSM8K. Settles the roundtable's headline knob *on this stack* with numbers instead of 6 lanes of vibes.
+6. **Replay 20% vs 5%:** same two runs' GSM8K/MMLU-slice delta at best checkpoint. Settles the MasterControl dissent.
+7. **PLE-on-CPU tax** (if the 27B carries the ngram table): micro-step time with the hook vs PLE excised — quantifies the per-microbatch CPU gather that the whole architecture silently accepts.
+8. **Resume drill:** SIGKILL at ~step 150, restart, verify optimizer/scheduler/early-stopping state restore — validates `save_only_model=False` (code:1112) as more than a comment. (FSDP2 sharded resume still needs the 4-card gate.)
+9. **Unsettled by construction on V100, state it:** bf16 underflow (3), FA2-varlen packing throughput, FSDP2 sharded save/resume. These belong to the A100/4×L40S gate, and pretending otherwise would be exactly the kind of claim I exist to shred.
+
+---
+
+## Citation Audit — claims with no verifiable evidence *in this repo*
+
+1. **"~132M trainable" / "~82M"** — asserted from "codex expects," no dims table anywhere; the runtime dim_check (code:289-302) validates internal consistency, not the absolute figure.
+2. **All issue/PR anchors** — transformers#51981, peft#4161/#4189/#4247/#3942, bnb#1849/#2162, trl#8294, PR #51678 — cited from one lineage (dix-codex); none independently verified here.
+3. **arXiv IDs** — 2405.09673, 2603.04964, 2505.07796, 2407.01906, 2305.11206, 2502.04194; "ACL 2026," "ICLR 2026" — existence delegated to the same single lineage; the plan itself concedes several lanes ran on "pre-2025/2026 memory horizons" (docs:404-406).
+4. **Decontam measurement provenance** — 34.9%, 27–31%, 0.20%, 2.30% — no scripts or logs committed. Thresholds 0.5/100/0.1/50 stand on an unarchived measurement.
+5. **"≈0.27% of rows" holdout** (code:1325) — no count in repo.
+6. **"$197.60 credits," "$15/h," instance pricing** — no artifact in repo.
+7. **"VRAM ≈73–74 GiB of 80 → CONDITIONAL GO"** — arithmetic, unmeasured; the gate exists precisely because of this, credit where due.
+8. **"single lineage (akclark-72) ≠ Qwen4 base → teacher-independent"** (code:1337-1338) — a provenance assertion, not evidence; the manifest's own `immutability_caveat` (code:1328-1330) concedes the point one field above.
+
+---
+
+## Mandatory Revision Requirements
+
+Before this code touches a GPU that costs money:
+
+1. **Fix C-1** — either aggregate `eval_loss` over the dict (compute_metrics), name a specific prefixed metric, or drop the per-domain dict for the early-stop signal and demote domain evals to save points. Add `trainer.evaluate()` to the `--setup-only` gate so this class of failure is caught at $1, not at step 100.
+2. **Fix C-2** — fp32 master weights for the 132M trainable params (or an optimizer with master-weight semantics) on all bf16 paths; document the VRAM delta. Until then, "full-FT" is a mislabel.
+3. **Fix C-3** — rank-0 gate + DTensor `full_tensor()` (or `to_local()` + explicit gather) before `torch.save`; add a post-save reload-and-shape assertion.
+4. **Fix C-4** — apply `filter_pre_cutoff_ids` to the replay corpus and replace the hardcoded `source=="nvd"` with the verified set of CVE-bearing source tags; or archive the window ID list and the match counts in the manifest.
+5. **Fix C-9/C-10** — entry must not pass `--lr` unless hp sets it; entry defaults re-synced to 4000/100.
+6. **Implement or delete** `--val-eval-samples` (C-5) — a flag whose help text asserts a nonexistent mechanism is worse than no flag.
+7. **Repair or remove** `--no-ple-on-cpu` (C-7) and the plan's "PLE on GPU for 12xlarge" row.
+8. **State `volume_size`** (or land mechanic A) before any SageMaker launch (C-8).
+9. **Guard the `too_short` drop** — abort or quarantine if >X% of a suite sub-bucket collapses (C-11), and implement the token-gram alternative the plan itself names.
+10. **Archive the decontam measurement provenance** (scripts + counts) or re-label the thresholds as unmeasured defaults.
+11. **Re-emit the handoff with a commit hash**, not the words "verbatim."
+
+The gates, aborts, and cutoff discipline in this codebase are genuinely above the standard I usually see. That makes the two launch-blocking defects (C-1, C-2) and the falsified transport (T-1) more damning, not less — competence was available and was not spent where it mattered. Grade stands: **D+**. Resubmit with the eleven items above and I will re-read every line again, as is only proper.

@@ -1,0 +1,43 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=398
+
+**Verdict**
+Round 4 does **not** close clean. The batch fixes several things correctly, but at least four surviving code defects hard-block the FSDP2 launch and two more block the 27B smoke checklist. Eight evidenced defects below; `1f148d1` is otherwise tree-clean on `main`. OMI MCP was unavailable this session (interactive approval cancelled), so this is snapshot-only.
+
+**Claimed Fixes**
+- `fp32-trainable-only upcast` — **FIXED**. Freeze-all then unfreeze targets, upcast only those params (`code/qlora_train_qwen4.py:288`, `:298`); frozen base stays bf16; dim/total assert at `:323`.
+- `rank0-only load` — **FIXED for load** (rank0 `from_pretrained`, others meta `from_config` + preflight skip). But see defect 2: the post-load capture doubles RAM.
+- `uniform val carve` — **FIXED**. Shuffle → head val → weighted-sample remainder (`:1664`-`:1667`; 27B `code/lora_train_27b_v100.py:250`).
+- `D10 gates in 27B trainer` — **PARTIAL**. Merge/holdout/pre-cutoff/selection-hash exist (`code/lora_train_27b_v100.py:239`, `:244`, `:248`, `:267`), but replay bypasses holdout/pre-cutoff/dedup (`:260`-`:263`). See defect 7.
+- `prune non-empty guard` — **FIXED guard** (`:1021` assert before delete), but the keep-list corrupts resume. See defect 4.
+- `dead flags wired` — **FIXED**. Entry forwards eval/val/sampler/resume/pre-cutoff/hash/tokens/packing/no-fsdp (`code/sagemaker_entry_qwen4.py:158`-`:192`), incl. `--resume` at `:165`.
+- `pre-cutoff hard abort` — **STILL-CORRECT/PARTIAL**. Supplied-but-missing aborts (`:1639`; `scripts/v3_subset.py:30`), but **absence of the flag silently disables exclusion** (`:1637`), and the filter no-ops if no `source` column (`:638`). `time_holdout_pre` can leak into training.
+- `ZeRO-3 purge` — **NOT VERIFIABLE**. No `deepspeed`/`zero3` references remain in the three launch files (grep); removal itself is unfalsifiable from this snapshot.
+- `router single-attach` — **FIXED**. Only `Qwen4MoeTextExperts` hooked (`:1074`), router not double-counted. Caveat: counts include training forwards, so CV is the inter-eval window, not eval-only.
+- `decontaminated frozen-suite scoring` — **PARTIAL**. Decontam is applied (`:1268`-`:1274`), but SHA verification is broken and generation likely fails under FSDP2. See defects 5–6.
+- `entry forwarding incl --resume` — **FIXED** (`code/sagemaker_entry_qwen4.py:165`, `:158`).
+- `manifest regen + null handling` — **PARTIAL**. Null handling is correct (`eval/eval_runtime.py:101`, `:147`; `eval/manifest.json:457`), but `selection_gate.audit_v2` is still `PENDING` with no hash (`eval/manifest.json:455`).
+- `cooldown continuation` — **PARTIAL/STILL-CORRECT**. Logic exists (`:1981`-`:2006`), but resume restores the pre-cooldown scheduler (`:1210`), conflicting with the forced WSD horizon; endpoint is only a TODO unit test. Also absent from the 27B path entirely.
+- `DeltaW soups` — **FIXED**. Pairs `lora_A/lora_B`, applies `(alpha/r)` (`:387`), averages, runs before cleanup (`:2024`-`:2029`). Assumes `adapter_model.safetensors`.
+
+**New/Surviving Defects**
+1. **P1 — CPU object broadcast on NCCL.** `broadcast_object_list(..., device=cpu)` for PLE and buffers (`code/qlora_train_qwen4.py:1835`, `:1846`) under accelerate's default NCCL group raises “CPU tensors not supported” → multi-rank init dies. Needs a gloo subgroup or chunked GPU/file transfer.
+2. **P1 — rank0 capture peak ≈2× model.** `full_sd` is held while `original_sd` + `ple_sd` are cloned (`:1751`-`:1755`) before `model.to(meta)` (`:1759`): ~114 GB live + ~114 GB clones ≈ 228 GB. Preflight requires only 113 GB (`:146`), so pluto (119 GiB) passes then OOMs. Blocks Qwen4-on-pluto; AWS host may survive.
+3. **P1 — AC wrapper breaks the wrap-class gate.** `checkpoint_wrapper` replaces each layer with `CheckpointWrapper` (`:527`), so `type(m).__name__` is never `Qwen4MoeTextDecoderLayer`; the documented `--fsdp-layer-cls Qwen4MoeTextDecoderLayer` always raises NEW-D (`:549`-`:555`). Unwrap `_checkpoint_wrapped_module` before checking.
+4. **P1/P2 — prune deletes accelerate's scheduler state.** `keep_names` keeps `scheduler.pt`, but accelerate FSDP2 writes `scheduler.bin`/`sampler.bin`; the delete rule removes any `.bin` not in the set (`:1030`-`:1038`). Resume fidelity and the cooldown resume are broken.
+5. **P2 — frozen-suite SHA verify only checks the suite root.** It joins `basename(comp["file"])` at `:1263`, so every nested `public_ood/*` component is skipped (file missing at root) → “sha-verified frozen suite” is false for 7 of 9 components.
+6. **P2 — frozen-suite generation on sharded FSDP2 model is silently dropped.** `on_save` calls `model.generate` per rank inside a bare `except` (`:1298`-`:1301`); DTensor-sharded params make this fail, so no suite scores are ever logged. `batch_generate` also lacks `try/finally` (`eval/eval_runtime.py:105`-`:126`), so a failure leaves the model in `eval()` for the rest of training.
+7. **P2 — 27B replay bypasses D10 filters.** `rds` is concatenated with no holdout, pre-cutoff, or dedup pass (`code/lora_train_27b_v100.py:260`-`:263`), unlike the 35B path (`:1676`-`:1684`). Replay can reintroduce held-out/pre-window content into the “shared” D10 run.
+8. **P2 — 27B cooldown/soup is documented but not implemented.** Docstring promises top-3 cooldown soup (`code/lora_train_27b_v100.py:27`), and the manifest requires `~600 + cooldown`; the file only calls `trainer.save_model` (`:338`). No cooldown continuation, no DeltaW soup.
+
+**Launch Blockers (ranked)**
+- **Qwen4 FSDP2:** (1) NCCL CPU broadcast crash, (2) rank0 2× RAM OOM on pluto, (3) AC class-check abort, (4) prune deletes scheduler state, (5) pre-cutoff exclusion silently off, (6) frozen suite not actually scored/verified.
+- **Immediate pluto 27B smoke:** (a) `audit_v2` hash is PENDING — and `scripts/v3_subset.py:88`-`:107` hashes the reservoir 40k selection, while the trainer re-samples weighted 32k + 8k replay (`code/qlora_train_qwen4.py:1664`-`:1667`), so passing the subset hash hard-aborts; (b) 27B has no mandated cooldown/soup; (c) 27B replay is unfiltered.
+- **Audit/data gate:** `audit_v2.selection_hash` must be regenerated from the trainer's actual post-sampling selection; decontam numbers in the manifest are still bound to the superseded audit_v1 mixture.
+- **Gate gap:** `--general-val-corpus` absence only warns and falls back to security val (`:1722`, 27B `:274`) — that invalidates the “true general” forgetting guard for a real run.
+
+**Code Defects vs Gate-Time**
+- **Code (must fix before launch):** defects 1–8, plus the silent pre-cutoff/general-val fallbacks and the 27B missing cooldown.
+- **Declared live-verify (not proven defects):** `fsdp2_load_full_state_dict` / `StateDictOptions(ignore_frozen_params)` signatures, `SFTConfig(activation_checkpointing=…)` arg names, `ExportableState` import + 2-step resume, fla hub backend, NF4 sm70 (manifest records CLOSED with triton 3.5.0), fp16 overflow, Heretic re-baseline.
+- **Verification mismatch:** `scripts/v3-prep.sh:54`/`:62` runs the FP16 smoke on multimodal `Qwen3_5ForConditionalGeneration` with a `language_model.layers` regex, while the trainer loads text-only `AutoModelForCausalLM` (`code/lora_train_27b_v100.py:205`). The recorded `FP16_27B_SMOKE_OK` does not validate the launch path; re-run on the text-only class.
+
+Bottom line: the batch is a real improvement, but the FSDP2 path cannot launch as committed, and the 27B smoke checklist is not fully implemented. Round 4 stays open.

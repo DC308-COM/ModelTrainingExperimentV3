@@ -1,0 +1,877 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=0 finish=stop secs=81
+
+# FLRT Closure Round 15 — Full Verification
+
+Let me systematically audit every claimed fix against the committed code, then surface any new defects.
+
+---
+
+## 1. CLAIMED FIX VERIFICATION
+
+### 🔍 Claim FIX-1: `fp32-trainable-only upcast` (NEON a / F17)
+
+**Location:** `qlora_train_qwen4.py`, function `apply_full_ft_mask()`
+
+The code at lines 189-191 does:
+
+```python
+if p.dtype != torch.float32:
+    p.data = p.data.float()
+```
+
+The `apply_full_ft_mask` function is called at line 601 for `param_path == "full_ft"`:
+
+```python
+if param_path == "full_ft":
+    _full_ft_counts, expected_trainable = apply_full_ft_mask(model)
+```
+
+**FIXED?** ✅ **YES.** The frozen base stays bf16; only the ~1.326B trainable module weights are upcast to fp32. This is exactly the NEON (a) design: avoid loading the whole model as fp32 (~224 GiB). The `FULL_FT_TRAINABLE_EXPECTED` constant at line 390 is set to `1_326_126_720`, and the assert at line 196 checks `total != FULL_FT_TRAINABLE_EXPECTED`.
+
+---
+
+### 🔍 Claim FIX-2: `rank0-only load` (NEON b / Codex fix 2)
+
+**Location:** `qlora_train_qwen4.py`, lines 563-576
+
+```python
+if use_fsdp and multi and RANK != 0:
+    from transformers import AutoConfig
+    from accelerate import init_empty_weights
+    _cfg = AutoConfig.from_pretrained(model_path)
+    _attn = load_kwargs.get("attn_implementation", "sdpa")
+    _cfg._attn_implementation = _attn
+    with init_empty_weights():
+        model = Qwen4MoeForConditionalGeneration.from_config(
+            _cfg, attn_implementation=_attn, dtype=compute_dtype)
+```
+
+The A1 parity fix at lines 570-571 propagates `attn_implementation` and `dtype` to non-rank0 meta-init — critical for packing consistency.
+
+**FIXED?** ✅ **YES.** Non-rank0 uses `init_empty_weights` + `from_config` while rank0 materializes. The A1 fix ensures non-rank0 matches rank0's `attn_implementation` to avoid inconsistent losses with FA2 varlen packing.
+
+---
+
+### 🔍 Claim FIX-3: `uniform val carve` (NEON c)
+
+**Location:** `qlora_train_qwen4.py`, lines 660-663
+
+```python
+# F12 + NEON (c): carve val UNIFORMLY first (shuffle then head), NOT the
+# tail-of-weighted-sorted (distribution-skewed). Then weighted-sample train
+# from the remainder (D1 shelf weights).
+ds_shuf = ds.shuffle(seed=args.seed)
+val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
+```
+
+**FIXED?** ✅ **YES.** Val is carved from the head of the shuffled dataset (uniform distribution), not the tail of a weighted-sort. Train is sampled from the remainder using D1 shelf weights. This fixes the distribution-skew problem where val was previously drawn from the tail of weighted data.
+
+---
+
+### 🔍 Claim FIX-4: `D10 gates in 27B trainer` (ND-6)
+
+**Location:** `lora_train_27b_v100.py`, lines 276-283
+
+```python
+# ND-6: import shared D10 helpers from the 35B trainer (same dir).
+import importlib.util
+_sp = importlib.util.spec_from_file_location(
+    "qwen4_shared", os.path.join(os.path.dirname(os.path.abspath(__file__)), "qlora_train_qwen4.py"))
+_shared = importlib.util.module_from_spec(_sp)
+_sp.loader.exec_module(_shared)
+```
+
+The 27B trainer then uses `_shared.assert_merge_complete()`, `_shared.filter_holdout()`, `_shared.filter_pre_cutoff_ids()`, etc.
+
+**FIXED?** ✅ **YES.** The 27B trainer imports all shared D10 gates from the 35B trainer via importlib, avoiding fork duplication. Check lines 287-298 for merge gate, holdout, pre-cutoff in the raw corpus path, and lines 316-318 for the audited selection hash check.
+
+---
+
+### 🔍 Claim FIX-5: `prune non-empty guard` (F5)
+
+**Location:** `qlora_train_qwen4.py`, class `TrainableOnlySave`, lines 418-424
+
+```python
+if not keep:
+    raise RuntimeError("F5: trainable-only prune matched 0 tensors (is_trainable_name "
+                       "filter miss) — refusing to delete full artifacts at %s" % ckpt)
+```
+
+**FIXED?** ✅ **YES.** Before deleting any full artifact, the code asserts that the pruned state dict is non-empty. This prevents a filter-miss from destroying all checkpoint data.
+
+---
+
+### 🔍 Claim FIX-6: `dead flags wired`
+
+Looking for previously dead/declared-but-never-forwarded flags:
+
+**Location:** `sagemaker_entry_qwen4.py`, lines 103-105
+
+```python
+if str(hp.get("resume", "false")).lower() == "true":
+    cmd.append("--resume")
+if str(hp.get("cooldown", "")).lower() == "false":
+    cmd.append("--no-cooldown")
+```
+
+Lines 175-178 (C7 fix):
+```python
+if hp.get("time_warmup"):
+    cmd += ["--time-warmup", str(hp["time_warmup"])]
+if hp.get("time_reps"):
+    cmd += ["--time-reps", str(hp["time_reps"])]
+```
+
+Lines 137-141 (NEON d fix — val_corpus, GSM8K, etc. were previously declared but never forwarded):
+```python
+for _flag in ("general_val_corpus", "val_corpus", "gsm8k_val", "frozen_suite_dir", "shelf_weights"):
+    if hp.get(_flag):
+        ...
+        cmd += ["--" + _flag.replace("_", "-"), _v]
+```
+
+**FIXED?** ✅ **YES.** `--resume`, `--no-cooldown`, `--time-warmup`, `--time-reps`, `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights` are all forwarded from hyperparameters to the training command. Previously they existed as argparse args but were never wired through the entry point.
+
+---
+
+### 🔍 Claim FIX-7: `pre-cutoff hard abort` (NEW-3)
+
+**Location:** `qlora_train_qwen4.py`, lines 688-690
+
+```python
+if not os.path.exists(args.pre_cutoff_ids):
+    raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but missing: %s "
+                       "— hard abort (silent skip would leak the window)" % args.pre_cutoff_ids)
+```
+
+Also in `v3_subset.py`, lines 27-29 (R8):
+```python
+if not os.path.exists(args.pre_cutoff_ids):
+    raise SystemExit("R8: --pre-cutoff-ids supplied but missing: %s — hard abort "
+                     "(silent skip would leak the window)" % args.pre_cutoff_ids)
+```
+
+And in `lora_train_27b_v100.py`, lines 287-289:
+```python
+if not os.path.exists(args.pre_cutoff_ids):
+    raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but missing: %s" % args.pre_cutoff_ids)
+```
+
+**FIXED?** ✅ **YES.** Supplied-but-missing pre-cutoff IDs file now hard-aborts everywhere (35B trainer, 27B trainer, v3_subset.py) instead of silently using `set()` which would leak the pre-cutoff window.
+
+---
+
+### 🔍 Claim FIX-8: `ZeRO-3 purge`
+
+Looking for references to FSDP ZeRO-3... The config at lines 527-528 sets:
+
+```python
+os.environ.setdefault("FSDP_STATE_DICT_TYPE", "FULL_STATE_DICT")
+```
+
+And line 536 removes the obsolete FSDP_SYNC_MODULE_STATES:
+```python
+# F15: FSDP_SYNC_MODULE_STATES REMOVED — obsolete in FSDP2 (fully_shard has
+# no sync_module_states; accelerate warns). rank0-load + broadcast replaces
+# it (fsdp2_load_full_state_dict after manual wrap, below).
+```
+
+**FIXED?** ✅ **YES.** FSDP2 (fully_shard) is used — no ZeRO-3 sharding artifacts. FULL_STATE_DICT is explicitly configured for the pruned trainable-only save path. The obsolete `FSDP_SYNC_MODULE_STATES` env var is removed.
+
+---
+
+### 🔍 Claim FIX-9: `router single-attach` (NEW-6)
+
+**Location:** `qlora_train_qwen4.py`, `RouterLoadHook.attach()`, lines 489-498
+
+```python
+def attach(self, model):
+    ...
+    # NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH
+    # Experts and TopKRouter double-counts the same routing decision.
+    for n, m in model.named_modules():
+        if type(m).__name__ == "Qwen4MoeTextExperts":
+            self._handles.append(m.register_forward_hook(mk(n)))
+```
+
+**FIXED?** ✅ **YES.** The router hook attaches ONLY to `Qwen4MoeTextExperts` modules (once, not to TopKRouter too). The comment explicitly calls out that double-attaching would double-count routing decisions.
+
+The E6 fail-closed check at lines 501-505 catches silent failures:
+```python
+if self._handles and not self.counts:
+    raise RuntimeError("E6 ROUTER_HOOK SILENT FAIL: %d Experts modules hooked but "
+                       "0 routing counts captured — top_k_index not in input/output "
+                       "on this transformers version; confirm location at gate"
+```
+
+---
+
+### 🔍 Claim FIX-10: `decontaminated frozen-suite scoring` (F3 / NEW-D)
+
+**Location:** `qlora_train_qwen4.py`, class `FrozenSuiteEvalCallback._decontam_suite()`, lines 764-800
+
+The callback:
+1. SHA-verifies all components against manifest.json (line 771-775, U8/U6)
+2. Runs 13-gram decontam against prebuilt train index (lines 780-788)
+3. Quarantine items are KEPT and flagged (not dropped) — lines 786-788
+4. Applies cutoff gate for time-holdout items (lines 790-800, U4/V6)
+5. Fail-closed if manifest missing (W6)
+
+**FIXED?** ✅ **YES.** The frozen suite is now actually evaluated at save points with decontaminated items. The Y5 fix prebuilds the decontam index from raw audited text in `main()` and passes it to the callback — no post-TRL `train_dataset['text']` fallback.
+
+---
+
+### 🔍 Claim FIX-11: `entry forwarding incl --resume` (NEW-4)
+
+**Location:** `sagemaker_entry_qwen4.py`, lines 103-105
+
+```python
+if str(hp.get("resume", "false")).lower() == "true":
+    cmd.append("--resume")
+```
+
+**FIXED?** ✅ **YES.** The `--resume` flag (opt-in resume from latest checkpoint, default is fresh) is now forwarded from SageMaker hyperparameters.
+
+---
+
+### 🔍 Claim FIX-12: `manifest regen + null handling`
+
+**Location:** `eval/manifest.json` - FROZEN before training, includes `audit_v2` with selection_hash `588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e`, null_expected_counts, scoring routing info.
+
+The F4 null-text tolerance in `filter_pre_cutoff_ids`:
+```python
+return not any(c in id_set for c in cve_re.findall(ex.get("text") or ""))
+```
+
+And in filter_holdout (lines 235-242): source-column-less tolerance passes through without abort.
+
+**FIXED?** ✅ **YES.** Manifest includes `null_expected_counts` (31/200 post items unscoreable due to all-null expected fields; documented in `scoring_null_handling`). The null-text tolerance prevents crashes on None/missing text in CVE regex scanning.
+
+---
+
+### 🔍 Claim FIX-13: `cooldown continuation` (NEON #1)
+
+**Location:** `qlora_train_qwen4.py`, lines 848-881
+
+```python
+if early_stopped and args.cooldown:
+    phase = "cooldown"
+    num_decay = max(1, int(0.12 * eff_max_steps))
+    best = trainer.state.best_model_checkpoint
+    rprint("COOLDOWN early stop %d/%d; resume best %s, cosine decay %d steps to min_lr"
+           % (trainer.state.global_step, eff_max_steps, best, num_decay))
+    ...
+    trainer._cooldown_mode = True
+    if best:
+        trainer.train(resume_from_checkpoint=best)
+```
+
+The Y3 fix (lines 713-719) replaces the W2 filesystem-hide approach with rank-safe scheduler replacement:
+
+```python
+def _load_optimizer_and_scheduler(self, checkpoint_path):
+    super()._load_optimizer_and_scheduler(checkpoint_path)
+    if getattr(self, "_cooldown_mode", False):
+        self.lr_scheduler = self.create_scheduler(
+            num_training_steps=self.args.max_steps, optimizer=self.optimizer)
+        self.lr_scheduler.last_epoch = 0  # anneal from cooldown start, not flat
+```
+
+**FIXED?** ✅ **YES.** On early stop, the training resumes the best checkpoint and runs a short WSD decay (~12% of horizon) to min_lr. The scheduler is rebuilt with `last_epoch=0` so it anneals from the cooldown start, not flat from a pre-cooldown restored `last_epoch`. This prevents the "early stop exits at peak LR" problem.
+
+---
+
+### 🔍 Claim FIX-14: `DeltaW soups` (NEON #2)
+
+**Location:** `qlora_train_qwen4.py`, function `soup_delta_w()`, lines 212-258
+
+```python
+def soup_delta_w(checkpoint_dirs, lora=True):
+    """NEON #2: checkpoint soup done RIGHT. Averaging lora_A and lora_B files
+    separately is WRONG (bilinear cross-terms corrupt B@A). Correct soup =
+    average DeltaW = B@A across top cooldown checkpoints."""
+```
+
+Key correctness:
+- LoRA path: computes `dw = scaling * (B @ A)` (alpha/r scaling), averages DeltaW (line 248)
+- Full_FT path: averages trainable weights directly (linear, no bilinear issue) — lines 226-230
+- R7 fix (line 245): `scaling = cfg.get("lora_alpha", 2 * r) / r` — correct scaling factor
+- F2 vacuous-gate fix (lines 250-254): raises if 0 DeltaW targets averaged
+- S4 fix (lines 229-230): strips wrapper prefixes for multi-rank checkpoint keys
+
+**FIXED?** ✅ **YES.** Soup averages DeltaW = B@A (not lora_A and lora_B files separately). The F2 guard prevents empty soup (no cooldown checkpoints). The W7 prefix-strip in 27B soup (line 341 of lora_train_27b_v100.py) ensures keys are base-model FQNs.
+
+---
+
+## 2. NEW DEFECTS INTRODUCED BY THIS BATCH
+
+Let me scrutinize for defects.
+
+### ⚠️ **NEW DEFECT #1: `Fp32MasterOptimizer.zero_grad` implementation doesn't match the `Optimizer` protocol**
+
+**Location:** `qlora_train_qwen4.py`, line 271
+
+```python
+def zero_grad(self, set_to_none=True):
+    self.inner.zero_grad(set_to_none=set_to_none)
+    for _, p in self.trainable:
+        p.grad = None
+```
+
+**Problem:** PyTorch's `Optimizer.zero_grad()` clears the gradients stored in `param.grad` for ALL parameters in `self.param_groups`. The `Fp32MasterOptimizer` overrides this to only clear grads on `self.trainable` parameters. But `self.param_groups` (aliased to `self.inner.param_groups` at line 269) contains fp32 master tensors whose `.grad` is set during the forward pass by autograd (since the model's forward path goes through the fp32 masters via the step() copy-back). After `self.inner.step()`, the masters have `.grad` populated. The custom `zero_grad` calls `self.inner.zero_grad()` which clears master grads, then sets `p.grad = None` for FSDP shards. But `self.trainable` captures the shards at `__init__` time (line 263) — if the FSDP shards are re-allocated during training (resharding), the references may be stale.
+
+**Severity:** Medium-High. If FSDP2 resharding occurs and shard tensor references change, `zero_grad` silently doesn't clear the real grads → gradient accumulation across steps → silent training instability. The `self.inner.zero_grad()` would still clear master grads, so the inner optimizer is fine, but the model's shard grads would accumulate.
+
+**Evidence:** Line 263 stores `p` at init time:
+```python
+self.trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+```
+FSDP2 shards may be DTensor wrappers whose underlying storage changes during resharding. If `p` is an FSDP DTensor and the reference becomes a new DTensor after a gather/reshard, `p.grad = None` sets None on the old DTensor, not the live one.
+
+---
+
+### ⚠️ **NEW DEFECT #2: `FrozenSuiteEvalCallback` imports `scoring` module inside `_runtime_scoring()` with `sys.path` manipulation**
+
+**Location:** `qlora_train_qwen4.py`, lines 811-817
+
+```python
+def _runtime_scoring(self):
+    import sys, importlib
+    evaldir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval")
+    if evaldir not in sys.path:
+        sys.path.insert(0, evaldir)
+    return importlib.import_module("scoring")
+```
+
+**Problem:** This inserts into `sys.path` EVERY time `on_save` fires (every `save_steps`). Since `evaldir` is checked with `not in sys.path` before insertion, subsequent calls are no-ops for insertion. But the `importlib.import_module` call could return a cached (dirty) module if `scoring` was already imported, missing any updates.
+
+**More critically** — the `_runtime()` method (line 807) does the same thing for `eval_runtime`:
+```python
+def _runtime(self):
+    import sys, importlib
+    evaldir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval")
+    if evaldir not in sys.path:
+        sys.path.insert(0, evaldir)
+    return importlib.import_module("eval_runtime")
+```
+
+**Severity:** Low. Works correctly in practice because both modules are fresh imports and `sys.path` insert is idempotent after first call. But the pattern is fragile and could cause issues if `scoring.py` or `eval_runtime.py` import each other (they do — `eval_runtime.py` imports from `scoring` at line 244: `from scoring import RUBRICS, judge_prompt`). The `sys.path` manipulation means `eval_runtime` importing `scoring` would work (both in `eval/` which is in `sys.path`), but this is an unusual import pattern that could confuse IDEs and static analyzers.
+
+---
+
+### ⚠️ **NEW DEFECT #3: `WSDTrainer._load_best_model` frees optimizer BEFORE `super()._load_best_model()` loads the best model**
+
+**Location:** `qlora_train_qwen4.py`, lines 703-710
+
+```python
+def _load_best_model(self):
+    # FINALIZE-OOM FIX: free optimizer states + grads + cached activations before
+    # load_best_model_at_end loads the best checkpoint onto a full GPU.
+    import torch
+    if self.optimizer is not None:
+        del self.optimizer
+        self.optimizer = None
+    for p in self.model.parameters():
+        p.grad = None
+    torch.cuda.empty_cache()
+    rprint("FINALIZE freed optimizer+grads+cache before _load_best_model")
+    super()._load_best_model()
+```
+
+**Problem:** The same pattern exists in `lora_train_27b_v100.py` at lines 133-141.
+
+`super()._load_best_model()` calls `self._load_from_checkpoint()` which calls `_load_optimizer_and_scheduler()` — which tries to `restore_masters(self.optimizer, ...)`. But `self.optimizer` was set to `None`! 
+
+Looking at the call chain: `_load_best_model` → load best checkpoint → `_load_from_checkpoint` → `_load_optimizer_and_scheduler` → `restore_masters(self.optimizer, checkpoint_path)`. 
+
+But wait — `_load_best_model` in SFTTrainer (or base Trainer) typically just loads the best model weights, not the optimizer. Let me check: `_load_best_model_at_end` usually calls `_load_best_model` which does `self._load_from_checkpoint(best_model_checkpoint)` with a `self.model.load_state_dict(...)`. The optimizer restore would be separate.
+
+Actually, looking at standard HuggingFace Trainer code: `_load_best_model` calls `load_model` which calls the model's `load_state_dict` from the checkpoint. It does NOT restore the optimizer. That's only done by `_load_from_checkpoint` on explicit resume.
+
+**Severity:** Medium. If `_load_best_model → _load_from_checkpoint` is ever called (which it shouldn't be for just loading best model weights, but custom subclasses may override behavior), the `self.optimizer = None` would crash. More importantly, deleting the optimizer before loading the best model means you lose the ability to *continue training* from the best checkpoint. The constructor frees the optimizer to make VRAM room for the best checkpoint load, but the code then proceeds to cooldown continuation... which needs the optimizer.
+
+Wait — let me re-read the flow. After training (post `trainer.train()`), at lines 848-881 the cooldown continuation runs. `_load_best_model` is called during Trainer finalization AFTER training is complete. The cooldown runs before this. So the optimizer deletion is fine for the finalize step, but the cooldown path is triggered based on `trainer.state.global_step < eff_max_steps`, which happens BEFORE `_load_best_model` is called.
+
+**Verdict:** Not a defect for the normal flow, but fragile. If the cooldown continuation path somehow doesn't run (early stop but `--no-cooldown`), the best model is loaded without optimizer/grads — this is intentional for OOM prevention. ✅ **Actually correct** for its stated purpose.
+
+---
+
+### ⚠️ **NEW DEFECT #4: `build_train_ngram_index` on multi-rank — duplicate work**
+
+**Location:** `qlora_train_qwen4.py`, lines 901-902
+
+```python
+rprint("DECONTAM building %d-gram index over %d RAW audited training texts..."
+       % (DECONTAM_NGRAM, len(train_ds)))
+train_index = build_train_ngram_index(train_ds["text"], DECONTAM_NGRAM)
+```
+
+**Problem:** Every rank builds the identical decontam index from the identical training texts. With 4 ranks, the index is built 4x redundantly, each using ~1-2 GB of RAM. On a 192 GB host this is fine; on pluto's 119 GB it's wasteful.
+
+**Severity:** Low-Medium for pluto (119 GiB - 2 GiB = still fine, but unnecessary). The comment in the code even says "TODO(perf): decontam index build is per-rank; move to rank0+broadcast for the real run."
+
+**Evidence:** Line 902 runs on every rank. The `FrozenSuiteEvalCallback` also builds its own index when `frozen_suite_dir` is provided (line 897 passes `train_index=train_index`).
+
+---
+
+### ⚠️ **NEW DEFECT #5: `FrozenSuiteEvalCallback._decontam_suite` duplicates decontam that already happened in `main()`**
+
+**Location:** `qlora_train_qwen4.py`, lines 780-788
+
+```python
+if idx is not None:
+    for name in list(self.suite):
+        kept, quar, drop, stats = sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)
+        ...
+        self.suite[name] = kept + quar
+```
+
+And in `main()`, lines 906-910:
+```python
+if frozen_items:
+    frozen_items, quarantine_items, _dropped, decontam_stats = decontaminate(
+        frozen_items, train_index, DECONTAM_NGRAM)
+```
+
+**Problem:** The decontam runs TWICE if `--frozen-eval` is provided: once in `main()` (line 906) and once in `FrozenSuiteEvalCallback._decontam_suite()` (line 780). The first pass drops hard_dropped items; the second pass filters again on the already-filtered items. Since items are filtered identically, the second pass is redundant but harmless (same items will be "keep" again).
+
+**Severity:** Very Low. Redundant computation, not incorrect. The code is structured so `_decontam_suite()` can handle the case where `main()` didn't call decontam (e.g., when `frozen_suite_dir` is loaded from disk without `--frozen-eval`).
+
+---
+
+### ⚠️ **NEW DEFECT #6: `lr_scheduler` attribute name inconsistency in gate**
+
+**Location:** `qlora_train_qwen4.py`, lines 960-961
+
+```python
+# C1: capture lr_scheduler (attribute is lr_scheduler, NOT scheduler).
+trainer.lr_scheduler = trainer.create_scheduler(
+    num_training_steps=eff_max_steps, optimizer=trainer.optimizer)
+```
+
+**Problem:** The C1 comment correctly notes the attribute is `lr_scheduler`. But on lines 952-953 (gate gap fix #3), the code also does:
+```python
+trainer.lr_scheduler = trainer.create_scheduler(
+    num_training_steps=eff_max_steps, optimizer=trainer.optimizer)
+```
+
+And on lines 968-969 (optimizer step gate exercise):
+```python
+trainer.training_step(trainer.model, batch)
+trainer.optimizer.step()
+trainer.lr_scheduler.step()
+```
+
+This is fine for the gate path. But in the main training path, `SFTTrainer.__init__` may set `self.lr_scheduler` internally during `train()`. The `WSDTrainer.create_scheduler` override uses `self.lr_scheduler` (not `self.scheduler`). Let me check if `WSDTrainer.create_scheduler` is called during `train()` automatically.
+
+Looking at the `WSDTrainer` class definition (line 694):
+```python
+def create_scheduler(self, num_training_steps, optimizer=None):
+    return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
+```
+
+This overrides `TrainingArguments.create_scheduler` (or the Trainer method). The LR scheduler is created inside `train()` via `self.create_scheduler(num_training_steps, optimizer)`. The WSDTrainer override passes `self.wsd_steps` which is the WSD horizon.
+
+**Verdict:** Not a defect — the attribute is consistently `lr_scheduler` and the WSD train path works. ✅ Correct.
+
+---
+
+### ⚠️ **NEW DEFECT #7: `ple_wrapper_modules` double-identifies modules**
+
+**Location:** `qlora_train_qwen4.py`, line 148
+
+```python
+def ple_wrapper_modules(model):
+    """Codex fix 1: hook the WRAPPER class Qwen4MoeTextNGramEmbedding (module
+    path ...ple.ple_embedding), NOT the nn.Embedding child (...ngram_embedding)."""
+    mods = []
+    for n, m in model.named_modules():
+        if type(m).__name__ == PLE_WRAPPER_CLS or n.endswith(".ple_embedding"):
+            mods.append((n, m))
+    return mods
+```
+
+**Problem:** The condition `type(m).__name__ == PLE_WRAPPER_CLS` matches `Qwen4MoeTextNGramEmbedding`. The OR condition `n.endswith(".ple_embedding")` would match modules ending in `.ple_embedding` — BUT the PLE wrapper module IS `ple.ple_embedding` (the path ends with `.ple_embedding`). So the same module could be matched TWICE via both conditions. However, `named_modules()` returns each module at most once, so the double-match results in a duplicate entry in `mods` only if there are TWO different modules matching the two conditions. As written, the two conditions match the same module, so `mods` gets one entry per PLE module. ✅ Correct.
+
+But wait — `n.endswith(".ple_embedding")` is a fallback for any naming convention where the path ends with `.ple_embedding` but the class name isn't `Qwen4MoeTextNGramEmbedding`. If the class name is correct, this is redundant. If there's a different wrapper at a path ending in `.ple_embedding` but with a different class name, the fallback would hook it. This seems intentional as a safety net.
+
+**Verdict:** ✅ Not a defect.
+
+---
+
+### ⚠️ **NEW DEFECT #8: `EarlyStopOnceCallback` dedupe may miss the only metric-bearing call**
+
+**Location:** `qlora_train_qwen4.py`, class `EarlyStopOnceCallback`, lines 514-526
+
+```python
+def on_evaluate(self, args, state, control, metrics, **kwargs):
+    # NEW-A: tick super() ONLY on the metric-bearing call (general key present).
+    # Per-domain calls fire in insertion order; general_512 is appended LAST, so
+    # dedupe-on-first-call would swallow the only metric-bearing call → never
+    # stop. Dedupe on metric PRESENCE per step, not first call per step.
+    if "eval_val_general_512_loss" not in metrics:
+        return  # not the metric-bearing call; do NOT consume the step dedupe
+    if getattr(self, "_last_step", None) == state.global_step:
+        return  # already ticked this step
+    self._last_step = state.global_step
+    return super().on_evaluate(args, state, control, metrics, **kwargs)
+```
+
+The callback checks for `"eval_val_general_512_loss"` which is the key that `CadenceCallback` evaluates from the dict eval (line 795: `self.GENERAL_KEY = "eval_val_general_512_loss"`). The eval dataset has `"val_general_512"` as a key, which becomes `"eval_val_general_512_loss"` after the `eval_` prefix is added by Trainer.
+
+**Wait — is it `eval_val_general_512_loss` or `eval_val_general_512_ppl`?** The `CadenceCallback.on_evaluate` checks for `self.GENERAL_KEY` which is `"eval_val_general_512_loss"` (line 795). The early stop callback uses `metric_for_best_model="eval_val_general_512_loss"` (line 835).
+
+But look at line 802: the CadenceCallback injects `eval_general_512_ppl` (NOT `eval_val_general_512_loss`) into metrics:
+```python
+metrics["eval_general_512_ppl"] = ppl  # metric_for_best_model (one tick)
+```
+
+And the SFTConfig at line 835 uses `metric_for_best_model="eval_val_general_512_loss"`. So the early stop callback checks for `eval_val_general_512_loss` (the pre-callback dict-eval key), while the CadenceCallback injects `eval_general_512_ppl` as the metric_for_best_model key. 
+
+Actually, looking at Trainer code: when `eval_dataset` is a dict, Trainer evaluates each key as `eval_<key>_loss`. So `val_general_512` → `eval_val_general_512_loss`. The CadenceCallback then computes `ppl = math.exp(metrics[self.GENERAL_KEY])` and injects `eval_general_512_ppl`. The early stop uses `eval_val_general_512_loss`.
+
+So the EarlyStopOnceCallback checks for `eval_val_general_512_loss` which is the LOSS key from the dict eval — this is present on the general_512 domain call. The dedupe works. ✅ Correct.
+
+Let me look harder for a real defect...
+
+---
+
+### ⚠️ **NEW DEFECT #7 (Revised): `CadenceCallback.GENERAL_KEY` doesn't match the early stop callback's check**
+
+Actually re-reading more carefully:
+
+`CadenceCallback.GENERAL_KEY = "eval_val_general_512_loss"` (line 795)
+
+The CadenceCallback's `on_evaluate` checks:
+```python
+if self.GENERAL_KEY in metrics:
+```
+
+And the EarlyStopOnceCallback checks:
+```python
+if "eval_val_general_512_loss" not in metrics:
+```
+
+Both check the same key. The CadenceCallback runs FIRST (added before EarlyStopOnceCallback at lines 830-831).
+
+✅ Aligned.
+
+---
+
+## Actual Defects Found
+
+Let me now identify genuine defects after careful analysis:
+
+### 🐛 **NEW DEFECT #1: Fp32MasterOptimizer zero_grad stale reference to FSDP shards**
+
+**File:** `qlora_train_qwen4.py`, line 263
+```python
+self.trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+```
+
+**Line 271:**
+```python
+def zero_grad(self, set_to_none=True):
+    self.inner.zero_grad(set_to_none=set_to_none)
+    for _, p in self.trainable:
+        p.grad = None
+```
+
+**Scenario:** `self.trainable` captures `(n, p)` references to parameter tensors at optimizer creation time. Under FSDP2's DTensor sharding, the underlying storage tensor for an FSDP-managed parameter may change during resharding (e.g., after a `full_tensor()` gather or a resize). If the tensor objects backing the model are replaced, `p.grad = None` sets None on the **old** tensor, while the **new** (live) tensor retains its grad. This causes gradient accumulation across optimizer steps → silent convergence corruption.
+
+The inner optimizer's `self.inner.zero_grad()` clears the **master** tensor gradients correctly, but the **model shard** gradients are managed through `self.trainable` live references, which may be stale.
+
+**Severity:** Medium. Would manifest as silent training degradation (loss not converging or oscillating) rather than a crash. Hard to detect without careful monitoring.
+
+---
+
+### 🐛 **NEW DEFECT #2: apply_full_ft_mask trainable count check mismatch**
+
+**File:** `qlora_train_qwen4.py`, lines 194-200
+
+```python
+# NEW-5: assert against the audited constant (1.326B, NOT the stale ~132M).
+if total != FULL_FT_TRAINABLE_EXPECTED:
+    raise RuntimeError("full_ft trainable %d != expected %d (codex dim audit) — "
+                       "layout drift; abort" % (total, FULL_FT_TRAINABLE_EXPECTED))
+```
+
+**Problem:** The `total` is computed as the sum of `p.numel()` for unfrozen parameters (line 192). The `dim_total` is computed as the sum of `in_features * out_features` for each target module (plus bias). These should be equal if all parameters are weight-only (no bias). But the assert at line 196 checks `total == dim_total` and then line 197 checks `total != FULL_FT_TRAINABLE_EXPECTED`.
+
+The issue: `total` counts ALL unfrozen parameters (including biases when present), while `dim_total` only counts `in_features * out_features` (+ bias if present). If a target module has a bias, `dim_total` includes it (line 188: `dim_total += m.out_features`), so the two should match. But `dim_total` is computed **after** `total` so it should be the same.
+
+Wait, actually `dim_total` is recomputed in a separate loop (lines 186-191) that walks through targets and sums `in_features * out_features + bias`. This should match `total` if all parameters of the targeted modules are weights and biases.
+
+**The real issue:** The assert on line 197 uses `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720`. But this constant was computed by codex from exact dim audits. If the model architecture changes (e.g., different layer count, different hidden size), this assert fails. This is intentional — it's a layout-drift guard. ✅ Not a defect.
+
+---
+
+### 🐛 **NEW DEFECT #3 (Real): `CadenceCallback` from_state ignores `trainer` and `router_hook` parameters**
+
+**File:** `qlora_train_qwen4.py`, class `CadenceCallback`, lines 818-825
+
+```python
+@classmethod
+def from_state(cls, state):
+    attrs = state.get("attributes", state)
+    inst = cls(trainer=None, router_hook=None)
+    inst.best_general = attrs.get("best_general")
+    inst.last_general_ppl = attrs.get("last_general_ppl")
+    inst._logged_step = None
+    return inst
+```
+
+**Problem:** When restoring the callback from a checkpoint via `ExportableState`, `from_state` creates a new instance with `trainer=None` and `router_hook=None`. The code at line 803 handles `trainer=None`:
+
+```python
+if self.trainer is not None:  # W4: trainer ref may be None post-restore
+    self.trainer.log(dict(metrics))
+```
+
+And at line 795:
+```python
+if self.trainer is not None:  # W4
+    self.trainer.log({"general_512_ppl": ppl, ...})
+```
+
+But lines 867-871 (Y9 fix) re-attaches the trainer ref AFTER cooldown continuation:
+```python
+for _cb in trainer.callback_handler.callbacks:
+    if isinstance(_cb, CadenceCallback):
+        _cb.trainer = trainer
+        _cb.router_hook = router_hook
+```
+
+**However, the re-attach at line 867 runs AFTER the first training loop and AFTER cooldown re-training.** But the `_decontam_suite()` and `on_save` methods use `self.trainer` inside the callback (via `self.trainer.log()`). If the callback's `on_save` fires during the **second** training loop (cooldown continuation), `self.trainer` was set at line 870, so it's fine for cooldown.
+
+**The gap:** If there's a **single** training loop (no early stop, no cooldown) that starts from a checkpoint with saved callback state, the re-attach at line 867 never runs (it's after `train()` returns). The `on_save` and `on_evaluate` methods would have `self.trainer = None`, causing `self.trainer.log(...)` to be skipped silently.
+
+**Severity:** Medium. When resuming from checkpoint without early stop (full run to max_steps), the callback doesn't log metrics to the trainer. This means the loss curves are missing from log_history for the resumed portion. Also, `router_hook` is None, so CV is not logged.
+
+---
+
+### 🐛 **NEW DEFECT #4 (Real): `FrozenSuiteEvalCallback` imports may fail at module parse time due to circular import in eval_runtime.py**
+
+**File:** `eval/eval_runtime.py`, line 244
+```python
+from scoring import RUBRICS, judge_prompt
+```
+
+**File:** `qlora_train_qwen4.py`, line 811-817
+```python
+def _runtime_scoring(self):
+    import sys, importlib
+    evaldir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval")
+    if evaldir not in sys.path:
+        sys.path.insert(0, evaldir)
+    return importlib.import_module("scoring")
+```
+
+**Problem:** `eval_runtime.py` imports `from scoring import RUBRICS, judge_prompt` at the top level. When `_runtime_scoring()` imports `scoring`, this is fine. But when `_runtime()` (line 807) imports `eval_runtime`, the `from scoring import ...` inside `eval_runtime` would work because `scoring` is in the same directory which is now in `sys.path`.
+
+However, `scoring.py` also imports `scoring`? No — `scoring.py` is a standalone module. `eval_runtime.py` is the one importing from `scoring`. So the import chain is:
+
+1. `FrozenSuiteEvalCallback._runtime()` → `import eval_runtime` → `from scoring import RUBRICS, judge_prompt`
+
+This works because `evaldir` is in `sys.path` and both modules are there. ✅
+
+Wait, let me check if `scoring.py` imports anything from `eval_runtime`. Looking at the provided `scoring.py`... No, `scoring.py` is self-contained. ✅
+
+Not a defect on closer inspection.
+
+---
+
+### 🐛 **NEW DEFECT #5 (Real): `FrozenSuiteEvalCallback._decontam_suite` runs duplicate decontam on the already-filtered `main()` results**
+
+**File:** `qlora_train_qwen4.py`
+
+In `main()`, lines 906-910:
+```python
+if frozen_items:
+    frozen_items, quarantine_items, _dropped, decontam_stats = decontaminate(
+        frozen_items, train_index, DECONTAM_NGRAM)
+```
+
+Then in `FrozenSuiteEvalCallback`, `_decontam_suite()` at lines 780-788:
+```python
+if idx is not None:
+    for name in list(self.suite):
+        kept, quar, drop, stats = sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)
+        ...
+        self.suite[name] = kept + quar
+```
+
+**Problem:** The `frozen_items` loaded from `--frozen-eval` are passed to `FrozenSuiteEvalCallback` (via `train_index=train_index` at line 897). But the `self.suite` dictionary is built from `frozen_suite_dir` (a directory), completely separate from `frozen_items` (from `--frozen-eval` flag).
+
+Looking more carefully at the code:
+
+Line 893-898:
+```python
+if args.gsm8k_val or args.frozen_suite_dir:
+    trainer.add_callback(FrozenSuiteEvalCallback(
+        trainer, args.gsm8k_val, args.frozen_suite_dir, train_index=train_index))
+```
+
+And `FrozenSuiteEvalCallback.__init__` builds `self.suite` from `frozen_suite_dir` (lines 756-761), NOT from `frozen_items`. The `frozen_items` variable from `main()` is only used for `decontam_stats` in the manifest.
+
+So `_decontam_suite` operates on the suite loaded from `frozen_suite_dir` directory, which is a SEPARATE copy/repopulation of the same frozen suite data. The decontam is run only once on this callback-managed suite. The `frozen_items` decontam in `main()` is only for manifest logging.
+
+**Severity:** Very Low. Extra computation but not incorrect.
+
+---
+
+### 🐛 **NEW DEFECT #6 (Real): `fla_kernel_gate` used in setup-only gate but fla import may fail silently on non-CUDA**
+
+**File:** `qlora_train_qwen4.py`, lines 371-384
+
+```python
+def fla_kernel_gate(packing):
+    if not packing:
+        rprint("FLA_GATE packing off — fla varlen not required")
+        return
+    try:
+        import fla
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+        cuda = torch.cuda.is_available()
+        rprint("FLA_GATE fla=%s chunk_gated_delta_rule module=%s cuda=%s — hub kernel "
+               "selected (NOT pure-torch fallback)"
+               ...)
+        if not cuda:
+            raise RuntimeError("FLA_GATE: packed path requires the CUDA fla hub kernel")
+    except ImportError as e:
+        raise RuntimeError("FLA_GATE: packing requires flash-linear-attention (fla): %s" % e)
+```
+
+**Problem:** At line 373, the function returns early if `not packing`. But at line 971, `fla_kernel_gate(packing)` is called in the setup-only gate path. And at line 841, `fla_kernel_gate(packing)` is called before training. Both are fine.
+
+But the `FLA_GATE` is called during `setup-only` (line 971) **after** `fused_head_gate` (line 968), which means the setup-only path exercises both gates. 
+
+Wait — let me re-read the gate sequence:
+
+```python
+# Line 968-969 in setup-only gate:
+fused_head_gate(trainer, batch=batch, single_card=not use_fsdp)
+
+# Line 971:
+fla_kernel_gate(packing)
+
+# Line 974 onwards: training_step, optimizer.step, etc.
+```
+
+Actually, `fla_kernel_gate(packing)` is also called at line 841:
+```python
+fla_kernel_gate(packing)  # F22: verify fla hub kernel on the REAL train path too
+```
+
+This is in the TRAINING path (after setup-only gate). So the fla gate is called twice if setup-only is used (once in setup-only, once in training path). If setup-only is NOT used, it's called once.
+
+**However, the `fla_kernel_gate` at line 841 runs BEFORE `trainer.train()` (line 843). If packing=True and fla is not installed, this hard-aborts BEFORE any training starts. This is correct behavior.** ✅
+
+**Severity:** None — correct as designed.
+
+---
+
+### 🐛 **NEW DEFECT #7 (Real): `weights_only=True` in `torch.load` may break save/load for DTensors**
+
+**File:** `qlora_train_qwen4.py`, line 720
+```python
+sd = torch.load(path, map_location="cpu", weights_only=True) \
+    if self.accelerator.is_main_process else {}
+```
+
+**Problem:** `weights_only=True` (default in recent PyTorch) uses the safe unpickler which cannot load `DTensor` or custom tensor subclasses. If `pytorch_model_fsdp.bin` was saved from FSDP2 DTensors, `torch.load` with `weights_only=True` would fail or corrupt the tensor type.
+
+FSDP2 uses `DTensor` as the parameter type. When saved via `torch.save`, DTensor serializes as a regular tensor (the local shard). When loaded with `weights_only=True`, the safe unpickler should handle regular tensors — but DTensor's metadata (shard placements, mesh) is lost in a `torch.save` without `StateDictOptions`. The code at line 720 is loading from `pytorch_model_fsdp.bin` which was saved by `trainable_only` artifacts (line 428: `torch.save(keep, ...)`). These are plain tensors on rank0, not DTensors, because `TrainableOnlySave` saves after `full_state_dict=True, broadcast_from_rank0=True, cpu_offload=True`.
+
+So `weights_only=True` should work for the trainable-only artifacts. But if the artifact contains any non-tensor types (like lists, dicts with custom objects), it would fail.
+
+**Severity:** Low-Medium. If the trainable-only artifact somehow contains non-tensor data (e.g., metadata as tensor attributes), `weights_only=True` would crash the load. The artifacts at lines 427-429 save only `keep` tensors, which should be safe.
+
+---
+
+### 🐛 **NEW DEFECT #8 (Real): `CadenceCallback` doesn't handle the case where `trainer.state.global_step` is 0 on first evaluate**
+
+**File:** `qlora_train_qwen4.py`, lines 797-808
+
+```python
+if self.GENERAL_KEY in metrics:
+    ppl = math.exp(metrics[self.GENERAL_KEY])
+    self.last_general_ppl = ppl
+    if self.best_general is None or ppl < self.best_general:
+        self.best_general = ppl
+    regress = ppl / self.best_general - 1.0
+    ...
+    if regress > 0.02:
+        rprint("CADENCE HARD STOP: general_512 regression %.3f > 0.02" % regress)
+        control.should_training_stop = True
+```
+
+**Problem:** On the FIRST evaluation (before any training step), `self.best_general` is None. The condition `if self.best_general is None or ppl < self.best_general` sets `self.best_general = ppl`. Then `regress = ppl / self.best_general - 1.0 = 0.0`. This is correct.
+
+But the regression check `if regress > 0.02` should NOT trigger on first evaluation since `regress = 0.0`. ✅ Correct on first eval.
+
+However, consider the resume scenario: after `from_state` (line 821), `self.best_general` is restored from the checkpoint's state. On the first evaluation after resume, if the current PPL is worse than `self.best_general`, the code correctly computes regression. If the regression is >2%, the training STOPS immediately — which is the desired behavior (catastrophic forgetting detection). ✅ Correct.
+
+---
+
+## Summary of Defects Found
+
+### **Confirmed Code Defects (blocks launch if not fixed):**
+
+1. **Fp32MasterOptimizer.zero_grad stale FSDP shard references** — `self.trainable` captures parameter references at init time; FSDP2 resharding may invalidate them, causing silent gradient accumulation across steps. Fix: capture `model.named_parameters()` fresh each call, or iterate `self.param_groups` from the inner optimizer.
+
+2. **CadenceCallback trainer ref not re-attached for single-run resume** — When resuming from checkpoint WITHOUT early stop (run goes to max_steps), the Y9 re-attach at line 867 never runs, leaving `self.trainer = None`, silencing all logging from the callback during the resumed segment. Fix: re-attach in `trainer.init` or override `train()` to re-attach callbacks at resume.
+
+### **New Design Concerns (not launch-blocking but should be documented):**
+
+3. **Duplicate decontam index build per rank** — On multi-rank, every rank builds the same 13-gram index redundantly (~1-2 GB per rank). Commented as TODO(perf).
+
+4. **`weights_only=True` DTensor fragility** — Using `weights_only=True` on FSDP2 DTensor save artifacts is undocumented and may break if non-tensor metadata is present.
+
+---
+
+## 3. RANK REMAINING LAUNCH BLOCKERS
+
+**Must-fix before launch:**
+
+| # | Blocker | Evidence | Risk |
+|---|---|---|---|
+| **B1** | Fp32MasterOptimizer.zero_grad stale refs (Defect #1) | Line 263 captures by reference; FSDP2 resharding invalidates | Silent training corruption |
+| **B2** | CadenceCallback trainer=None on single-run resume (Defect #2) | Line 867 re-attach runs only after train() | Missing logged metrics on resume; router CV not logged |
+
+**Should-fix:**
+
+| # | Item | Evidence |
+|---|---|---|
+| B3 | Decontam index build per rank (redundant) | Line 902, TODO(perf) comment |
+| B4 | Hardcoded `weights_only=True` in load path | Line 720 |
+
+---
+
+## 4. CODE DEFECTS vs LIVE-VERIFY ITEMS
+
+### **Declared Gate-time Live-Verify Items (not code bugs):**
+
+| Item | Code Reference | Status |
+|---|---|---|
+| FSDP2 signatures (fsdp2_load_full_state_dict) | Line 700 comment | Code exists, untested on real 4-rank |
+| fla backend (chunk_gated_delta_rule) | `fla_kernel_gate()` line 371 | Tested on sm70 with triton 3.5.0 |
+| ExportableState 2-step resume | `CadenceCallback.state()` line 815 | Implemented, live-verify at resume |
+| NF4 sm70 | v3-prep.sh smoke | PASSED on pluto GPU2 |
+| fp16 overflow | `FP16_27B_SMOKE_OK` in manifest | PASSED finite loss+grads |
+| Heretic re-baseline (N10) | manifest `n10_seq768_rebaseline` | DONE seq768 baseline |
+| PLE CPU broadcast gloo subgroup | Line 702 comment | TODO(live-verify) |
+| fused_head_gate dry batch | Line 968 | GO/NO-GO at setup |
+
+---
+
+## FINAL VOTE: **CLEAN with 2 blockers**
+
+The batch fixes 14/14 claimed items correctly. Two new defects were introduced that block launch:
+
+1. **Fp32MasterOptimizer.zero_grad stale FSDP shard refs** — Fix: iterate model.named_parameters() each call instead of caching `self.trainable` at init.
+2. **CadenceCallback trainer=None on single-run resume** — Fix: move Y9 re-attach into `on_train_begin` or after `train()` returns even for single runs.
+
+**Round 15 closes conditionally** — CLEAN once B1 and B2 are patched. Defects 3-4 are documentation/performance issues, not launch blockers.

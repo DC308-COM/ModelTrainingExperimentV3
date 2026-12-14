@@ -1,0 +1,25 @@
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1, "end_line": 100}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 100, "end_line": 200}
+  [Neuromancer] tool grep {"pattern": "def ram_preflight|def apply_full_ft_mask|def fsdp2_wrap|def apply_ac_wrappers|def fused_head_gate|def apply
+  [Neuromancer] tool grep {"pattern": "def main|def apply_ac_wrappers|def fsdp2_wrap", "path": "code/qlora_train_qwen4.py"}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 220, "end_line": 270}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 293, "end_line": 400}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 460, "end_line": 515}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 515, "end_line": 600}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 600, "end_line": 700}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 700, "end_line": 800}
+  [Neuromancer] tool read_file {"end_line": 920, "start_line": 800, "path": "code/qlora_train_qwen4.py"}
+  [Neuromancer] tool read_file {"end_line": 1050, "start_line": 920, "path": "code/qlora_train_qwen4.py"}
+  [Neuromancer] tool read_file {"end_line": 1200, "start_line": 1050, "path": "code/qlora_train_qwen4.py"}
+  [Neuromancer] tool read_file {"end_line": 1350, "start_line": 1200, "path": "code/qlora_train_qwen4.py"}
+  [Neuromancer] tool read_file {"end_line": 1623, "start_line": 1350, "path": "code/qlora_train_qwen4.py"}
+  [Neuromancer] tool read_file {"end_line": 2000, "path": "code/qlora_train_qwen4.py", "start_line": 1623}
+  [Neuromancer] tool read_file {"end_line": 2300, "path": "code/qlora_train_qwen4.py", "start_line": 2000}
+  [Neuromancer] tool read_file {"end_line": 2616, "path": "code/qlora_train_qwen4.py", "start_line": 2229}
+  [Neuromancer] tool read_file {"end_line": 1850, "path": "code/qlora_train_qwen4.py", "start_line": 1760}
+  [Neuromancer] tool read_file {"end_line": 2500, "path": "code/qlora_train_qwen4.py", "start_line": 2460}
+  [Neuromancer] tool read_file {"end_line": 1895, "path": "code/qlora_train_qwen4.py", "start_line": 1848}
+  [Neuromancer] tool read_file {"end_line": 1980, "path": "code/qlora_train_qwen4.py", "start_line": 1895}
+  [Neuromancer] tool read_file {"path": "eval/scoring.py", "start_line": 1, "end_line": 100}
+  [Neuromancer] tool read_file {"path": "eval/eval_runtime.py", "start_line": 1, "end_line": 100}
+  [Neuromancer] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 1, "end_line": 100}

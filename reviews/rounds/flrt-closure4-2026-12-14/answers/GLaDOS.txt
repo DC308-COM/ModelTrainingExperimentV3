@@ -1,0 +1,5 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=117
+
+This is a launch-blocker adversarial review of claimed round-4 fixes. I will read OMI, the rest of the brief, and the committed files before judging.
+
+OMI requires the operational-rules note first. Reading that, then the rest of the brief.

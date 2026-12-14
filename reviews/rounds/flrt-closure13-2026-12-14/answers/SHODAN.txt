@@ -1,0 +1,48 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=571
+
+**Verdict: NOT CLEAN.**
+Lane: `deepseek-v4.1-flash` via the Alibaba Model Studio Token Plan through Codex. I read the tree at `d0596ac`; most claimed fixes are present, but cooldown soup selection, the pluto launch harness, and the 27B/v3_subset replay path are still wrong. I do not concur with "all code-fixable items fixed."
+
+**Claimed fixes**
+- `fp32-trainable-only upcast` — FIXED. `code/qlora_train_qwen4.py:327` upcasts only module targets before sharding; frozen base stays bf16.
+- `rank0-only load` — FIXED. `code/qlora_train_qwen4.py:1956` meta-init on ranks>0; `:1966` passes `attn_implementation` + `dtype` (A1 parity).
+- `uniform val carve` — FIXED. `code/qlora_train_qwen4.py:2069` shuffle, `:2071` head val, `:2072` weighted-sample remainder.
+- `prune non-empty guard` — FIXED. `code/qlora_train_qwen4.py:1085` raises before deleting.
+- `pre-cutoff hard abort` — FIXED. `code/qlora_train_qwen4.py:2044`, `code/lora_train_27b_v100.py:308`; `eval/pre_cutoff_window_ids.json` is a real 44,203-ID list (200/200 pre-holdout IDs present).
+- `dead flags wired` — FIXED. `code/sagemaker_entry_qwen4.py:163`, `:170`, `:207` forward eval/val/sampler/resume/time-warmup/time-reps.
+- `router single-attach` — FIXED (attach logic). `code/qlora_train_qwen4.py:1245` Experts-only. Whether `top_k_index` is actually exposed remains a scaffold gate.
+- `decontaminated frozen-suite scoring` — FIXED. `:1580` decontaminates, `:1636` scores kept+quarantine. I verified all 11 manifest components exist and match their `sha256` on disk.
+- `manifest regen + null handling` — FIXED. `audit_v2_status` DONE; `eval/eval_runtime.py:110` returns None, `:195` skips None (31/200 post unscoreable recorded).
+- `DeltaW soups` — PARTIAL. Scaling is right (`:439`, `:447`), full_ft branch linear (`:422`); selection of checkpoints is wrong (D1).
+- `cooldown continuation` — STILL-DEFECTIVE (D1).
+- `D10 gates in 27B` — PARTIAL. Merge/holdout/pre-cutoff/main and selection hash exist (`code/lora_train_27b_v100.py:293,:306,:310,:350`); replay-side filters missing (D3).
+- `ZeRO-3 purge` — no `ZeRO` artifact remains in code; `FSDP_SYNC_MODULE_STATES` was removed (`:1930`). Residue: comment says SHARDED (`:1919`) while code sets FULL (`:1928`).
+
+**Surviving code defects (ranked)**
+- D1 — Cooldown soup admits peak-LR checkpoints. `code/qlora_train_qwen4.py:2528` and `code/lora_train_27b_v100.py:505` tag every checkpoint with `step > cooldown_start` as "cooldown". Failure: best@300, early stop@600; decay is only `0.12*600=72` (27B, `:472`) or `0.12*1000=120` (35B full_ft), shorter than the 150/300-step patience window, so stale stable checkpoints at best+100/200/300 survive and are averaged into `soup_delta_w`. That is exactly the contamination NEON#1 forbids. Fix: upper-bound `cooldown_start < step <= cooldown_start+num_decay`.
+- D2 — Launch harness contradicts the accepted deviation. `scripts/pluto-pilot.sh:52` hardcodes `--seq-len 1024` and passes no `--lora-r`, so r=64 (`code/lora_train_27b_v100.py:192`). But `eval/manifest.json:742` records r64/seq1024 OOM and acceptance of r32/seq768, while `eval/manifest.json:723` records a PASS at r64/seq1024/26.74 GiB. Both arms at `scripts/pluto-pilot.sh:63` and `:65` therefore launch the config the newest record says OOMs.
+- D3 — 27B replay reintroduces held-out content. `code/lora_train_27b_v100.py:323` loads replay and `:340` concatenates with no `filter_holdout`/`filter_pre_cutoff_ids`; the 35B applies both at `code/qlora_train_qwen4.py:2083` and `:2087`. `scripts/v3_subset.py` replay reservoir likewise passes `filt=None`. If replay carries satellite/2600 or window-CVE text, the 27B selection leaks content the 35B excludes.
+- D4 — `--frozen-eval` cutoff gate is a no-op on the real schema. `code/qlora_train_qwen4.py:915` matches only `time_holdout`/`time-holdout`/`temporal`, but every item is `time_holdout_post`/`time_holdout_pre` (verified in `eval/time_holdout_post.jsonl`). Pre-cutoff items would be admitted as "genuinely unseen." The suite-dir path is correct (`:1598` `endswith("post")`).
+- D5 — 35B LoRA soup keeps the peft prefix. `code/qlora_train_qwen4.py:2553` saves `dw` unstripped; only 27B strips `base_model.model.` (`code/lora_train_27b_v100.py:519`). `scripts/merge_lora_27b.py:36` strips only in dir mode, not `.pt`.
+- D6 (risk) — `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` (`:1928`) makes accelerate gather the full 113 GB model on rank0 every save, atop the 38 GiB PLE and fp32 masters, contrary to the SHARDED plan. Possible earlyoom at the first full_ft save; gate/ops, not proven.
+
+**New in batch 15**
+- N1 (real) — The batch added the r32/seq768 `rank_deviation` to `eval/manifest.json:742` but did not update `scripts/pluto-pilot.sh`, producing D2.
+- N2 (fragility) — C4 dir-mode `scripts/merge_lora_27b.py:33` execs the full trainer module, importing trl/accelerate/peft; a lean merge env now fails before computing DeltaW.
+- N3 (minor) — C5 volume estimate 24 GB/ckpt ignores that `TrainableOnlySave` writes three ~2.65 GB model copies (`:1088`,`:1089`,`:1093`) plus optimizer/masters/inner; may under-provision.
+- No other batch-15 regression found; C1/C2/C3/C6/C7 read correct on inspection.
+
+**Launch blockers, ranked**
+- D2 blocks the immediate pluto smoke (wrong rank/seq; contradictory records).
+- D1 blocks clean delivery on 35B full_ft and the 27B cooldown smoke (soup contamination).
+- D3 blocks the "both paths scientifically valid" claim for the 27B smoke.
+- `selection_hash == audit_v2` (588604dc… over 39992 texts) must be observed at the gate; not verifiable from the repo.
+- D4 blocks D10 integrity only if `--frozen-eval` is used.
+- D6 is a host-RAM risk at first checkpoint.
+
+**Code defects vs declared gate-time live-verify**
+- Code defects: D1–D5 (D6 risk).
+- Declared gate-time, not code: FSDP2 signatures (`fsdp2_load_full_state_dict`, gloo `new_group`, `from_config(dtype=…)`), fused-head on multi-rank LoRA, ExportableState/pruned-checkpoint 2-step resume, fla hub-kernel backend on the 35B path, generation-under-FSDP for the frozen suite, router `top_k_index` shape, cooldown decay endpoint.
+- Already closed in-repo, not open: NF4 sm70, fla sm70, fp16 overflow (`scripts/v3-prep.sh` + `sm70_kernel_finding`), and the N10 Heretic baseline (`n10_heretic_base_rebaseline`). So of your stated live-verify list, only FSDP2 signatures and ExportableState resume remain genuinely open; the others are closed or are new gates I flag above.
+
+Minimal path to CLEAN: bound the cooldown tag by `cooldown_start+num_decay`, reconcile `pluto-pilot.sh` with `rank_deviation`, add the replay holdout/pre-cutoff filters to the 27B (and `v3_subset`), and fix the `time_holdout_*` tag match in `load_frozen_eval`.

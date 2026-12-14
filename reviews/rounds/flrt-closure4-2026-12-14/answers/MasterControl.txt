@@ -1,0 +1,22 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=749
+
+I read the NEON audit (`NEON-RECOMMENDATIONS.md:1-5`) first; findings below are my own verification of `@1f148d1`.
+
+**VERDICT: NOT CLEAN.** Launch is the pluto 27B smoke (`eval/manifest.json:471,475`); two launch-path code defects survive, so the closure rule (`docs/QWEN4-35B-TRAINING-PLAN.md:484`) is unmet.
+
+**Claimed fixes — FIXED:** fp32 trainable-only upcast (`code/qlora_train_qwen4.py:295-299,1564`); rank0-only load (`:1584-1592`, `:218-220`); uniform val carve (`:1660-1667`; `code/lora_train_27b_v100.py:250-254`); D10 gates in 27B (`code/lora_train_27b_v100.py:238-268`); prune non-empty guard + R3 wrapper strip (`code/qlora_train_qwen4.py:1021-1025,1955-1958`); dead flags/entry incl `--resume` (`code/sagemaker_entry_qwen4.py:129-133,158-166`; `code/qlora_train_qwen4.py:1668-1671,1717-1728,1950-1951`); pre-cutoff hard abort (`code/qlora_train_qwen4.py:1637-1643`; `code/lora_train_27b_v100.py:245-248`; `scripts/v3_subset.py:23-30`); ZeRO-3 purge (`:1556-1562`); router single-attach (`:1071-1077`); decontaminated scoring (`:1250-1277`; `eval/eval_runtime.py:145-148`); manifest regen + null handling (`eval/manifest.json:457-469`); DeltaW scaling (`:368-390`).
+**STILL-CORRECT (partial claims):** cooldown/soup exist only in the 35B trainer (`code/qlora_train_qwen4.py:1980-2006,2024-2029`); the launching 27B path is just train+save (`code/lora_train_27b_v100.py:337-341`), while the pilot requires "~600 + cooldown" (`scripts/pluto-pilot.sh:46-47`) and `27B soup must use DeltaW=B@A` (`eval/manifest.json:482-485`). 35B cooldown also sets horizon from the early-stop step but resumes the best checkpoint (`:1993,1998-2001`; TODO at `:1991-1992`).
+**CLEAN categories:** FSDP2 wrap/rank0 load, D10 data gating, entry forwarding — no surviving defect there.
+
+**NEW defects (ranked):**
+1. **Pilot hard-aborts at the merge gate.** `scripts/pluto-pilot.sh:28-31` passes no `--merge-done-marker`; `code/lora_train_27b_v100.py:239` → `code/qlora_train_qwen4.py:467-477` requires `MERGE_QWEN4_DONE` beside `v3_train.jsonl` or `.done`; `scripts/v3_subset.py:94-106` writes only `v3_*.jsonl` + `selection_meta.json`. Every pilot command, incl. `--time-step` (`scripts/pluto-pilot.sh:37-38`), raises MERGE GATE ABORT.
+2. **General guard = training replay.** `scripts/pluto-pilot.sh:10-11,28-31`; `code/lora_train_27b_v100.py:270-272` takes the first 512 of that file; `scripts/v3_subset.py:74-83` copies the same rows into replay (dedup only vs train+val); `eval/v3_replay_provenance.json:2-7` names that file the D1 general replay. So `eval_val_general_512_loss` (`code/lora_train_27b_v100.py:70,298`) is measured on trained rows → forgetting stop (`:106-108`) and best-model selection invalid.
+3. **R6 silently skips freeze verification.** `code/qlora_train_qwen4.py:1234-1239` loads nested keys, but `:1263` uses `os.path.basename(comp["file"])` while manifest paths carry `public_ood/` (`eval/manifest.json:27,33,39,45,51,57,63`); `os.path.exists(f)` fails → no sha256 check (`:1264-1267`).
+4. **R6 kills the GSM8K guard.** Keys become `public_ood/gsm8k_test` (`:1238`), but `:1304` looks up `gsm8k_val`/`gsm8k_test` → hard stop `:1310-1312` never fires.
+5. **Prep smoke tests the wrong arch.** `scripts/v3-prep.sh:54,62-67` uses `Qwen3_5ForConditionalGeneration` + `language_model.layers` regex; launch uses text-only `AutoModelForCausalLM` (`code/lora_train_27b_v100.py:205`, `:52-56`; `eval/manifest.json:505,511`). With `set -euo pipefail` (`scripts/v3-prep.sh:2`), prep either aborts or discharges the smoke on a different model than `eval/manifest.json:501` claims.
+
+**Launch blockers:** (1) merge sentinel; (2) guard contamination; (3) prep smoke arch; (4) `SEL_HASH`/`audit_v2 PENDING` — `eval/manifest.json:455`, `scripts/pluto-pilot.sh:23`, `code/lora_train_27b_v100.py:267-268`; (5) missing cooldown/soup in 27B full-smoke; (6) checklist `eval/manifest.json:475,520-529`.
+
+**Gate-time live-verify, NOT code defects:** FSDP2 signatures incl. R2 CPU broadcasts (`code/qlora_train_qwen4.py:1825-1826,1835,1845,1561-1562`), fla backend (`:963-964`), ExportableState resume (`:1135-1150`; `code/lora_train_27b_v100.py:77-93`), NF4 sm70 (`scripts/v3-prep.sh:32-50`), fp16 overflow (`:51-78`), Heretic re-baseline (`scripts/pluto-pilot.sh:33-34`).
+
+Posting note: `buzz messages send` was unavailable here — no such tool loaded, and every `buzz` CLI call required approval — so this review is not in a channel.

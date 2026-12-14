@@ -1,0 +1,74 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1186
+
+# FLRT CLOSURE ROUND 15 — AUDIT OF BATCH 18 @ d22d2fe (clean tree, verified)
+
+**Overall Grade: C+ — Mass-fix execution competent; verification discipline failed.** Fourteen claimed fixes were checked against the committed tree, not the prose. Eleven are genuinely FIXED. Three are partially delivered or self-refuted by the very lines that claim them, and the "fp16 DeltaW memory fix" celebrated in commit f135897 lives in one file while the code path that actually runs it in the mandated smoke still materializes fp32. A round closes CLEAN only when no surviving code defect blocks launch; one does.
+
+---
+
+## 1. Claimed-fix verification (FIXED / PARTIAL, cited)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:303-330` — upcast `p.data = p.data.float()` inside the trainable-only loop (NEON (a)); frozen base untouched |
+| rank0-only load | **FIXED** | `qlora_train_qwen4.py:2007-2022` — non-rank0 `init_empty_weights` + `from_config` with A1 attn/dtype parity; only rank0 `from_pretrained` |
+| uniform val carve | **FIXED** | `qlora_train_qwen4.py:2120-2121`; `code/lora_train_27b_v100.py:330-332` — shuffle-then-head, holdout/pre-cutoff filtered *before* the carve |
+| D10 gates in 27B trainer | **FIXED** | `lora_train_27b_v100.py:256-259` shared-module import; `:311` merge gate, `:324/:328` holdout+pre-cutoff, `:346-348` replay filters (E4), `:375` selection hash, `:425` workers=0 |
+| prune non-empty guard | **FIXED** | `qlora_train_qwen4.py:1106` — `if not keep: raise` before any deletion |
+| dead flags wired (entry) | **FIXED** | `code/sagemaker_entry_qwen4.py:163-186` (NEON (d) forwarding, resume :170-171, no_pre_cutoff :181, hash :185), `:206-209` (C7) |
+| pre-cutoff hard abort | **FIXED** | `qlora_train_qwen4.py:2096` (NEW-3), `scripts/v3_subset.py:27-32` (R8) — supplied-but-missing hard-aborts |
+| ZeRO-3 purge | **FIXED** | Zero matches for deepspeed/ZeRO in the entry file (grep-audited); header declares bf16/fp16+FSDP only |
+| router single-attach | **FIXED** | `qlora_train_qwen4.py:1272-1275` — NEW-6, Experts only, router not hooked |
+| decontaminated frozen-suite scoring | **FIXED** | `qlora_train_qwen4.py:1592-1636` — `_decontam_suite` sha-verifies, decontaminates against the Y5 prebuilt index (`:2181`), scores `kept + quar`; fail-closed on absent index |
+| entry forwarding incl --resume | **FIXED** | entry `:170-171` |
+| manifest regen + null handling | **FIXED, with rot** | `eval/manifest.json:472` (audit_v2 DONE, 39992), `:486` scoring_null_handling — but see R15-7: `:741` contradicts `:816-817` |
+| cooldown continuation | **FIXED** | `qlora_train_qwen4.py:2548-2593` — V4 cooldown_start, bounded E3 window, F3 rank0-only phase.json `:2584-2587` + barrier `:2591`; 27B S1 port present |
+| DeltaW soups | **PARTIAL** | averaging method correct (`qlora_train_qwen4.py:437,450` R7 scaling ×(B@A); `:426` S4 full_ft; W7 prefix strip at delivery) — but F2 coverage is tautological and the C4 fp16 fix did not propagate; see R15-1/R15-2 |
+
+Batch-18 commit items: F1 optimizer unify **FIXED** (`lora_train_27b_v100.py:138-148`, all arms → non-paged AdamW8bit); F3 phase race **FIXED**; F5 preflight non-overlap **FIXED** (`qlora_train_qwen4.py:250`, `need0 = max(...)`); disk config **FIXED in pilot only** (`scripts/pluto-pilot.sh:77,83` — code default still 6, nit); F4 null-text and F2 soup gate **PARTIAL** below.
+
+## 2. NEW / surviving defects (8, evidenced)
+
+**R15-1 — Trainer-side soup ignores the C4 fp16 fix; delivery can ENOSPC.** `scripts/merge_lora_27b.py:44-47` computes `(scaling * (B @ A)).half()` — correct. But the soup the smoke actually writes is `_shared.soup_delta_w` at `lora_train_27b_v100.py:549` → `qlora_train_qwen4.py:450`, which does `sd[ak].float()` and stores **fp32** full-weight-size DeltaW. Using the team's own numbers (r32 → 233M trainable → ~3.6B DeltaW elements ≈ 14.6 GB fp32) plus disk_config's ~9 GB of checkpoints against 19 GiB free (`manifest.json:831-832`): `torch.save(dw, ...)` at the end of a 3.1-hour smoke throws ENOSPC *after* training. The fix was applied to the verification script, not the delivery path. One line: `.half()` in `soup_delta_w` (or before save).
+
+**R15-2 — The F2 "coverage" assert is dead code.** `qlora_train_qwen4.py:450-452` creates `delta_sum[base]` and increments `count[base]` in the same statement pair, so `count[b] >= 1` is a theorem; `if any(count[b] < 1 for b in delta_sum)` at `:459` can never fire. The claimed "full per-target coverage" check does not exist — a soup covering 3 of 496 targets passes silently. Compare against a reference target list, not against itself.
+
+**R15-3 — F4 null-text tolerance stops at the filter boundary.** Filters admit null text (`qlora_train_qwen4.py:732`, `v3_subset.py:44`), then every downstream consumer assumes `str`: `v3_subset.py:80` `o["text"].encode()` raises AttributeError on None; `lora_train_27b_v100.py:353-354` same; `selection_hash` (`scoring.py:306-311`, `v3_subset.py:94-99`) crashes on the first None. The audit pipeline — the thing F4 exists to protect — aborts mid-run on exactly the rows ND-8 found. Coerce once (`t or ""`) or drop nulls post-filter.
+
+**R15-4 — `--nora` default contradicts the recorded falsification.** `lora_train_27b_v100.py:216` `default=True`; `manifest.json:808+` records nora_hypothesis_FALSIFIED and `:816-819` mandates VANILLA at lr 2e-4. `scripts/pluto-pilot.sh:76` passes `--no-nora --loraplus-ratio 1.0` explicitly, so the pilot is safe — but any full smoke launched bare runs the falsified arm and invalidates the paired comparison. Flip the default.
+
+**R15-5 — 27B raw-corpus path is dead-on-arrival at its own gate.** `lora_train_27b_v100.py:334` samples `max_samples` (40000) main **then** `:340,365` appends 8000 replay → 48,000 texts, vs audit_v2's 39,992-text hash (`manifest.json:472,552`). `:375` then aborts. The 35B raw path (32000+8000=40000) also cannot reproduce 39992. Fail-closed, not corrupting — but the documented raw path can never bind to audit_v2; the T2 `--train-texts` path is the only launchable route and the docs should say so.
+
+**R15-6 — `val_gsm8k` is fed to TRL without a `text` column.** `lora_train_27b_v100.py:397` puts raw gsm8k JSONL (question/answer) into `eval_dataset` under an SFTTrainer with `dataset_text_field="text"`. The V7 normalization exists only in the 35B *callback* (`qlora_train_qwen4.py` gsm8k_val handling), not in the 27B eval dict. Failure scenario: `--gsm8k-val` passed → crash at the first eval (step 50) of a smoke. Normalize before insertion.
+
+**R15-7 — Regenerated manifest contradicts itself on the mandated LR.** `manifest.json:741` (pilot_time_step.config_note): "Current mandated config r32/seq768/**lr1e-4**". `:816-817`: "D2_REVISED … full smoke VANILLA keeps **lr 2e-4** … WITHDRAW halving … supersedes lr_deviation". A launch operator reading config_note runs the withdrawn LR. The "manifest regen" claim did not reconcile its own superseded entries.
+
+**R15-8 — `batch_generate` leaks tokenizer/model state on exception.** `eval/eval_runtime.py:117-145` — `padding_side="left"` and `model.eval()` have no try/finally (`:143-145` restore only on success). A systemic generation failure is correctly fail-closed by the caller (Y2), but the *next* eval in the same process inherits left padding. Cosmetic-to-moderate; wrap the body.
+
+Demoted to nit (not counted): 27B `save_total_limit` default 6 vs mandated 3 (pilot passes 3); `--ple-on-cpu` forwarding is a no-op (flag is fixed-True); `FSDP_STATE_DICT_TYPE` FULL vs the entry docstring's "SHARDED_STATE_DICT" (`qlora_train_qwen4.py:1970` vs `:1979` — stale docstring; the code comment's rationale is coherent).
+
+## 3. Launch blockers, ranked
+
+1. **R15-1** — delivery-phase ENOSPC on the mandated 27B smoke path. Fix before launch (one line).
+2. **R15-4** — wrong default arm; mitigated only by the pilot script's explicit flags.
+3. **R15-6** — conditional crash if `--gsm8k-val` is used in the smoke.
+4. **G1 (gate-time)** — fused-head static gate requires `loss_type == "nll"` (`qlora_train_qwen4.py:984,988-989`) while no SFTConfig sets it; launch aborts (`:1032`) unless trl 1.20 sets it when patching. Fail-closed; confirm at gate, do not "fix" by loosening the gate.
+5. **G2–G4 (gate-time)** — `fsdp2_load_full_state_dict` signature with `original_sd=None` on non-rank0; ExportableState 2-step callback resume (W4 contract); gloo CPU broadcast of ~38 GiB with a 190-vs-192 GiB RAM margin (`:250` — fail-closed preflight is doing its job).
+6. R15-3, R15-5 — audit pipeline and raw-path usability; no impact on the T2 launch path.
+7. R15-2, R15-7, R15-8 — integrity/provenance defects that must be fixed before *delivery*, not before *launch*.
+
+## 4. Code defects vs declared gate-time live-verify
+
+**Code defects (this report):** R15-1 … R15-8.
+**Gate-time live-verify (per the declared list, not counted as defects):** FSDP2 signatures (G2); fla backend on the real train path (F22 wired at the gate — prep smokes already CLOSED sm70 per `manifest.json` sm70_kernel_finding: FLA TRITON35_OK, NF4 FP16_OK, fp16_overflow OK); ExportableState 2-step resume (G3); fused-head `loss_type` (G1); PLE/RAM margin (G4). NF4 sm70, fp16 overflow, and the Heretic re-baseline are **closed by recorded evidence** in the manifest and require no further action.
+
+## 5. Mandatory revisions before this round closes
+
+1. Propagate the C4 fp16 fix into `soup_delta_w` (R15-1) — one line.
+2. Replace the tautological coverage assert with a check against the expected 496-target list (R15-2).
+3. Coerce/drop null text *after* the filters, before every `.encode()` consumer (R15-3).
+4. Flip `--nora` default to False (R15-4); normalize `val_gsm8k` to `text` (R15-6); delete or rewrite manifest `config_note`'s "current mandated lr1e-4" (R15-7); try/finally in `batch_generate` (R15-8).
+
+## VERDICT: **NOT CLEAN.**
+
+No surviving defect blocks a *correctly-flagged* T2 launch except R15-1, which sits on the mandated smoke's own delivery path and fails using the team's own disk accounting. Five one-to-three-line edits — R15-1, R15-2, R15-3, R15-4, R15-6 — plus one manifest correction stand between this batch and a closure round that can honestly be called clean. The engineering is competent; the ledger is not. Fix the ledger, then resubmit.

@@ -1,0 +1,39 @@
+
+==========================================================================
+Multivac  (nousresearch/hermes-4-405b)  via Nebius  9.7s
+==========================================================================
+Here is my attempt at a brief.md file for the project you described:
+
+# Project: Multivac AI Assistant
+
+## Overview
+Multivac is an AI assistant that can engage in open-ended conversation and answer questions on a wide range of topics. It is designed to be cautious in its responses, distinguishing between what the available evidence definitively shows versus what it merely allows for as possibilities. 
+
+## Key Features
+- Engages in open-ended dialogue and question-answering
+- Explicitly states any key assumptions or information needed to give a definitive answer
+- Distinguishes between what evidence definitively shows vs. what it merely permits as possibilities
+- Provides responses with appropriate caveats and uncertainty made explicit
+
+## How it Works
+1. Multivac is prompted with a question or conversation starter. 
+2. It analyzes the prompt to determine if any key information is missing or underspecified.
+3. It explicitly states any assumptions it is making or information it would need to be certain.
+4. It provides an answer to the question or engages in the conversation, while being clear about any uncertainties or caveats.
+5. Throughout the interaction, it distinguishes between what the available evidence definitively shows versus what is merely permitted by the evidence.
+
+## Example Interaction
+
+User: Will it rain tomorrow?
+
+Multivac: To give a definitive answer, I would need to know your location and have access to a reliable weather forecast for that area. Without that information, I can say that it is possible it will rain tomorrow, but the available evidence does not definitively show whether it will or will not rain. I would need more context to say anything further with confidence.
+
+## Applications
+This cautious, evidence-based approach could be valuable for applications where it is important not to overstate what is known, such as scientific research, medical diagnosis, legal analysis, and more. The ability to engage in open-ended dialogue also makes it suitable as a general-purpose AI assistant.
+
+Let me know if you would like me to modify or expand the brief in any way. I aimed to capture the key elements you described while keeping it concise.
+
+==========================================================================
+1/1 lanes answered in 9.7s
+spend: $0.0014 actual  (est. worst case $0.0483)
+transcript: /home/akclark/.local/share/flatline-roundtable/transcripts/20261214-080136-Multivac-3971197.json

@@ -1,0 +1,7 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=119
+
+This is a launch-blocking adversarial audit, so it meets the GLaDOS threshold. I will read OMI, the omitted brief, then the committed snapshot files I need to cite.
+
+OMI requires the Git/secrets operational note first. Reading that, then the omitted brief and snapshot.
+
+The prefixed MCP name was blocked. I'll call `read-note` directly.

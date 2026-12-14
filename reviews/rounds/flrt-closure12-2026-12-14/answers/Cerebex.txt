@@ -1,0 +1,102 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1328
+
+# FLRT CLOSURE ROUND 12 — AUDIT REPORT (committed tree @6f8d9de, snapshot `/tmp/v3-closure12-snapshot`)
+
+**Overall Grade: C+ — *Substantial Repair, Evidentiary Negligence.*** Fourteen of the claimed fixes are genuinely present at the cited lines, and the mechanical work is real. Then the batch "adds" a gate exercise to both trainers that references an attribute the rest of its own codebase never uses, claims "Unit-tested … gate-gap PASS" while the repo contains **zero test files**, and the centerpiece masters-persistence machinery is wired to an `isinstance` check that cannot pass in the very context it runs in. You repaired the house and then bragged about an inspection that never happened.
+
+Working-tree note before anything else: the premise "committed tree @6f8d9de" is already false. `git status` shows `eval/manifest.json` modified — the `rank_deviation` block (manifest.json:742) is **uncommitted** (`git diff` confirms +11 lines). If you're auditing a commit, commit it.
+
+---
+
+## PART 1 — CLAIMED-FIX VERIFICATION (line-verified)
+
+| # | Claimed fix | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:300` `apply_full_ft_mask`; :324 "upcast ONLY trainable modules… frozen base stays bf16"; :352 exact-count assert vs `FULL_FT_TRAINABLE_EXPECTED` (:1048); :361 recurrent-state frozen assert |
+| 2 | rank0-only load (NEON b) + A1 meta parity | **FIXED** | :1954 `if use_fsdp and multi and RANK != 0:` → meta `from_config`; :1969 rank0 `from_pretrained`; :1958–1966 A1 sets `_attn_implementation` + dtype on both paths |
+| 3 | uniform val carve (NEON c) | **FIXED** | :2067–2070 shuffle→head carve **before** `weighted_sample`; V11 val⊆train hard abort :2108–2112 |
+| 4 | D10 gates in 27B trainer (ND-6) | **FIXED** | `code/lora_train_27b_v100.py:240–241` shared-module import; :293 merge gate; :303–306 holdout (abort_on_zero honored); :309 pre-cutoff hard abort; :315–316 weighted sample; :350 selection-hash gate; :408–411 decontam index + frozen-suite callback |
+| 5 | prune non-empty guard (F5) | **FIXED** | :1084–1086 raise *before* writing/deleting; A4 standard `model.safetensors`+index added (batch-14 diff, :1088–1095); keep-list extended :1099–1101 |
+| 6 | dead flags wired (NEON d) | **FIXED** | `code/sagemaker_entry_qwen4.py:163–171` (incl. `--resume` at :170–171), :174–188 (`merge_done_marker`, `no_pre_cutoff`, `allow_train_guard`, hash, tokens/step) |
+| 7 | pre-cutoff hard abort (NEW-3/S2/R8) | **FIXED** | qlora:2041–2044; 27B:309; `scripts/v3_subset.py:27–32` R8. Default file `eval/pre_cutoff_window_ids.json` is present and valid (814,045 bytes, single-line JSON array — `wc -l`=0 is a newline artifact, not emptiness; I checked before embarrassing myself) |
+| 8 | ZeRO-3 purge | **FIXED** | `grep -i "zero3\|deepspeed\|ZeRO"` across all three code files: only the B2 docstring mention (qlora:934) and "matched ZERO modules" error strings survive. No ZeRO-3 config remains |
+| 9 | router single-attach (NEW-6) | **FIXED** | :1240–1247 Experts-only attach, router not hooked; F14 per-eval window reset :1257 |
+| 10 | decontaminated frozen-suite scoring (F3-deep) | **FIXED** (wired) | `_decontam_suite` :1539; U6/U8 sha/missing fail-closed :1556; Y5 index-required abort :1574; invoked at every save :1625; V6/U4 cutoff gating; W6 manifest-absent fail-closed |
+| 11 | entry forwarding incl `--resume` | **FIXED** | entry:163–171, 174–188 |
+| 12 | manifest regen + null handling | **PARTIAL** | `audit_v2` exists (manifest:550), `null_expected_counts` :474, `scoring_null_handling`. But see D6 — four internal contradictions and an uncommitted block |
+| 13 | cooldown continuation (NEON #1/Y3) | **FIXED** | :2481–2502 resume-best + `_cooldown_mode`; rank-safe fresh scheduler :1451–1461 (no FS rename); phase tagging :2504–2518; soup-before-cleanup ordering :2534 |
+| 14 | DeltaW soups (NEON #2/R7) | **FIXED** | `soup_delta_w` :392; R7 `(alpha/r)*B@A` :445; alpha read from `adapter_config.json`; full_ft linear branch; 27B W7 prefix strip :506 |
+| 15 | 27B sm70 PagedAdamW8bit → AdamW8bit | **FIXED** | 27B:139–147 (`bnb.optim.AdamW8bit`, non-paged, "sm70 paging fix") |
+| 16 | A2 inner-momentum collective gather/restore | **FIXED AS WRITTEN, DEAD AT RUNTIME** — see D2 | :1140–1150 gather; :1188–1205 reshard restore — both behind a gate that can't pass |
+
+---
+
+## PART 2 — DEFECTS (8, ranked; D1 is batch-14-introduced)
+
+**D1 — Batch-14 gate-gap uses `trainer.scheduler`, which the rest of the file calls `trainer.lr_scheduler`.**
+`qlora_train_qwen4.py:2376` and `lora_train_27b_v100.py:433` call `trainer.scheduler.step()`. The same files exclusively use `trainer.lr_scheduler` everywhere else (qlora:1459–1461, 2499; 27B:479), and the transformers `Trainer` scheduler attribute the codebase's own overrides depend on is `lr_scheduler`. The batch-14 commit claims "Unit-tested … + gate-gap PASS," yet the file inventory contains **no tests directory and no test artifact of any kind**. Failure scenario: `--setup-only`/`--time-step` raises `AttributeError` at the gate — the gate added specifically to catch optimizer-path crashes cannot itself run, on both trainers. This is the new code, added after the batch-13 pilot, so it has never executed.
+
+**D2 — fp32-masters/inner-momentum persistence and restore are dead at runtime (claimed fix Y4/Z1/Z3/A2 is NOT effective).**
+`MastersSaveCallback.on_save` gates on `isinstance(opt, Fp32MasterOptimizer)` (qlora:1131) where `opt = self.trainer.optimizer`. During `trainer.train()`, the Trainer runs its optimizer through `accelerator.prepare`, so `trainer.optimizer` is accelerate's wrapper, not `Fp32MasterOptimizer` → `on_save` returns at :1131–1132 → `masters.pt`/`inner_state.pt` are **never written** (the keep-list at :1099–1101 dutifully preserves files that are never created). Symmetrically, `restore_masters` gates on the same `isinstance` (:1166) and is called from `_load_from_checkpoint` (:1463) — a point in the resume flow where the optimizer is either `None` (pre-creation) or wrapped → always `False`. Failure scenario: interrupt a full-FT run, resume — masters silently rebuilt from shards, AdamW momentum **silently lost** (the warn path at :1205–1213 even prints), directly contradicting decision B ("full optimizer/scheduler resume") and the A2 claim. Verify condition: print `type(trainer.optimizer)` at first `on_save`; if unwrapped in 5.27.1, I retract.
+
+**D3 — Frozen-suite generation is unbatched, and Y2 fail-closed converts the resulting OOM into a paid-run abort.**
+`eval/eval_runtime.py:114–130`: `batch_generate` encodes the **entire** component list in one `tok(prompts, …)` call; `score_exact_components` (:140–205) passes whole components — 512 GSM8K items × `max_new_tokens=512` (:20), 307 cybermetric items, etc. — invoked mid-training on FSDP shards from `FrozenSuiteEvalCallback.on_save` (qlora:1632–1642), where any exception → `raise` (:1637–1642, Y2). Failure scenario: `--frozen-suite-dir --gsm8k-val` → CUDA OOM at step-100 save → the run dies on paid compute. Secondary: `on_train_end` (qlora:1671–1675) generates all 500 novel items in one call at 1024 new tokens, fetches the API key via `subprocess.check_output(["pass", "show", "tencent/api-key"])` (:1674) inside a SageMaker container, and swallows failures (:1682–1683) — so the **primary generalization metric (novel_reasoning judged) can silently never exist**.
+
+**D4 — `fused_head_gate` can false-NO-GO the *default* path and abort everything, including `--setup-only`.**
+Called unconditionally post-construction (qlora:2334) and again at :2358; F10 aborts on all paths. `static_ok` demands `checks["loss_type"] == "nll"` (:961, :966) — `SFTConfig` constructed in this file never sets `loss_type`, so if transformers/trl leave it `None`, static_ok is False → RuntimeError at startup, every run, every mode. The B1–B7 checks were derived for the single-card PeftModel path ("GO/NO-GO for 1xA100", :930); whether trl patches `co_name == "_fused_forward"` on the **full_ft, non-peft, FSDP2-wrapped** model is not in evidence anywhere in this snapshot. Codex's "source-verified vs trl 1.20.0" is an assertion, not a citation.
+
+**D5 — `scripts/pluto-pilot.sh` contradicts the recorded rank deviation.**
+Manifest `rank_deviation` (:742–752): actual r32/seq768/tokens 6912 because non-paged AdamW8bit OOMs at r64/seq1024 (29.44 GiB). The pilot script's COMMON line (`scripts/pluto-pilot.sh:52`) still pins `--seq-len 1024 --batch-size 1 --grad-accum 3` with **no `--lora-r 32`** — the next paired NoRA/vanilla arms will re-enter the exact configuration the manifest says OOMs, unless an operator hand-edits.
+
+**D6 — Manifest self-contradictions (the "regen" claim is only partly true).**
+:468 `gate_list` still says "host-RAM>=76.3GiB" vs code `RAM_PREFLIGHT_GIB = 113.0` (qlora:149); :472 `selection_gate.audit_v2` says "PENDING" while :550 contains the completed `audit_v2`; :318 claim_hierarchy cites v1 counts "182 clean + 18" vs `audit_v2` post kept=180/quarantined=20 (and "195+3" vs 193/5); :508 `current_pin: "triton==3.4.0 (pending update)"` inside the same object whose :515 `pin_updated` says 3.5.0 (which `code/requirements-qwen4.txt` does carry). Plus the uncommitted `rank_deviation` block. A manifest is a **record**; yours currently testifies against itself.
+
+**D7 — `flash-attn` is unpinned in the "frozen" freeze.**
+`code/requirements-qwen4.txt` (`flash-attn`, bare, with a TODO admitting no prebuilt wheel is pinned); the SageMaker entry installs the freeze at job start. A registry-side flash-attn release changes the training env between runs, silently. A freeze with an unpinned 30-minute source build is not a freeze; it is a wish.
+
+**D8 — 27B `--gsm8k-val` is wired raw into `eval_dataset` without the V7 normalization the 35B applies.**
+`lora_train_27b_v100.py:372` loads the JSONL straight into `eval_dataset`; the 35B path normalizes `question→text` before eval (qlora:1519–1523 in `FrozenSuiteEvalCallback.__init__`). If the gsm8k file lacks a `text` column, SFTTrainer's dataset prep errors at eval — a schema-conditional crash, and inconsistent handling between the two trainers you claim share D10 discipline.
+
+---
+
+## PART 3 — REMAINING LAUNCH BLOCKERS (ranked)
+
+1. **D4** (conditional-but-total: aborts all 35B runs incl. gates if `loss_type`/fused-patch assumptions are wrong)
+2. **D1** (both trainers' gates crash; cheap to hit, trivial to fix — one attribute name)
+3. **D2** (silent resume-fidelity loss; not a startup blocker but a correctness/claim blocker)
+4. **D3** (frozen-suite OOM abort / silently missing primary eval metric)
+5. **D5** (27B arm re-runs a recorded-OOM configuration)
+6. **D7** (non-reproducible SageMaker env)
+7. **D6 / uncommitted manifest** (documentation integrity)
+8. **D8** (conditional flag path)
+
+**Round verdict: NOT CLEAN.** A round closes CLEAN only when no surviving code defect blocks launch; D1/D4 sit directly on the launch path, and D2/D3 sit on the claims path.
+
+## PART 4 — CODE DEFECTS vs DECLARED GATE-TIME LIVE-VERIFY
+
+**Code defects (this report):** D1–D8 above.
+
+**Declared live-verify items (not counted against the code):** FSDP2 `fsdp2_load_full_state_dict` signature/PLE-device caveat (qlora TODO at the broadcast block, ~:2270); fla backend attribute vs fla 0.6.0; ExportableState 2-step resume (which now also subsumes the D2 optimizer-ordering question); NF4 sm70 (smoke CLOSED per manifest:530–535); fp16 overflow smoke (PASS per manifest); Heretic N10 re-baseline (recorded; seq-256 caveat noted at manifest).
+
+**Newly identified harness questions that must join that list:** `Trainer.scheduler` attribute existence in 5.27.1 (D1); accelerate optimizer wrapping at `on_save` (D2); `SFTConfig.loss_type` default + `_fused_forward` patching on a non-peft FSDP2 model (D4). One `python -c` each. That you shipped three unverified library-behavior assumptions in a batch *titled* "gate-gap" is a special kind of irony.
+
+**Cleared by evidence, for the record:** `EarlyStopOnceCallback`/`EarlyStopOnGeneral` constructed without a `trainer` positional is *not* a defect — the 27B pilot registered these callbacks before its `--time-step` return (27B:355–360 precede :412) and passed (manifest `pilot_time_step`), so 5.27.1 accepts the construction. I checked before accusing.
+
+## CITATION AUDIT (claims without artifacts)
+
+1. Commit 6f8d9de: *"Unit-tested A1/A2/A4/A5 + gate-gap PASS"* — **no test files exist in the snapshot** (full inventory run). An unverifiable claim presented as verification.
+2. `fused_head_gate` docstring B1–B7 *"source-verified vs trl 1.20.0"* — no vendored trl source, no test, no diff reference.
+3. `manifest.pilot_time_step` "PASS" numbers (micro 6.194s, 496 tok/s, 26.74 GiB) — no run log committed; `results/` contains only pre-v3 benchmarks.
+4. `sm70_kernel_finding.results` (TRITON35_OK / NF4 FP16_OK / fp16 smoke loss=2.6929) — narrative only, no smoke logs committed.
+5. Manifest `:29`/`:10` pin citations — roughly correct (triton==3.5.0 confirmed in `code/requirements-qwen4.txt` and `scripts/v3-prep.sh:10`), so this one survives. Cherish it; it's the only claim with an artifact I could check.
+
+## MANDATORY REVISIONS BEFORE RESUBMISSION
+
+1. Rename to `trainer.lr_scheduler` (both :2376 and :433) **or** produce a committed one-liner proving the alias exists in 5.27.1.
+2. Fix D2 properly: read the optimizer from `on_save(**kwargs["optimizer"])` or unwrap `getattr(opt, "optimizer", opt)` before the isinstance; same in `restore_masters`; add an assert that `masters.pt` exists after the first save.
+3. Batch `batch_generate` (chunk 8–16 prompts), move the `pass` fetch behind an env var with a loud failure, and make a missing novel-judged metric a logged `None` + manifest flag, never silence.
+4. Explicitly set `loss_type="nll"` in `SFTConfig` (or gate on it being settable), and live-verify `_fused_forward` patching on the full_ft path **at the gate before** the F10 abort, not as a startup precondition.
+5. Commit `rank_deviation`; fix `pluto-pilot.sh:52` to r32/seq768 or record why the deviation is not encoded.
+6. Regenerate the four stale manifest fields (:468, :472, :318, :508) or annotate them as historical v1 records.
+7. Pin `flash-attn` (wheel URL + hash) or pre-build into the image.
+8. Apply V7 `text` normalization to the 27B `val_gsm8k` eval slice, and commit the unit tests the commit message advertises. Tests that live only in prose are rumors.

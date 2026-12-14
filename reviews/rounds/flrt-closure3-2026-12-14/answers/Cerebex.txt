@@ -1,0 +1,60 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1483
+
+# FLRT CLOSURE ROUND 3 — AUDIT OF COMMITTED TREE @ff35854
+
+**Overall Grade: F — "All code-fixable items fixed" is a false statement of material fact.**
+I audited the **committed tree**, not your briefing. That distinction matters, because the brief's opening claim — "FILES VERBATIM (no elisions)" — is itself false: the committed `code/qlora_train_qwen4.py` is **2166 lines**, and the paste you circulated does not match its line map. A team that cannot even reproduce its own file dump accurately has no business asserting "ALL code-fixable items fixed." Worse: one fix (NEON Reviewer Bug #3) **exists, fully written, in `NEON-UPDATED-FILES/code/qlora_train_qwen4.py:955-958` — and was dropped from the committed batch.** You had the correct code in your working tree and committed around it.
+
+---
+
+## 1. Claimed fixes: verified verdicts (committed tree only)
+
+| Claimed fix | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:298` (`p.data = p.data.float()` for targeted modules only); expected-constant assert `:323-333` |
+| rank0-only load (NEON b) | **FIXED — but fatally regressed** | `:1569-1575` rank0-only `from_pretrained`; introduces NEW-1 and NEW-2 below |
+| Uniform val carve | **FIXED** | `:1649-1650`; `lora_train_27b_v100.py:235-236`; `v3_subset.py` reservoir |
+| D10 gates in 27B trainer (ND-6) | **PARTIAL** | Wired (`lora_train_27b_v100.py:248-249, 257`) but guard is dead (NEW-4) and replay silently skippable (NEW-5) |
+| Prune non-empty guard (F5) | **GUARD FIXED; TRIGGER NOW CERTAIN** | `:1011-1013` raises on empty `keep` — and NEW-3 guarantees it will |
+| Dead flags wired (entry forwarding) | **FIXED** | `sagemaker_entry_qwen4.py:153-163` (`--resume`, `--no-cooldown`, val/eval args) |
+| Pre-cutoff hard abort (NEW-3) | **FIXED in trainers; NOT in data tooling** | both trainers abort on missing file; `scripts/v3_subset.py:23` silently substitutes `set()` |
+| **ZeRO-3 purge** | **NO CODE ARTIFACT EXISTS** | grep across the tree: "ZeRO" appears only in prose (`docs/…:50`, 27B header `:12`). There is no ZeRO-3 code to purge. This claimed fix is fiction |
+| Router single-attach (NEW-6) | **FIXED** | `:1062` hooks only `Qwen4MoeTextExperts` |
+| Decontaminated frozen-suite scoring (F3n) | **PARTIAL** | `_decontam_suite` `:1235+` is correct in principle, but components in subdirectories never load (NEW-6) |
+| Cooldown continuation (NEON #1) | **FIXED in 35B only** | `:1963-1988`; **absent** from the 27B file |
+| DeltaW soups (NEON #2) | **MATH FIXED; SELECTION LEAKY** | `:371-379` (`dw = B @ A`) correct; but `:1984-1987` takes last-3-by-step-number, which after a 120-step cooldown includes **stable-phase** checkpoints — precisely the contamination NEON #2 forbids |
+
+## 2. NEW defects introduced by this batch (8)
+
+**NEW-1 — Non-rank0 startup crash on the multi-rank FSDP2 path.** `code/qlora_train_qwen4.py:413` (`m.to("cpu")` inside `apply_ple_cpu_hook`) is executed by *every* rank (`:1584-1585`), but ranks ≥1 hold a **meta** model (`:1569-1575`). PyTorch refuses meta→real-device copies (`Cannot copy out of meta tensor`) — a three-line repro, if you doubt me. Failure scenario: `torchrun --nproc_per_node=4` on g6e.12xlarge → ranks 1-3 raise RuntimeError at startup → job dies before step 0. The "rank0-only load" fix manufactured this.
+
+**NEW-2 — 38 GiB PLE broadcast onto the GPU.** `:1819-1824`: `torch.distributed.broadcast_object_list(ple_list, src=0)` with no `device="cpu"`. `broadcast_object_list` serializes members **onto the current device** (CUDA here) — rank0 must materialize the 38 GiB `ple_sd` on a 48 GB L40S that already holds ~27 GiB of shards → OOM. Each rank then materializes the pickled byte tensor on its own GPU. The rank0-only RAM preflight skip (`:218-229`, "meta-init, no weight load") budgets nothing for the ~38 GiB each non-rank0 host *does* need to receive this — its own justification is contradicted six hundred lines later.
+
+**NEW-3 — TrainableOnlySave filter regression (Bug #3 dropped).** `:1008` and `:1940` fullmatch `LORA_TARGETS` against state-dict FQNs with **no `_checkpoint_wrapped_module` strip**. The batch's own premise — `:505`, "state_dict FQNs (_checkpoint_wrapped_module.) match 1-to-1" — entails the prefix is present, so the filter matches **zero tensors** → F5 abort (`:1011-1013`) → full_ft multi-rank dies at the first save (step 100). The fix was already written at `NEON-UPDATED-FILES/code/qlora_train_qwen4.py:955-958` and `scripts/merge_full_ft.py:45-48` handles the prefix at delivery. Committed code: neither. That is not an oversight; that is a regression committed over a known fix.
+
+**NEW-4 — The 27B general guard, early stop, and best-model selection are all dead.** `lora_train_27b_v100.py:257` builds `eval_dataset={"val_all":…, "val_general_512":…}`; Trainer's recursive dict-eval prefixes metric keys, yielding `eval_val_general_512_loss` — the 35B file's own `CadenceCallback` uses exactly that form. The 27B `GeneralGuardCallback.KEY = "eval_general_512_loss"` (`:68`) never matches → returns early → `eval_general_512_ppl` (`:90`) is never injected → `EarlyStopOnGeneral` (`:101`) never fires → `metric_for_best_model="eval_general_512_ppl"` (`:276`) never resolves. Net: no early stop, no >2% forgetting stop, no best checkpoint — in the **pluto smoke you authorized to run first**. Bonus inconsistency: `:75-80` implements `state_dict`/`load_state_dict` while its 35B sibling's NEW-C comment declares plain `state_dict` **dead code** under the ExportableState contract — `best_general` will not survive resume.
+
+**NEW-5 — 27B has no cooldown and silently drops the replay guard.** No cooldown continuation exists in the 27B file (`:311` `trainer.train()` → `:313` save) despite its docstring promising "average top-3 cooldown checkpoints." And `:240-245` proceeds *silently* without replay when `--replay-corpus` is missing, while `--replay-fraction` defaults to 0.2 — the 35B trainer hard-aborts on the identical condition. The smoke therefore trains a mixture it never declared, non-comparable with 35B, exiting at peak LR.
+
+**NEW-6 — Frozen-suite loader silently drops the public OOD suite.** `:1221-1224`: `os.listdir` is non-recursive; `eval/manifest.json` places five components under `public_ood/` (CyberMetric, GSM8K, MATH, both MMLU, SecQA). None load. In-training suite eval scores only whatever sits flat in the dir, with no error — a silent partial evaluation masquerading as F3 compliance.
+
+**NEW-7 — v3_subset silently skips the pre-cutoff window and produces a hash no trainer can reproduce.** `scripts/v3_subset.py:23` substitutes an empty `set()` on a missing `--pre-cutoff-ids` file — the exact silent-skip NEW-3 was written to abolish, in the tool that generates the training selection. Separately, its uniform reservoir sampling carries no `SHELF_WEIGHTS_D1`, so its `selection_meta.json.selection_hash` cannot equal either trainer's weighted-sampler hash: bind audit_v2 to it and the SELECTION GATE hard-aborts, or worse, an audit cycle is burned on a selection no run will ever load.
+
+**NEW-8 — The committed fp16 smoke cannot produce the manifest's claimed result.** `scripts/v3-prep.sh:54,62` imports and loads `Qwen3_5ForConditionalGeneration`; `:67` targets `.*language_model\.layers\.\d+…`. Per `eval/manifest.json` `27b_base_arch`, the v3 base is **text-only `qwen3_5_text` with `model.layers.N`, NO `language_model` prefix**. Zero LoRA matches → peft raises → `set -euo pipefail` aborts prep. Yet the manifest records `FP16_27B_SMOKE_OK … AutoModelForCausalLM text-only`. Both statements cannot be true. Either the recorded result came from an uncommitted script version (provenance violation) or the architecture claim is wrong — and the fp16-overflow "closure" is thereby unprovenanced.
+
+## 3. Launch blockers, ranked
+
+1. **NEW-8** — blocks prep itself; no smoke can start from the committed script.
+2. **NEW-4** — the first authorized run (pluto 27B smoke) executes with inert early stop/guard/best-model; "closes clean" is meaningless over a run whose safety rail is decorative.
+3. **NEW-1 + NEW-2** — 35B multi-rank path dead at startup (rank crash; GPU OOM broadcast).
+4. **NEW-3** — full_ft multi-rank dies at step 100; breaks resume fidelity too.
+5. **NEW-5** — smoke result not the declared mixture; peak-LR delivery.
+6. **NEW-7** — audit_v2 binding chain broken.
+7. **NEW-6** — silent under-evaluation of the frozen suite.
+8. **"ZeRO-3 purge"** — no blocker, but an unverifiable line item in a fix ledger is itself a defect of process.
+
+## 4. Code defects vs. declared gate-time live-verify
+
+Legitimately deferred (NOT counted as code defects): `fsdp2_load_full_state_dict` signature + PLE device; fla backend attribute; ExportableState two-step resume mechanics; fused-head gate B1-B7 on the full_ft path; peft `create_loraplus_optimizer(lr=…)` kwarg compatibility (unverifiable in-snapshot; pluto catches it in seconds); NoRA stability pilot; Heretic re-baseline (N10); PLE descendant-hook survival. One item migrates from "live-verify" to defect: NF4/fp16-overflow smokes are declared **CLOSED** in the manifest, but NEW-8 shows the committed smoke cannot reproduce that closure — the closure is unprovenanced until prep re-runs green.
+
+**Verdict: the round does NOT close clean.** Eight new defects, of which at least four block the launch your own manifest authorizes. Resubmit after: restoring the Bug #3 strip, adding `device="cpu"` and CPU-side staging to the PLE broadcast, gating the PLE hook on non-meta parameters, fixing the 27B metric key to `eval_val_general_512_loss`, porting cooldown + replay-abort + soup to the 27B file, recursing the suite loader, hard-aborting v3_subset on missing pre-cutoff IDs, and correcting the fp16 smoke to `AutoModelForCausalLM` with a prefix-optional regex. And the next time someone writes "FILES VERBATIM," I will diff it before reading it — as I should have been able to trust this time.

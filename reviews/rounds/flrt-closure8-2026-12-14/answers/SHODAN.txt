@@ -1,0 +1,43 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=584
+
+**Verdict: NOT CLEAN.** The W1–W7 batch fixes several real things, but five surviving code defects block a clean launch — one on the imminent 27B pluto run, the rest on the 35B full-FT path and its D10 eval gate. I also consulted the pinned library source on the host (`/tmp/tf527full/transformers` 5.27.1, `/tmp/accel/accelerate` 1.16.0) because the key findings turn on Trainer/accelerate call order; nothing was modified.
+
+**Claimed fixes**
+- fp32-trainable-only upcast: FIXED — only trainable modules are upcast in `apply_full_ft_mask` (`code/qlora_train_qwen4.py:320`), constant assert at `code/qlora_train_qwen4.py:1041`.
+- Rank0-only load: FIXED — non-rank0 meta-init path at `code/qlora_train_qwen4.py:1838-1844`.
+- Uniform val carve: FIXED — `code/qlora_train_qwen4.py:1944-1946`, `code/lora_train_27b_v100.py:316-321`.
+- D10 gates in 27B trainer: PARTIAL — merge/holdout/pre-cutoff/hash/general guard present (`code/lora_train_27b_v100.py:298-315,339,344-357`), but replay is concatenated raw: no dedup, no holdout/pre-cutoff filter (`code/lora_train_27b_v100.py:322-329`).
+- Prune non-empty guard: FIXED — `code/qlora_train_qwen4.py:1074-1079`.
+- Dead flags wired: FIXED — entry forwards resume/cooldown/target-tokens/packing/ple/no-fsdp/fsdp-cls/target-params (`code/sagemaker_entry_qwen4.py:171-201`); only `--time-warmup/--time-reps` unforwarded.
+- Pre-cutoff hard abort: FIXED — NEW-3 in both trainers and `scripts/v3_subset.py` R8.
+- ZeRO-3 purge: no deepspeed/zero refs remain in `code/*.py`; unverifiable without a diff.
+- Router single-attach: FIXED — Experts only (`code/qlora_train_qwen4.py:1130`).
+- Entry forwarding incl `--resume`: FIXED — `code/sagemaker_entry_qwen4.py:171-172`.
+- Decontaminated frozen-suite scoring: NOT FIXED — see defect 3.
+- Manifest regen + null handling: PARTIAL — null skip works (`eval/eval_runtime.py:92-101`), but the manifest is stale/inconsistent (see defect 8).
+- Cooldown continuation: NOT FIXED — see defect 1.
+- DeltaW soups: FIXED — scaling/averaging in `soup_delta_w`, 27B prefix strip, and `scripts/merge_lora_27b.py` key contract (`name + "weight"`) all check out.
+
+**New / surviving defects**
+1. Cooldown's scheduler-hide disables the whole optimizer+scheduler load. `WSDTrainer._load_optimizer_and_scheduler` renames `scheduler.pt` before calling super (`code/qlora_train_qwen4.py:1335-1355`; 27B `:151-167`), but transformers only loads optimizer+scheduler when `os.path.isfile(SCHEDULER_NAME)` (`/tmp/tf527full/transformers/trainer.py:3982-3986`). Failure: resume-from-best restores weights but keeps the early-stop optimizer state/momentum; the comment "optimizer momentum still loads" is false. (New in W2.)
+2. FSDP2 checkpoints never persist the fp32 masters. Trainer saves via `save_fsdp_optimizer` (`trainer.py:3611-3619`), which uses `get_optimizer_state_dict` (`/tmp/accel/accelerate/utils/fsdp_utils.py:337-339`) — it reads `optimizer.state`/`param_groups`, not the custom `state_dict`, and the outer optimizer's `state` is empty (real state lives in `self.inner`; `code/qlora_train_qwen4.py:1241-1295`). Worse, the optimizer is created *before* checkpoint load (`trainer.py:1776,1852`), so masters are cloned from base weights. Failure: `--resume` and full-FT cooldown overwrite best-checkpoint shards with base/early-stop values on step 1.
+3. Frozen-suite scoring is non-functional on the shipped suite and fails silently. MMLU gold answers are ints (`eval/public_ood/mmlu_computer_security.jsonl` first record `answer=2`), and `parse_mcq_letter` does `text.strip()` (`eval/eval_runtime.py:40-41`) → `AttributeError` in `exact_match` (`:87-88`). SecQA gold is `""` for all 100 items → permanent 0. MCQ prompts pass only `text`, never `choices` or a letter instruction (`eval/eval_runtime.py:146`). The callback's broad `except` discards all results (`code/qlora_train_qwen4.py:1525-1531`), so no suite metric and no GSM8K hard-stop ever fire.
+4. F3 fallback crashes under packing. `_decontam_suite` indexes `trainer.train_dataset["text"]` (`code/qlora_train_qwen4.py:1467`), but TRL's `pack_dataset` returns only `input_ids/attention_mask/seq_lengths`. The call sits before the try (`:1518`), so `--frozen-suite-dir` without `--frozen-eval` (train_index None) raises KeyError and aborts training at the first save.
+5. The launch pilot defeats V1. `GENERAL_VAL` and `REPLAY_TEXTS` both default to `v3_replay_general.jsonl` (`scripts/pluto-pilot.sh:13,28`), i.e. the guard is the trained replay source, and neither trainer asserts `general_512 ∩ train = ∅` (only V11 checks val vs train, `code/lora_train_27b_v100.py:334-338`). The 27B early-stop/forgetting signal would measure trained text.
+6. 27B replay path leaks by omission: no sha1 dedup vs train/val and no holdout/pre-cutoff filtering on replay (`code/lora_train_27b_v100.py:322-329`), unlike the 35B R11/F11 logic. Only the T2 audited path hides this.
+7. `load_frozen_eval`'s cutoff gate never fires for the real schema: it gates only `suite in ("time_holdout","time-holdout","temporal")`, while the shipped items carry `time_holdout_post`/`time_holdout_pre` (verified in the JSONL). Dead gate if that path is used.
+8. Manifest is not fully regenerated: `gate_list` still says host-RAM ≥76.3 GiB (`eval/manifest.json:468`) vs code 113+40 GiB (`code/qlora_train_qwen4.py:149-153`); `time_holdout_pre` "scoreable 180" ignores the 2 hard-drops (max 178); `scoring_routing` still claims name-prefix routing while code uses manifest kinds (V2).
+
+**Launch blockers (ranked)**
+1. 27B (imminent): pilot general-guard contamination + missing overlap assert (defect 5). Invalid early-stop/forgetting signal on the only run about to launch.
+2. All cooldown runs: optimizer state not restored (defect 1). 27B cooldown anneals from mismatched momentum; full-FT resumes from wrong weights.
+3. 35B full-FT: masters/optimizer never checkpointed and built pre-load (defect 2). Blocks `--resume` and cooldown-from-best correctness.
+4. 35B D10 gate: F3 scoring dead (defect 3). No GSM8K guard, no suite scores; the claimed eval gate does not exist at runtime.
+5. 35B conditional hard abort: F3 packing KeyError (defect 4) whenever `--frozen-suite-dir` is set without `--frozen-eval`.
+Non-blocking: 6 (non-T2 27B only), 7, 8.
+
+**Code defects vs gate-time live-verify**
+- Code defects (must fix): 1, 2, 3, 4, 5; plus 6 for the non-T2 27B path.
+- Declared live-verify, correctly left at gate: `fsdp2_load_full_state_dict` signature (I confirmed it matches accelerate 1.16 at `fsdp_utils.py:584`), gloo subgroup + 38 GB object broadcast, PLE-hook survival after broadcast, fused-head static+dry gate (SFTConfig `loss_type` default `nll`, liger default False, `activation_checkpointing` exists in 5.27.1 — static side should pass), `ExportableState` restore contract (matches `trainer.py:4084-4100`), T7 shard-dtype evidence, fla hub-kernel attribute, NF4/fla sm70 (manifest says closed; PagedAdamW8bit sm70 is still untested), fp16 overflow (recorded PASS), Heretic re-baseline N10, and frozen-suite `generate()` under FSDP2 DTensors.
+
+Note: OMI MCP `recall-note` calls were cancelled by the exec-mode approval gate; I proceeded from the capsules plus the guard-provided excerpts (Wsp Qwen27b history is the completed v2 experiment, not an override of this review).

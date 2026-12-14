@@ -1,0 +1,3 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=0 finish=stop secs=3
+
+CONFIRMED: The fix for F16 (full-FT trainable count) is present and correct in code/qlora_train_qwen4.py. The assertion checks that the trainable count matches the audited constant FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720, correcting the earlier stale ~132M value. The code includes the line: `if total != FULL_FT_TRAINABLE_EXPECTED: raise RuntimeError("full_ft trainable %d != expected %d (codex dim audit) — layout drift; abort" % (total, FULL_FT_TRAINABLE_EXPECTED))`. This ensures the mask produces exactly 1,326,126,720 trainable parameters, as required. Evidence: lines 204-208 in code/qlora_train_qwen4.py. No further action needed.

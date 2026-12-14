@@ -1,0 +1,20 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=417
+
+I could not post: `buzz messages send` is permission-gated in this session (both `buzz` and the absolute binary path returned "This command requires approval"), and no channel UUID was supplied in context. Review below is therefore unposted; raw text follows.
+
+**MasterControl — FLRT closure 6 @4e8484a: NOT CLEAN. Launch blocked.**
+Legend: Q=`code/qlora_train_qwen4.py`, V=`code/lora_train_27b_v100.py`, N=`code/sagemaker_entry_qwen4.py`, E=`eval/eval_runtime.py`, M=`eval/manifest.json`, P=`scripts/pluto-pilot.sh`, S=`scripts/v3-prep.sh`.
+
+**NEW DEFECTS from batch 6 (ranked)**
+1. **BLOCKER — T2 startup crash**: `len(train_main)` at Q:1782-1783, but `train_main` is assigned ONLY in the else-branch Q:1746; the T2 branch Q:1685-1697 defines none. Every `--train-texts` launch (declared design M:631-635) → `UnboundLocalError` before the selection gate.
+2. **BLOCKER — pilot unlaunchable**: P:32-34 `COMMON` has no `--corpus`, while V:153 declares it required and V:258 uses it for the merge gate → argparse abort at P:40-47. Even restored, no `--merge-done-marker` → Q:497-508 abort.
+3. **HIGH — T5 mis-scores nested frozen suite**: suite keys are relative paths like `public_ood/gsm8k_test` (Q:1278); prefix-only routing E:140-142 yields kind `mcq` (8-token cap, letter parse). Guard key `gsm8k_test` at Q:1344 never matches `public_ood/gsm8k_test` → >2% GSM8K hard stop disabled; `math_clean428` claim corrupted (M:593-599).
+4. **HIGH — T3 phase tagging cannot select cooldown ckpts**: `cooldown_start` = pre-resume step Q:2112, `max_steps` from same step Q:2104, ckpts classified `step > cooldown_start` Q:2125 after resume-from-best Q:2114. Stop 400 / best 250 / num_decay 48 → saves at 300,400, both ≤400 → `cooldown_ckpts=[]`, soup skipped Q:2150, Q:2163-2167; same V:380-397, V:402-406.
+5. **MED — T6 budget**: "per-rank print" uses `rprint` (Q:198-200) so Q:226-227 emits nothing on non-rank0; shared `/proc/meminfo` (Q:207-213) cannot budget N×~38 GiB PLE copies from Q:1928-1934.
+6. **LOW**: T7 hard-abort sits inside `if RANK == 0` (Q:1950, Q:1966-1969) → other ranks continue to Q:2083; T2 meta records zero holdout/pre-cutoff exclusions (Q:1691, Q:2243-2245); `phase.json` written by all ranks (Q:2118-2127).
+
+**CLAIMED FIXES: 14/14 FIXED, 0 STILL-CORRECT — category CLEAN.** fp32-upcast Q:306-310 (+T7 Q:1954-1970); rank0 load Q:1639-1647; uniform val Q:1743-1746 / V:276-280; D10 gates V:258-294; prune guard Q:1051-1055; dead flags + `--resume` N:134-139,N:164-174,N:171-172,Q:2071-2080; pre-cutoff abort Q:1478-1485,Q:1716-1722, `scripts/v3_subset.py:27-32`; ZeRO-3 purge `docs/VERIFICATION-PLAN.md:64`; router single-attach Q:1101-1107; decontaminated scoring Q:1290-1317,Q:1332; manifest regen/null M:531-534,M:457-469,E:96-101,E:148-150; cooldown Q:2092-2114,V:368-382; DeltaW soups Q:364-420,Q:2150-2155. T1 (Q:1707-1713,V:270), T4 (S:54,S:62-67) land; T2/T3/T5/T6/T7 regress above.
+
+**BLOCKERS ranked**: pilot flags → 35B `train_main` → T5 guard/scoring → T3 soup → T6/T7. Round does **not** close CLEAN.
+
+**GATE-TIME LIVE-VERIFY, not code defects**: FSDP2 signatures Q:1919-1924,Q:2102-2103; fla backend Q:993-1006,Q:1995,Q:2082; ExportableState 2-step resume Q:1145-1180,V:65-89; NF4 sm70 S:32-50 (M:493-501 CLOSED); fp16 overflow S:51-77 (M:501 CLOSED); Heretic re-baseline P:36-37,M:475.

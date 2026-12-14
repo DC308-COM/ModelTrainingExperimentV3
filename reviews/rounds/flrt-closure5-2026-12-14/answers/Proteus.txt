@@ -1,0 +1,70 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=296
+
+I've verified the committed tree directly (not just the abridged dump — `qlora_train_qwen4.py` is 2244 lines on disk vs ~900 shown). Findings below cite real line numbers.
+
+## Closure-5 verdict: **NOT clean.** The pluto 27B path (the actual compute pick) aborts before step 1.
+
+---
+
+## 1. Claimed fixes — verified against the committed tree
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `apply_full_ft_mask` upcasts per-param after freeze (`qlora_train_qwen4.py:294-300`); base load stays bf16 (`:1600`, `compute_dtype`) — no whole-model fp32. |
+| rank0-only load | **FIXED** | non-rank0 `from_config` under `init_empty_weights` (`:1620-1626`); rank0 loads + `fsdp2_load_full_state_dict` (`:1878-1881`). |
+| uniform val carve | **FIXED** | `ds.shuffle(seed)` → head for val, remainder → weighted_sample (`:1700-1703`); 27B same (`lora_train_27b_v100.py:265-269`). |
+| D10 gates in 27B | **PARTIAL — defect** | merge/holdout/pre-cutoff/hash all called (`:254-283`), but holdout gate is miscalibrated to pre-filtered input — see NEW-1. |
+| prune non-empty guard | **FIXED** | `if not keep: raise` before any delete (`:1043-1045`). |
+| dead flags wired | **FIXED** | `--pre-cutoff-ids` default+hard-abort (`:1461`,`1675-1677`); `--resume` (`:2013`); `--no-cooldown` (`:2032`). |
+| pre-cutoff hard abort | **FIXED** | `:1673-1677`; 27B `:260-262`; v3_subset R8 `v3_subset.py:28-32`. |
+| ZeRO-3 purge | **FIXED** | no `zero_optimization`/`sharding_strategy`/`deepspeed`; `FSDP_SYNC_MODULE_STATES` only in a comment (`:1594`); FSDP2 `fully_shard` path. |
+| router single-attach | **FIXED** | only `Qwen4MoeTextExperts` hooked, `TopKRouter` not (`:1091-1095`). |
+| decontaminated frozen-suite scoring | **FIXED (wiring)** | `_decontam_suite` sha-verifies vs manifest, rebuilds suite to kept-only (`:1280-1307`). |
+| entry forwarding incl `--resume` | **FIXED** | `--resume` (`sagemaker_entry:165`), `--no-cooldown` (`:167`), `--pre-cutoff-ids` (`:171`), `--audited-selection-hash` (`:174`). |
+| manifest regen + null handling | **FIXED** | audit_v2 + `null_expected_counts` present in `eval/manifest.json`; `field_recall` returns None on all-null, `score_exact_components` skips None (`eval_runtime.py` / `scoring.py`). |
+| cooldown continuation | **FIXED (mechanism)** | resumes best, resets horizon/warmup/`wsd_steps`, `S3` rebuilds scheduler (`:2044-2051`; 27B `:362-368`). |
+| DeltaW soup | **FIXED (math) / DEFECT (selection)** | `B@A` with `alpha/r` scaling, never A/B-avg (`:388-410`); but the checkpoint *set* is wrong — NEW-3. |
+
+---
+
+## 2. New / surviving defects this batch (evidenced)
+
+**NEW-1 — HOLDOUT gate hard-crashes the pluto pilot before any training.** `pluto-pilot.sh:8` sets `--corpus = v3_train.jsonl`, which `v3_subset.py:41-72` already filtered (HOLD `satellite`/`2600` removed). The trainer then re-applies `filter_holdout(..., abort_on_zero=True)` (`lora_train_27b_v100.py:259`), which raises when a shelf source is absent (`qlora_train_qwen4.py:643-650`). The pilot passes no `--holdout-shelves`, so the default shelves are required-present in a corpus that no longer contains them → `HOLDOUT ABORT` at `:259`, on the `--time-step` run too (the gate precedes the time-step branch at `:330`). The launch target cannot start.
+
+**NEW-2 — selection_hash gate is not reproducible by any trainer.** audit_v2 binds to a selection minted by `v3_subset.py` (reservoir-sampled main `:69`, reservoir+dedup replay `:79-87`). The trainers recompute over a *different function*: weighted-sample main (`qlora:1703` / 27B `:269`) and a differently-extracted replay. Worse, the three replay extractions disagree — v3_subset reservoir+dedup, 35B deduped-first (`:1726-1735`), 27B **first-N-no-dedup** (`:277`). At most one can equal the committed hash; `allow_missing` is False on the full run (`:282-283`), so `assert_selection_hash` aborts. Feed the full corpus to dodge NEW-1 and you hit NEW-2 instead.
+
+**NEW-3 — "cooldown soup" actually soups the peak-LR stable tail.** Both trainers pick `sorted(...)[-3:]` by step number over *all* checkpoints (`qlora:2055-2058`, 27B `:372-375`). Early-stop fires at step S with best B≪S; cooldown runs only `num_decay≈0.12·max` steps from B, so its checkpoints (≤B+num_decay) are *lower-numbered* than the stable tail (…, S). With `save_total_limit=6` pruning the old ones, the last-3 are stable-phase peak-LR checkpoints — exactly what NEON #1 said to exclude. No code records the cooldown step range (grep `_cooldown`: only the mode flag). Delivery artifact silently mixes in the un-annealed weights.
+
+**NEW-4 — fp16/NF4 overflow smoke validates the wrong model class.** `v3-prep.sh:54,62` loads `Qwen3_5ForConditionalGeneration` with a `.*language_model\.layers\.\d+\.` target (`:67`), but the trainer loads text-only `Qwen3_5ForCausalLM` via `AutoModelForCausalLM` (`lora_train_27b_v100.py:220`) with a prefix-optional regex (`:52-56`). The smoke's finite-loss/23.57 GiB result does not characterize the launch path; the regex in the smoke would match zero modules on the actual text-only base.
+
+**NEW-5 — `--val-corpus` override doesn't re-exclude from train.** val_ds is replaced after the train pool is carved (`qlora:1702,1705`; 27B `:267,280-281`); override rows are never removed from `train_pool`. Benign for pluto's disjoint `v3_val.jsonl`, but latent val leakage for any overlapping handoff corpus, plus ~2000 silently-dropped train rows.
+
+**NEW-6 — 27B replay is not deduped against train.** `lora_train_27b_v100.py:277` takes `range(n_rep)` of the replay with no sha1 dedup (R11 was added to the 35B at `:1719-1732` but not ported). The "no-duplicate selection" guarantee and the audit basis hold only for 35B.
+
+**NEW-7 — entry can't disable pre-cutoff exclusion.** `--no-pre-cutoff` is never forwarded; an empty `pre_cutoff_ids` hp falls through the `if hp.get(...)` test (`sagemaker_entry:171-173`), so the trainer uses its repo default and keeps excluding. Dead opt-out.
+
+**NEW-8 — dict-eval metric naming is the load-bearing assumption and is unverified.** `eval_val_general_512_loss` → injected `eval_general_512_ppl` = `metric_for_best_model` (`qlora:1144,1190,1854`; 27B `:70,103,313`), and EarlyStop dedupes on that key's presence (`:1127`). If TRL 1.20 emits a different dict-eval prefix (e.g. an index), `metric_for_best_model` never appears → `load_best_model_at_end` + general guard + early stop all silently no-op, and `best_model_checkpoint` is None → cooldown/`keep_name` logic misfires.
+
+---
+
+## 3. Ranked launch blockers (pluto 27B is the pick)
+
+1. **NEW-1** holdout abort — blocks even the 100-step pilot. Hard code defect.
+2. **NEW-2** selection-hash non-reproducibility — blocks the full run. Code/design defect.
+3. **NEW-8** dict-eval metric naming — unverified; high blast radius if wrong. Live-verify.
+4. **NEW-3** cooldown soup mis-selection — corrupts delivery; run still completes. Code defect.
+5. **NEW-4** overflow smoke on wrong class — the gate the launch relies on is measuring the wrong thing. Code defect.
+6. NEW-5/6/7 — correctness/consistency, not launch-gating on this specific data flow.
+
+---
+
+## 4. Code defects vs declared gate-time live-verify
+
+- **Live-verify (legitimate):** FSDP2 `fsdp2_load_full_state_dict` signature + post-broadcast PLE device (`qlora:1876-1881`); TRL dict-eval metric-name format (NEW-8, also a code risk); ExportableState 2-step resume; fla hub-kernel attribute vs 0.6.0 (`:983`).
+- **Code defects (not gate-time):** NEW-1, NEW-2, NEW-3, NEW-4, NEW-6, NEW-7 are logic/consistency bugs in committed code; they do not resolve by observing a live gate. NEW-5 is latent in code.
+
+**NF4 sm70, fp16 overflow, Heretic re-baseline** — these are *process* gates the manifest marks CLOSED/planned, but NEW-4 shows the overflow gate is validated on the wrong class, and the N10 Heretic re-baseline is a `TODO` with no code (`pluto-pilot.sh:33-34`) — so the "v2 non-apples-to-apples until re-baseline" caveat is not yet discharged.
+
+---
+
+**Conclusion:** the claimed fixes are substantially implemented and correctly wired in isolation, but the batch introduced/retained a fatal data-flow mismatch (NEW-1) and a self-inconsistent audit gate (NEW-2) on the exact path selected to launch, plus a mis-selected delivery soup (NEW-3). **Round 5 does not close clean** — a launch-blocking code defect survives.

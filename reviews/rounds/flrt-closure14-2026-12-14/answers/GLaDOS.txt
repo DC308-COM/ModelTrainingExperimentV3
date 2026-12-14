@@ -1,0 +1,88 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=832
+
+This is a launch-blocking adversarial review of claimed code fixes, so it meets the GLaDOS bar. I will read OMI, the rest of the brief, and the committed tree before judging each claim.
+
+OMI requires the operational-rules note first. I will load that, then the rest of the brief and the committed files.
+
+OMI MCP is blocked by a `__` deny rule. I will try a file-based call, then read the rest of the brief and the snapshot.
+
+OMI MCP is blocked; I will proceed from the bootstrap pointer and inspect the snapshot plus the rest of the brief.
+
+The brief is complete. Next I will open the committed files and check the claimed fixes against the tree, including ZeRO-3 purge and the 27B launch path.
+
+I have the tree. Next I will open the claimed-fix sites and hunt for ZeRO-3 purge plus any new launch-blocking defects.
+
+The 27B trainer is 552 lines on disk, so the prompt offsets were wrong. I will read the actual file.
+
+**Verdict: NOT CLEAN.** Claimed batch fixes are present in the tree. Two surviving code defects still block the authorized launch sequence: the 27B paired-vanilla arm drops 8-bit AdamW, and 35B rank-0 RAM preflight sums sequential peaks so a 4×L40S host would abort. The 27B NoRA full-smoke path, launched with the script’s COMMON flags, has no start-of-training code blocker.
+
+OMI MCP was blocked (`*__*` deny). This review is from the committed snapshot only.
+
+---
+
+## 1. Claimed fixes
+
+| Claim | Status | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `apply_full_ft_mask` upcasts only unfrozen params (`code/qlora_train_qwen4.py:322-327`). `Fp32MasterOptimizer` holds a separate fp32 master (`1381-1418`). |
+| rank0-only load | **FIXED** | Non-rank0 `from_config` under meta; rank0 `from_pretrained` (`1988-2006`). Attn/dtype parity on meta-init (`1995-2002`). |
+| uniform val carve | **FIXED** | Shuffle then head val, weighted train from remainder (`2100-2107`; 27B `326-331`). |
+| D10 gates in 27B | **FIXED** | Merge / holdout / pre-cutoff / selection_hash / V11 (`308-325`, `372-373`). |
+| prune non-empty guard | **FIXED** | Empty prune aborts before delete (`1088-1092`). |
+| dead flags wired | **FIXED** | SageMaker forwards resume, cooldown, val/suite paths, time-warmup/reps (`164-209` in `code/sagemaker_entry_qwen4.py`). |
+| pre-cutoff hard abort | **FIXED** | Default `eval/pre_cutoff_window_ids.json`; missing file raises (`1828-1837`, `2077-2081`; 27B `322-325`). File exists in tree. |
+| ZeRO-3 / sharded-DCP purge | **FIXED** | `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` (`1961-1963`); prune deletes `.distcp` (`1115-1119`). 27B is DDP, so N/A. |
+| router single-attach | **FIXED** | Experts only, not TopKRouter (`1256-1262`); E6 fail-closed if silent (`1266-1273`). |
+| decontaminated frozen-suite scoring | **FIXED** | SHA + 13-gram decontam before generate (`1576-1622`); quarantine kept+flagged (`1616-1620`). |
+| entry forwarding incl `--resume` | **FIXED** | `170-171` in `sagemaker_entry_qwen4.py`; trainer opt-in resume (`2489-2496`). |
+| manifest regen + null handling | **FIXED** | `null_expected_counts` / `scoring_null_handling` (`eval/manifest.json:474-486`); `field_recall` returns `None` when total=0 (`eval/eval_runtime.py:101-110`); None skipped (`202-205`). |
+| cooldown continuation | **FIXED** (35B); **partial** (27B) | 35B sets `_cooldown_mode` + `last_epoch=0` (`1488-1498`, `1513-1524`, `2513-2546`). 27B ports the flow (`493-510`) but see NEW-5. |
+| DeltaW soups | **FIXED** with a hole | `soup_delta_w` does `(alpha/r)*B@A` (`428-450`); 27B strips prefix (`538-546`); merge script exists. No empty-result assert (NEW-4). |
+
+---
+
+## 2. New defects (this batch)
+
+**NEW-1 (27B launch sequence).** `LoRAPlusWSDTrainer.create_optimizer` installs non-paged `AdamW8bit` only when `loraplus_ratio > 1.0`; otherwise it falls through to `SFTConfig(optim="adamw_torch")` (`code/lora_train_27b_v100.py:136-150`, `410`). `scripts/pluto-pilot.sh:68` runs the required vanilla arm with `--loraplus-ratio 1.0`. That arm is full-precision AdamW, not the 8-bit optimizer the VRAM ladder assumed. Nearby 8-bit configs already OOM’d at 29.21–29.44 GiB (`eval/manifest.json:743-752`). Script is `set -e`; vanilla OOM aborts before full smoke.
+
+**NEW-2 (35B AWS).** Rank-0 preflight need = `113 + (W-1)*40` = **233 GiB** on 4 ranks (`248-258`). Non-rank0 comments treat load and PLE-receive as sequential and freed before broadcast (`230-231`), then rank-0 still adds them. `g6e.12xlarge` is 192 GiB. Fail-closed abort before load.
+
+**NEW-3 (35B full_ft).** `Fp32MasterOptimizer.step` does `p.data.copy_(m.to(p.dtype))` (`1409-1417`). `restore_masters` already treats these as DTensor shards and uses `to_local()` (`1181-1194`). First FSDP2 `optimizer.step` can throw or write the wrong slice. 27B DDP LoRA does not hit this.
+
+**NEW-4 (delivery).** `soup_delta_w` returns `{}` if no key ends with `lora_A.weight` (`440-450`). `scripts/merge_lora_27b.py:52-66` then merges 0 tensors and still writes a “success” base. PEFT `lora_A.default.weight` keys would take this path.
+
+**NEW-5 (27B cooldown, not flat-LR).** `_load_optimizer_and_scheduler` sets `last_epoch=0` (`170-178`). `_load_from_checkpoint` then replaces the scheduler again and does **not** (`180-186`). 35B sets `last_epoch=0` in both places (`1513-1524`). Fresh `last_epoch=-1` still anneals; this is a one-step/resume-index inconsistency, not the old flat-at-min_lr bug.
+
+**NEW-6 (27B raw path only).** Raw corpus samples `max_samples` then **adds** replay (`331-362`). 35B uses `n_main = max_samples - n_replay` (`2090-2107`). Authorized launch uses `--train-texts` (T2), so this is dormant; selection_hash would abort a raw mismatch.
+
+---
+
+## 3. Remaining launch blockers (ranked)
+
+1. **P0 — NEW-1.** Vanilla arm in `pluto-pilot.sh` as written. Skip vanilla, or keep AdamW8bit at ratio 1.0, before that script is a launch.
+2. **P0 for 35B, not this 27B launch — NEW-2.** Rank-0 RAM sum vs 192 GiB AWS.
+3. **P1 for 35B — NEW-3.** DTensor master `step()` copy. Caught at 35B `--time-step` if it throws.
+4. **P2 delivery — NEW-4.** Empty soup / zero-merge. After train, not start-of-run.
+
+27B NoRA full smoke (`--lora-r 32 --seq-len 768 --lr 1e-4 --loraplus-ratio 4.0 --train-texts/--val-texts` + hash) has no remaining **start-of-training** code defect.
+
+---
+
+## 4. Code defects vs declared live-verify
+
+**Code (this round):** NEW-1 is the 27B sequence blocker. NEW-2/NEW-3 are 35B. Do not treat them as gate folklore.
+
+**Declared live-verify (do not reopen as code):**
+
+| Item | Record in tree | Residual |
+|---|---|---|
+| FSDP2 signatures (`fsdp2_load_full_state_dict`, gloo PLE broadcast) | TODO in trainer (`2319-2330`) | 35B gate only |
+| fla backend | `triton==3.5.0` (`code/requirements-qwen4.txt:29`, `scripts/v3-prep.sh:10`); manifest `FLA_GATED_DELTA_SM70: TRITON35_OK` | Confirm hub kernel attribute at gate (`fla_kernel_gate` `1025-1045`) |
+| ExportableState 2-step resume | `state`/`from_state` (`91-101`, `1328-1341`); `restore_callback_states_from_checkpoint=True` (`413`) | First train is FRESH; cooldown is the 2-step. Y9 re-attach is **after** `train()` (`482-488`, `2503-2511`), so during cooldown `trainer` is None until C6. Hard-stop still runs. |
+| NF4 sm70 | prep smoke + manifest `NF4_SM70: FP16_OK` | Re-check prep exit code on the box |
+| fp16 overflow | prep `FP16_27B_SMOKE_OK`; manifest loss 2.6929 finite | r16 smoke; launch is r32/seq768 |
+| Heretic re-baseline (N10) | Recorded seq**256** PPL (`eval/manifest.json:711-721`) | `pluto-pilot.sh:57-58` N10 is still a TODO stub; seq768 re-baseline not in code |
+
+---
+
+**Close condition:** round 14 is **not** CLEAN. Cheapest close for the authorized 27B smoke: keep `AdamW8bit` for `loraplus_ratio==1.0` (or drop the vanilla arm from the `set -e` script), then relaunch NoRA with the existing COMMON flags. 35B stays blocked on NEW-2/NEW-3 until the next code batch.

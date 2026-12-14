@@ -1,0 +1,5 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=129
+
+This is a launch-blocking adversarial closure review. I'll read OMI, the rest of the brief, and the committed files, then judge each claimed fix against the tree.
+
+OMI requires the operational-rules note first. Reading that, then the rest of the brief.

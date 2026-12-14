@@ -1,0 +1,103 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=734
+
+This is a launch-blocking final review. I’ll read OMI and the rest of the brief, then inspect the committed tree against every claimed fix.
+
+OMI is required before repo work. Reading the operational-rules note, then the rest of the brief.
+
+MCP is blocked on `__` tool names. I’ll read the operational-rules note from the vault on disk, then continue the brief.
+
+Operational rules are in. Next I’ll finish the brief and open the committed snapshot.
+
+Brief is still truncated. I’ll read the remaining prompt chunks and open the snapshot files in parallel.
+
+The brief is complete. I’ll open the committed snapshot and verify each claimed fix against the actual files.
+
+I’ll pull the claimed-fix sites and the omitted middle of the 35B trainer next.
+
+I’ll keep going through the remaining trainer, 27B path, and ZeRO-3/entry/manifest sites.
+
+Launch path and ZeRO-3 next: those decide whether remaining defects actually block the 27B smoke.
+
+**Verdict: 27B pluto smoke is CLEAN of blocking code defects on the T2 path. 35B is not. Close round 7 CLEAN for the authorized 27B launch only.**
+
+I am Grok 4.6 (Grok Build CLI). This meets the escalation bar: launch-closure judgment on a high-risk training stack. OMI MCP was blocked (`*__*` deny); I read `Operational Rules - Git Repos and Secrets` from the vault and treated this as read-only review. No merge, deploy, or secret material.
+
+Facts vs inference are separated below. I did not execute the tree.
+
+---
+
+## 1. Claimed fixes
+
+| Claim | Status | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** (load-RAM). 35B train path then **supersedes** it with `Fp32MasterOptimizer` | `qlora_train_qwen4.py` 308–311 upcasts only unfrozen params; 1625–1630 documents the 224 GiB whole-model load as withdrawn. U7 1218–1256 holds a separate fp32 master because `MixedPrecisionPolicy(param_dtype=bf16)` recasts shards. 27B does not use this path. |
+| rank0-only load | **FIXED** (35B FSDP multi) | 1742–1750: non-rank0 `from_config` under `init_empty_weights`; rank0 `from_pretrained`. 27B is DDP NF4 (each rank loads). |
+| uniform val carve | **FIXED** | 35B 1855–1862; 27B 283–288: shuffle, val = head, weighted train from remainder. T2 consumes audited files and skips resampling (27B 267–272; 35B 1788–1802). |
+| D10 gates in 27B | **FIXED** on T2. Raw-path replay filters **not** ported | 27B 209–214 imports 35B helpers; merge 265; holdout 275–278; missing pre-cutoff abort 279–282; selection hash 301–302. Default marker `eval/MERGE_QWEN4_DONE` exists. Default `eval/pre_cutoff_window_ids.json` exists. |
+| prune non-empty guard | **FIXED** (35B full_ft only) | `TrainableOnlySave` 1057–1059 aborts before delete if the name filter matches 0 tensors. |
+| dead flags wired | **FIXED** | `sagemaker_entry_qwen4.py` 164–172 forwards `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`, `--resume`. 27B argparse exposes the eval flags; `scripts/pluto-pilot.sh` 31–36 passes T2 + general-val + hash. |
+| pre-cutoff hard abort | **FIXED** | 35B 1579–1588 default path + `--no-pre-cutoff`; 1832–1836 missing-file abort. 27B 185–187, 279–281. `v3_subset.py` 27–31 same. |
+| ZeRO-3 purge | **FIXED** as SHARDED-DCP → `FULL_STATE_DICT` | 1712–1718: `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT`; `FSDP_SYNC_MODULE_STATES` removed. No DeepSpeed ZeRO config in the files I opened. |
+| router single-attach | **FIXED** (35B) | 1105–1111: `Qwen4MoeTextExperts` only. |
+| decontaminated frozen-suite scoring | **PARTIAL** | SHA + 13-gram decontam + quarantine-keep: 1363–1418. Live scores still go through `eval_runtime.score_exact_components`, not `scoring.py`. Default 27B does not pass `--frozen-suite-dir`. |
+| entry `--resume` | **FIXED** (35B SageMaker) | entry 171–172; trainer 1541–1543, 2178–2186. 27B has no `--resume`; smoke is always fresh, cooldown uses HF `resume_from_checkpoint`. |
+| manifest regen + null handling | **FIXED** in the live scorer | `eval_runtime.py` 147–150 skips `None`; `eval/manifest.json` 457–469 records unscoreable counts. Nested `selection_gate.audit_v2` still says `"PENDING"` (455) while top-level `audit_v2` exists (I opened 470+). Stale nested string, not a trainer input. |
+| cooldown continuation | **FIXED** | 35B 2191–2221 (`_cooldown_mode` rebuilds scheduler). 27B 380–398 same pattern. |
+| DeltaW soups | **FIXED** | `soup_delta_w` 400–422: `(alpha/r)*B@A`. 35B soups before cleanup (comment at 2264–2272 in the brief; soup call present). 27B 416–421 uses the shared helper; it does not delete other ckpts. |
+
+---
+
+## 2. New defects from this batch (8)
+
+None of these crash the authorized 27B T2 smoke in `scripts/pluto-pilot.sh`.
+
+1. **Live frozen-suite scoring is the weak harness, not the audited one.** `FrozenSuiteEvalCallback.on_save` (1427–1439) calls `eval_runtime.score_exact_components`. MATH uses `parse_math_boxed` (33–37), one nesting level, while `scoring.extract_last_boxed` (180–201) is balanced-brace. Time-holdout prompts are raw `text` (143), not `scoring.time_holdout_model_prompt` (256–265). CWE compare is string `_norm`, not `_norm_cwe` (92–101 vs 133–137). Failure: MATH-clean428 and time-holdout recall will not match the committed protocol. 27B default omits `--frozen-suite-dir`.
+
+2. **Frozen-suite errors are fail-open.** 1440–1442 swallow generate/score exceptions, so the GSM8K regression stop never fires if generate throws.
+
+3. **`Fp32MasterOptimizer` is not a `torch.optim.Optimizer`.** 1218–1266 duck-types `step`/`state_dict` and does `p.data.copy_` on FSDP shards. `accelerator.prepare(optimizer)` plus DTensor `.data` is an unproven 35B full_ft train loop. 27B uses LoRA+ `PagedAdamW8bit` (122–137).
+
+4. **`fused_head_gate` after FSDP wrap will likely false NO-GO 35B multi-rank.** Gate is invoked after wrap/broadcast (I opened the call site around 2100; F10 abort 986–988). FSDP root `forward` is not `_fused_forward`. 27B never calls this gate.
+
+5. **`TrainableOnlySave` name filter strips `_checkpoint_wrapped_module` only** (2172–2176 in the 35B callback wiring). `_fsdp_wrapped_module` FQNs → empty `keep` → F5 abort at first full_ft save. Fail-closed, so no silent checkpoint wipe. 27B is LoRA DDP.
+
+6. **27B raw-path replay is still prefix-select.** 289–296: `rds.select(range(n_rep))`, no holdout, no pre-cutoff, no sha1-dedup; `weighted_sample(..., args.max_samples)` then **adds** replay → size ≠ audit_v2 39992. Full train fail-closes on hash (301–302). `--time-step` sets `allow_missing=True` (302), so a raw time-step can skip the hash. Pilot uses T2 files (pluto-pilot.sh 10–12, 31–36).
+
+7. **`--fsdp-layer-cls` after AC wrap will abort.** `apply_ac_wrappers` 560–566 replaces layers with `checkpoint_wrapper`; `fsdp2_wrap` 587–589 compares `type(m).__name__` to the expected class. Default launch does not pass the flag, so the check is skipped (`if expected_cls`).
+
+8. **`ExportableState.from_state` omits live dependencies.** 35B `CadenceCallback.from_state` 1173–1180 has no `trainer`/`router_hook`. 27B `GeneralGuardCallback.from_state` 89–93 has no `trainer`. Same-process cooldown reuses the live instance and `load_state_dict` (80–82, 1182–1184), so this is the declared 2-step-resume live-verify, not a same-process crash.
+
+---
+
+## 3. Remaining launch blockers (ranked)
+
+**Authorized launch = pluto 27B NF4-fp16 DDP (`lora_train_27b_v100.py` + `scripts/pluto-pilot.sh`).**
+
+**Code (27B T2): none proven.** Merge marker exists. Pre-cutoff file exists. Pilot passes `--train-texts/--val-texts/--replay-texts/--general-val-corpus/--audited-selection-hash`. U3 (306–316) is satisfied. `dataloader_num_workers=0` is set (341–343).
+
+**Code (35B, parked until after 27B):**
+1. `fused_head_gate` F10 on FSDP-wrapped full_ft (likely hard abort at setup).
+2. `Fp32MasterOptimizer` vs accelerate/FSDP2 DTensor.
+3. `TrainableOnlySave` FQN filter miss → abort at first save.
+
+**Live-verify (do not treat as code-fixed):**
+- FSDP2 `fully_shard` / `fsdp2_load_full_state_dict` signatures (35B)
+- fla hub-kernel attribute (`fla_kernel_gate` 992–1012; packing off on 27B so this gate returns immediately)
+- ExportableState 2-step resume (item 8)
+- NF4 sm70 — manifest claims `NF4_SM70 FP16_OK`; re-check prep exit code on the box
+- fp16 overflow — manifest r16 smoke 23.57 GiB; **r64 25–29 GiB/card is still the `--time-step` gate**
+- Heretic N10 re-baseline — `pluto-pilot.sh` 38–39 is a TODO echo, not an eval
+
+---
+
+## 4. Code vs gate-time live-verify
+
+**Code, 27B T2 smoke:** claimed batch is in place. Residual defects 1–2, 6 (raw-only), 8 do not block that launch.
+
+**Code, 35B:** defects 3–5, 7 remain. Do not spend on Qwen4 until those are re-reviewed against a 35B setup-only log.
+
+**Declared live-verify (leave at the gate, do not relitigate as missing patches):** FSDP2 signatures, fla backend attribute, ExportableState 2-step resume, NF4 sm70 prep rc, fp16 r64 VRAM, N10 Heretic baseline.
+
+---
+
+**Close round 7 CLEAN for 27B T2 smoke.** Run `scripts/pluto-prelaunch-check.sh`, then `scripts/pluto-pilot.sh` with `SEL_HASH` from `eval/manifest.json` `audit_v2.selection_hash` (`588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e`). Hold 35B. I did not run host checks or the trainer in this snapshot.

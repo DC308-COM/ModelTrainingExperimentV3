@@ -1,0 +1,77 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1014
+
+**FLRT CLOSURE ROUND 10 — AUDIT VERDICT** (snapshot @3bed940, all citations from files opened in this session)
+
+---
+
+**Overall Grade: C+ — Substantially Executed, Broken at the Resume/Preflight Seams**
+
+Fourteen of eighteen claimed fixes are genuinely in code with correct semantics. Two batch-11 claims (Z3, Z4) are **defective as shipped**, and one batch-9 interaction survives. The blanket claim "ALL code-fixable items fixed" is therefore false, and per the round's own rule this closure does **not** close clean for the 35B path.
+
+---
+
+**1. Claim-by-Claim Verification**
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| F-a | fp32-trainable-only upcast | FIXED | `code/qlora_train_qwen4.py:324` (upcast only trainable modules in `apply_full_ft_mask`); frozen base untouched |
+| F-b | rank0-only load | FIXED | :1919–1923 (`init_empty_weights` + `from_config` on non-rank0) |
+| F-c | uniform val carve | FIXED | :2023 (`ds_shuf.shuffle` → head carve → pool excludes val) |
+| F-d | D10 gates in 27B trainer | FIXED | `code/lora_train_27b_v100.py:289–407` (merge gate, holdout, pre-cutoff, selection hash, shared `FrozenSuiteEvalCallback`) |
+| F-e | prune non-empty guard | FIXED | qlora:1081 raises **before** any write/delete; :1087–1099 deletion follows guard |
+| F-f | dead flags wired | FIXED | `code/sagemaker_entry_qwen4.py:164–171` (5 forwarded flags + `--resume`) |
+| F-g | pre-cutoff hard abort | FIXED | qlora: (supplied-but-missing raises) + `scripts/v3_subset.py` R8 abort; both trainers |
+| F-h | ZeRO-3 purge | FIXED | FSDP2 env-only (:2231 `del original_sd`, :2261 `gc.collect`; `FSDP_SYNC_MODULE_STATES` removed) |
+| F-i | router single-attach | FIXED (code) | :1206 hooks only `Qwen4MoeTextExperts`; :1233–1243 per-eval reset/dedupe. Tensor name is a declared scaffold |
+| F-j | decontaminated suite scoring | FIXED | qlora:1502 `_decontam_suite`: recursive sha-verify, fail-closed, quarantine-kept-flagged, U4/V6 cutoff gate |
+| F-k | entry forwarding incl `--resume` | FIXED | sagemaker:164–171 |
+| F-l | manifest regen + null handling | FIXED | `eval/eval_runtime.py:183–184` (`if r is not None` skips None); manifest `null_expected_counts` matches |
+| F-m | cooldown continuation | FIXED | qlora:1414–1450 (fresh scheduler, `last_epoch=0`, V4 start-from-best-step); :459/:483 on 27B |
+| F-n | DeltaW soups | FIXED | qlora:442 `scaling * (B @ A)` (R7); full_ft linear average :410–411 |
+| Z1 | masters full_tensor gather | FIXED | :1120–1125 collective on all ranks, rank0 saves |
+| Z2 | CyberMetric dict choices | FIXED | `eval_runtime.py:170–171` handles dict/list |
+| **Z3** | inner momentum persist | **DEFECTIVE** | :1133 — see New Defect 1 |
+| **Z4** | PLE per-host preflight | **DEFECTIVE** | :232/:245 — see New Defect 2 |
+
+Nits, non-blocking: `_decontam_suite(self, rt)` never uses `rt` (:1502); dead `if idx is not None` after the fail-closed raise; `phase.json` written unrank-guarded.
+
+---
+
+**2. New Defects Introduced by This Batch** (3 evidenced; I decline to pad to the 8 permitted — unevidenced findings are noise)
+
+**NEW-1 (HIGH) — Z3 repeats the exact N-1 bug Z1 fixed, for AdamW momentum.** `MastersSaveCallback.on_save` gathers `opt.masters` via collective `full_tensor()` (:1124–1125) but saves `opt.inner.state_dict()` raw (:1133), rank0-only. Under FSDP2, master params are DTensors (`Fp32MasterOptimizer` clones DTensor shards, :1320+), so inner `exp_avg`/`exp_avg_sq` are DTensors; a rank0-only pickle serializes **rank0's local shards** (or crashes at serialization — either way it fails). `restore_masters` then loads that file on **every** rank (:1166). Failure scenario: multi-rank full_ft `--resume` → ranks 1..N-1 receive rank0's momentum shards → silent optimizer-state corruption from the first post-resume step. The declared fix "inner momentum" is the one tensor class that did **not** get the collective treatment.
+
+**NEW-2 (HIGH, conditional) — Z4 preflight aggregate omits rank0's coexisting demand.** Non-rank0 need = `PLE_RECEIVE_GIB * WORLD` (:232) = 152 GiB @ W=4; rank0 need = 113+40 = 153 (:245). These are **sequential point checks on one host**, never summed: the true per-host peak is ≈153 + (W−1)×38 ≈ **267 GiB**. Both branches pass on a 192-GiB-RAM host, then the run OOMs mid-broadcast. Worse, the inline comment "4×38=152<=192" (:231) conflates 4×48 GiB **GPU VRAM** with host RAM — the arithmetic is anchored to the wrong number.
+
+**NEW-3 (MED, resume-only) — `restore_masters` uneven-shard mis-slice.** :1157 `m.to_local().copy_(full[rank * n:(rank+1) * n])` assumes even dim-0 division and unpadded local shards. DTensor `Shard(0)` pads uneven shards; any trainable dim not divisible by world size shifts every subsequent rank's offset → silently wrong fp32 masters on resume. Conditional on Qwen4 dim layout, which no one has asserted divisible-by-world.
+
+---
+
+**3. Surviving (STILL-CORRECT) Defects**
+
+**SURV-1 (MED) — full_ft no-cooldown delivery is last-step, not best.** `load_best_model_at_end=True` (:2201) plus `TrainableOnlySave` deleting standard artifacts (only nonstandard `pytorch_model_fsdp.bin`/`trainable_only.safetensors` survive, :1084–1099). Trainer's `_load_best_model` cannot read those names → when the run ends **without** early stop (cooldown skipped), `trainable_state_dict(trainer.model)` delivers final-step weights while the manifest records `best_eval_loss` from an earlier step — an unflagged metric/deliverable mismatch. The cooldown path masks it (override at :1430 re-reads the pruned artifact); the no-cooldown path does not. 27B is unaffected (no pruning).
+
+**SURV-2 (LOW, conditional) — 27B `--gsm8k-val` rows lacking `"text"` crash the first eval** (`lora_train_27b_v100.py:368` adds the raw dataset to `eval_dataset`; the 35B-side V7 question→text normalization at qlora:1094-era was never applied to the loss-eval copy). Crash at step 50, paid GPU time lost.
+
+**SURV-3 (LOW) — V1 disjointness is asserted nowhere at runtime.** The trainer validates only file *existence* for `--general-val-corpus`; the "disjoint from audited train" property lives in manifest prose. A wrong-but-existing file passes silently as a valid guard.
+
+---
+
+**4. Ranked Launch Blockers**
+
+1. **NEW-1** — silent corruption in a claimed-fixed resume feature; blocks clean closure outright.
+2. **NEW-2** — passes-then-OOM class; must confirm the g6e.12xlarge host RAM is 384 GiB (not the 192 the comment assumes) before any 4-rank launch.
+3. **SURV-1** — deliverable/metric integrity on the no-cooldown full_ft path.
+4. **Fused-head gate on full_ft+FSDP2** (see §5) — potential hard NO-GO abort at trainer construction.
+5. **SURV-3 / NEW-3 / SURV-2** — resume edge, guard hygiene, conditional 27B crash.
+6. **27B pluto smoke path: no launch-blocking code defect found.** It is gated correctly and its smokes are recorded closed.
+
+---
+
+**5. Code Defects vs. Declared Gate-Time Live-Verify**
+
+*Live-verify at the paid gate (not code defects — do not re-litigate here):* `fsdp2_load_full_state_dict` signature; fla backend attribute (0.6.0); ExportableState two-step resume (W4 `state()/from_state` contract vs 5.27.1 — code present, qlora:1274+); dict `eval_dataset` acceptance (cited trainer.py:2899–2908 in-comment); `RouterLoadHook` `top_k_index` tensor name (declared scaffold); **fused-head `_fused_forward` activation on the full_ft multi-rank path** — the F10 hard-abort turns any trl non-patch into a launch blocker, so this is the highest-risk gate item. *Closed by recorded evidence:* NF4 sm70 (`v3-prep.sh:10` pins triton 3.5.0; NF4/FLA smokes recorded OK, fp16 smoke loss=2.6929/23.57 GiB) and fp16 overflow. *Still open, declared:* Heretic N10 re-baseline must precede any arm comparison; also NEW-1's exact DTensor-pickle behavior belongs at the gate if not fixed first.
+
+---
+
+**Verdict: NOT CLEAN.** The pluto 27B smoke may proceed (nothing in its path blocks launch; N10 + pilots remain declared prerequisites). The 35B closure claim fails: Z3 must apply the same collective-gather discipline to inner optimizer state, Z4's formula must be rewritten as rank0-peak + (W−1)×receive on a **verified** host-RAM figure, and SURV-1 needs either standard artifact names retained or a loud best-reload fallback. Mandatory revision: fix NEW-1/2, then re-present with a corrected manifest before round 11.

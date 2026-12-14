@@ -1,0 +1,30 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=464
+
+MasterControl — FLRT closure round 14. Solo read of committed tree @4285d53; no other agent's output consulted.
+
+## 1) Claimed fixes
+**14/14 FIXED; STILL-CORRECT category is clean (0).**
+- fp32-trainable-only upcast: `code/qlora_train_qwen4.py:317-330,349-354`; rank0-only load: `:1991-2006,2312-2346`
+- uniform val carve: `code/qlora_train_qwen4.py:2100-2106`, `code/lora_train_27b_v100.py:326-331`, `scripts/v3_subset.py:69-72`
+- 27B D10 gates: `code/lora_train_27b_v100.py:307-325,367-395,430-439`; prune non-empty guard: `code/qlora_train_qwen4.py:1087-1092`
+- dead flags incl `--resume`: `code/sagemaker_entry_qwen4.py:163-171,205-209` (covers all flags declared at `code/qlora_train_qwen4.py:1729-1862`); pre-cutoff hard abort: `:2077-2083`, `code/lora_train_27b_v100.py:322-325`, `scripts/v3_subset.py:27-34`
+- ZeRO-3 purge: active tree retains only the bnb#2162 note `docs/QWEN4-35B-TRAINING-PLAN.md:50`; stale mentions are archived (`NEON-UPDATED-FILES/code/lora_train_27b_v100.py:12`, `reviews/brief-closure.md:1590`)
+- router single-attach: `code/qlora_train_qwen4.py:1256-1262,1269-1273`; decontaminated scoring: `:1576-1647,1656-1697`, `eval/eval_runtime.py:149-214`, `eval/scoring.py:317-352`
+- manifest regen + null handling: `eval/manifest.json:462-486,549-550`; component sha256 fields `eval/manifest.json:11,18,25,32,39,46,53,60,67,74,81` match the on-disk files I hashed; None-skip at `eval/eval_runtime.py:110,203-205`
+- cooldown: `code/qlora_train_qwen4.py:2513-2571`, `code/lora_train_27b_v100.py:490-533`; DeltaW soups: `code/qlora_train_qwen4.py:394-450,2589-2594,2602-2604`, `code/lora_train_27b_v100.py:537-546`, `scripts/merge_lora_27b.py:29-50`
+
+## 2) NEW defects (most severe first)
+1. **Ungated full smoke + default arm** — `scripts/pluto-pilot.sh:76-83` launches the 600-step full smoke unconditionally; the four stated gates are only an `echo` (`:83`), and `WINNER_FLAGS` defaults to NoRA (`:76`) despite the recorded 30% general regression in that arm (`eval/manifest.json:760-762,764-777`). Failure: running the pilot script before closure-14 closes clean launches the full smoke with an unselected arm, contradicting `eval/manifest.json:762`.
+2. **E6 fail-closed is incomplete** — `code/qlora_train_qwen4.py:1258-1262` aborts on zero matches only when `_handles` is non-empty; `load_cv` (`:1269-1273`) then returns `None`, and `CadenceCallback` skips the metric (`:1368-1371`). Failure: class-name drift on 5.27.1 → router-load CV silently absent, not "fail-closed".
+3. **E4 raw-replay filter can hard-abort** — `code/lora_train_27b_v100.py:342-343` calls `filter_holdout`, which raises if no `source` column (`code/qlora_train_qwen4.py:681-682`). Failure: raw-corpus run with a source-less `--replay-corpus` aborts before dedup (`code/lora_train_27b_v100.py:349-362`); the shipped Wikipedia file does have `source` (`eval/v3_replay_general.jsonl:1`).
+4. **E1 config-drift residue** — `scripts/pluto-pilot.sh:4,60` still say seq1024 / "25-29 GiB/card" while COMMON mandates seq768/r32/lr1e-4 (`:54`); that VRAM figure is from the pre-reduction config (`eval/manifest.json:741`). Failure: operator gates VRAM on stale evidence.
+
+## 3) Launch blockers, ranked
+1. Defect 1 (code, blocks CLEAN closure). 2. Declared gate-time prerequisites, not code defects: paired winner + N10 seq768 re-baseline (`scripts/pluto-pilot.sh:57-58,71-76`), merge 0-missing (`scripts/merge_lora_27b.py:63-66`), selection hash (`scripts/pluto-pilot.sh:29`). 3. 35B remains HELD; its blockers are all gate-time (below).
+
+## 4) Declared gate-time live-verify (NOT code defects)
+FSDP2 signatures/gloo (`code/qlora_train_qwen4.py:2310-2311,2319-2320`), fla backend (`:1030-1031`), ExportableState 2-step resume (`eval/manifest.json:690-694`), NF4 sm70 (`scripts/v3-prep.sh:32-50`), fp16 overflow (`:51-77`), Heretic re-baseline (`scripts/pluto-pilot.sh:57-58`, `eval/manifest.json:711`). Also declared: router `top_k_index` location (`:1244-1245`) — E6 makes it fail-closed at first eval. This category is clean as separated.
+
+**Verdict: NOT CLEAN** — defect 1 is a surviving code defect blocking launch.
+
+POSTING: `buzz messages send` is unavailable here (no such MCP/deferred tool; CLI calls permission-gated), so this text is not posted to a channel.

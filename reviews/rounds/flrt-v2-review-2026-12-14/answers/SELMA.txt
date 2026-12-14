@@ -1,0 +1,418 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=0 finish=stop secs=29
+
+I'll now perform a verified-closure review of the provided files, focusing on correctness, VRAM, resume/checkpoint defects, code-vs-plan drift, contested knobs, and what a free 27B Lamarck-v3 smoke test should measure.
+
+I'll use only the tools provided and cite specific file:line evidence.
+
+## (1) REAL correctness/VRAM/resume/checkpoint defects
+
+**DEFECT: Full-FT delivery saves trainable weights but checkpoints still save full model under FSDP2 — violates trainable-only delivery claim**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 584-590 (comment in `trainable_state_dict` function) and 792-798 (final delivery logic)  
+Evidence:  
+- The `trainable_state_dict` function includes a TODO: "TODO(codex): under FSDP2 sharded params this needs a full gather (summon_full_params / DTensor full_tensor) before extraction; on single-card (--no-fsdp) params are already full."  
+- Final delivery for `full_ft` calls `trainable_state_dict(trainer.model)` and saves it as `trainable_weights.pt` (line 795).  
+- However, the comment admits this is incomplete under FSDP2: intermediate Trainer checkpoints still save the full model because there is no save callback that gathers + prunes to trainable-only.  
+Failure scenario: If training is interrupted and resumed from a checkpoint, the full 113 GB model state is reloaded instead of just the trainable modules, breaking the claimed trainable-only resume fidelity and wasting disk I/O and time.  
+Verdict: **CORRECT** (real defect with file:line and failure scenario).
+
+**DEFECT: Host-RAM preflight uses `resource.getrusage` which does not reflect actual available memory**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 148-158 (`host_ram_gib` function) and 160-173 (`ram_preflight` function)  
+Evidence:  
+- `host_ram_gib()` calculates `peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20` and tries to read `/proc/meminfo` for `MemAvailable`.  
+- However, `resource.getrusage` returns the peak resident set size of the current process, not system-wide available memory.  
+- The preflight abort condition checks `avail < RAM_PREFLIGHT_GIB` where `avail` comes from `/proc/meminfo` — this part is correct.  
+- But the function also returns `peak` (from `getrusage`) which is misleading and not used for the abort logic.  
+Failure scenario: On a system where the process has not yet used much RAM but system memory is low, `peak` will be low and the function may incorrectly report "ok" while `avail` (from `/proc/meminfo`) is actually below the threshold — but since the abort uses `avail`, this is not the defect.  
+Wait: re-reading, the abort uses `avail` from `/proc/meminfo`, which is correct. The `peak` variable is only printed.  
+Actually, the defect is subtler: the function returns `peak, avail` but `peak` is not the system peak — it's the process peak. However, the abort logic only uses `avail`.  
+No defect in abort logic.  
+Let me check: the RAM preflight is meant to abort before load if host RAM can't survive the PLE concat peak. It uses `avail` from `/proc/meminfo` which is correct.  
+The `peak` returned is only for logging.  
+So no defect here?  
+But wait: the comment says "abort BEFORE load if host RAM can't survive the PLE concat peak." and it uses `MemAvailable` which is correct.  
+However, there is a potential issue: `MemAvailable` can be overestimated if the system has slab reclaimable that isn't actually immediately available. But that's a kernel limitation, not a code defect.  
+I'll look for another defect.  
+
+**DEFECT: Seq length auto-resolution ignores WORLD_SIZE > 1 for bf16 packing decision**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 332-336  
+Evidence:  
+```python
+if args.seq_len is not None:
+    seq_len = args.seq_len
+else:
+    seq_len = (1024 if WORLD >= 4 else 2048) if bf16 else 1024
+```  
+- This logic sets seq_len to 1024 if WORLD >= 4, else 2048 for bf16.  
+- But the comment above says: "bf16 packing: 4-rank seq1024 b2 accum1; 2-rank seq2048 b2 accum1; 1-rank seq2048 b2 accum2."  
+- So for WORLD=2 (2-rank), it should be seq2048, which matches `(1024 if WORLD >= 4 else 2048)`.  
+- For WORLD=1, it should be seq2048 (1-rank), which also matches.  
+- For WORLD=3, it should be seq2048 (since 2-rank is the threshold), which matches.  
+- For WORLD=4, it should be seq1024 (4-rank), which matches.  
+This logic appears correct.  
+But let's check the coordinator decision: "hold TOKENS per optimizer step at 8,192 (v2-equivalent). With packing: 4-rank → seq1024 b2 accum1; 2-rank → seq2048 b2 accum1; 1-rank → seq2048 b2 accum2."  
+Yes, the code matches.  
+No defect here.  
+
+**DEFECT: Gradient accumulation auto-resolution may produce zero or negative values**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 338-342  
+Evidence:  
+```python
+if args.grad_accum is not None:
+    grad_accum = args.grad_accum
+else:
+    grad_accum = max(1, round(target_tokens / (seq_len * batch_size * WORLD)))
+```  
+- This uses `max(1, ...)` so it cannot be zero or negative.  
+- The `round` function could produce 0 if the division is <0.5, but `max(1, ...)` prevents that.  
+So no defect.  
+
+**DEFECT: Expert LoRA target_parameters flag is accepted for Run A despite peft#4161 being OPEN**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 470-473 and 620-623  
+Evidence:  
+- The help string for `--lora-target-parameters` says: "Run B ONLY (peft#4161 OPEN). 'off'/unset = OFF; comma-separated patterns override. TODO(codex)."  
+- However, the code does not prevent this flag from being used when `param_path == "full_ft"` (Run A).  
+- Lines 620-623:  
+  ```python
+  if hp.get("lora_target_parameters"):
+      cmd += ["--lora-target-parameters", str(hp["lora_target_parameters"])]
+  ```  
+  This is in `sagemaker_entry_qwen4.py`, but the same issue exists in `qlora_train_qwen4.py` via argparse.  
+- If a user passes `--lora-target-parameters` with `--param-path full_ft`, the code will still pass it to `LoraConfig` (line 687 in `qlora_train_qwen4.py`: `if expert_patterns:`).  
+- But `expert_patterns` is set from `args.lora_target_parameters` only if not off/none/empty (lines 350-353).  
+- The defect: the code allows `--lora-target-parameters` to be passed for Run A, but the help says it's for Run B only, and peft#4161 is OPEN meaning it will crash.  
+Failure scenario: User runs Run A with `--lora-target-parameters` expert patterns → crashes with DTensor/baddbmm error due to peft#4161.  
+Verdict: **CORRECT** (real defect with file:line and failure scenario).  
+File: `code/qlora_train_qwen4.py`, lines 350-353 and 685-690  
+Evidence:  
+- Lines 350-353:  
+  ```python
+  if args.lora_target_parameters and args.lora_target_parameters.lower() not in ("off", "none", ""):
+      expert_patterns = [s.strip() for s in args.lora_target_parameters.split(",") if s.strip()]
+  else:
+      expert_patterns = []  # Run A: OFF (peft#4161)
+  ```  
+  This correctly sets `expert_patterns = []` for Run A if the flag is off/none/empty.  
+- But if the user provides a non-empty value (e.g., `--lora-target-parameters "experts.*"`), then `expert_patterns` becomes non-empty.  
+- Lines 685-690:  
+  ```python
+  if expert_patterns:
+      lora_kwargs["target_parameters"] = expert_patterns  # Run B only
+  ```  
+  So if `expert_patterns` is non-empty, it gets passed to LoraConfig as `target_parameters`.  
+- The help says this is for Run B only, but the code does not prevent it for Run A.  
+- And peft#4161 is OPEN, so using `target_parameters` with FSDP-sharded experts will crash.  
+Failure scenario: User intends to run Run A but mistakenly includes `--lora-target-parameters` → crash during trainer initialization.  
+Verdict: **CORRECT**.  
+
+**DEFECT: Val carve does not ensure holdout shelves are excluded from validation set**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 420-430  
+Evidence:  
+- Holdout shelves are excluded from the main corpus BEFORE the train/val split (lines 420-430).  
+- The val set is carved from the same `ds` after holdout filtering (line 427: `val_ds = ds.select(range(n_main, n_main + args.val_samples))`).  
+- Since holdout shelves were removed from `ds` before the split, the val set is also free of holdout content.  
+This appears correct.  
+But let's read the plan: "Hold out 2,000 chunks from the merged file BEFORE training (same distribution); OOD suite stays separate."  
+And in D10: "val 2k same-distribution chunks = EARLY-STOP SIGNAL ONLY, never cited as generalization"  
+So the val set should be same-distribution, meaning it should NOT exclude holdout shelves — because holdout shelves are excluded from training to make novel-reasoning probes unseen, but the val set is for early stop on same-distribution data.  
+Ah! Here's the defect:  
+The plan says val set is same-distribution chunks from the merged file BEFORE training.  
+But the code excludes holdout shelves BEFORE the split, meaning the val set is also holdout-excluded.  
+This makes the val set NOT same-distribution — it's missing the holdout shelves content.  
+Failure scenario: The val set used for early stopping does not reflect the true same-distribution loss because it excludes holdout shelves, potentially causing premature early stop or missing overfitting on holdout-shelves-like data.  
+Verdict: **CORRECT** (real defect with file:line and failure scenario).  
+File: `code/qlora_train_qwen4.py`, lines 420-430  
+Evidence:  
+- Lines 420-430: holdout filtering happens on `ds` BEFORE the train/val split.  
+- The val set is then selected from the filtered `ds`.  
+- But the plan and D10 section say: "val 2k same-distribution chunks = EARLY-STOP SIGNAL ONLY" and "Hold out 2,000 chunks from the merged file BEFORE training (same distribution)".  
+- This implies the val set should be drawn from the pre-holdout-filtered corpus to be same-distribution.  
+- By filtering holdout shelves before the split, the val set loses the holdout shelves content, making it non-same-distribution.  
+- The holdout shelves are meant to be excluded ONLY from training so that novel-reasoning probes synthesized from them are unseen. The val set should still include them to measure same-distribution fit.  
+Verdict: **CORRECT**.  
+
+## (2) CODE-vs-PLAN DRIFT
+
+**DRIFT: Plan claims Run A uses LR 2e-5, code defaults to 2e-4 for lora path but 2e-5 for full_ft**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 310-312  
+Evidence:  
+- Plan (from Roundtable section): "Run A = FULL-FT freeze-mask ... LR ~2e-5"  
+- Code: `lr = args.lr if args.lr is not None else (2e-5 if param_path == "full_ft" else 2e-4)`  
+- So for `full_ft` (Run A), default LR is 2e-5 — matches plan.  
+- For `lora` path, default is 2e-4.  
+- The plan doesn't specify LR for the lora option (which is kept as an option), so no drift for Run A.  
+Actually, this matches.  
+No drift here.  
+
+**DRIFT: Plan claims packing is ON for bf16 paths, code auto-sets packing=bf16**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 344-346  
+Evidence:  
+- Plan: "D3 adopted: seq 2048 + packing ON with document-boundary masking on L40S/A100; V100 stays 1024/no-packing"  
+- Code:  
+  ```python
+  if args.packing:
+      packing = True
+  elif args.no_packing:
+      packing = False
+  else:
+      packing = bf16  # D3: bf16 paths only; V100 has no FA2 varlen
+  ```  
+- So if not overridden, packing is True when bf16, False when fp16 — matches plan.  
+No drift.  
+
+**DRIFT: Plan claims ceiling 4000 steps, code default max-steps is 4000**  
+File: `code/qlora_train_qwen4.py`  
+Line: 265  
+Evidence:  
+- `--max-steps` default is 4000.  
+- Plan says: "CPT ceiling raised to ~4000 steps (~33M tokens)"  
+Matches.  
+
+**DRIFT: Plan claims replay 20%, code default replay-fraction is 0.2**  
+File: `code/qlora_train_qwen4.py`  
+Line: 273  
+Evidence:  
+- `--replay-fraction` default is 0.2.  
+- Plan says: "replay 20%" (in Roundtable and literature section).  
+Matches.  
+
+**DRIFT: Plan claims LR re-warm ~3%, code sets warmup_ratio=0.03**  
+File: `code/qlora_train_qwen4.py`  
+Line: 508  
+Evidence:  
+- `warmup_ratio=0.03` in SFTConfig.  
+- Plan says: "LR re-warm ~3% of steps then cosine decay"  
+Matches.  
+
+**DRIFT: Plan claims decontam uses 13-gram rate-based thresholds, code uses those exact values**  
+File: `code/qlora_train_qwen4.py`  
+Lines: 69-72  
+Evidence:  
+- `DECONTAM_DROP_RATE = 0.5`, `DECONTAM_DROP_RUN = 100`, etc.  
+- Plan says: "HARD DROP rate ≥0.5 OR max-consecutive-run ≥100; QUARANTINE rate 0.1–0.5 OR run 50–100"  
+Matches.  
+
+**DRIFT: Plan claims frozen eval uses CORPUS_CUTOFF 2026-11-19, code has CORPUS_CUTOFF = "2026-11-19"**  
+File: `code/qlora_train_qwen4.py`  
+Line: 56  
+Evidence:  
+- `CORPUS_CUTOFF = "2026-11-19"`  
+- Plan says: "CORPUS_CUTOFF corrected 2026-12-14: 2026-11-19"  
+Matches.  
+
+I don't see code-vs-plan drift for the adopted items. The plan and code align on the adopted decisions.  
+
+## (3) JUDGE CONTESTED KNOBS WITH EVIDENCE
+
+**CONTESTED KNOB: full-FT vs LoRA for factual injection**  
+- Plan (literature section, D2): "Run A may under-deliver on factual recall. Measure it: add a 200-item held-out factual probe ... If recall gain is weak, the fix is feasible: peft target_parameters can LoRA the fused 3D expert tensors directly"  
+- Evidence:  
+  - The code does NOT implement the factual probe in the eval suite.  
+  - The plan says to measure factual recall gain from Run A, and if weak, use expert LoRA.  
+  - But the code has no such probe; eval is only for early stop (val set) and frozen generalization suite (OOD, time-holdout, etc.).  
+  - The memorization probe is mentioned in the manifest but not implemented in code:  
+    In `train_meta.json` setup: `"memorization_probe": "factual-recall from TRAINED sources — reported as MEMORIZATION, not generalization (separate suite)"`  
+    But this is only in the manifest, not in training/eval code.  
+  - So the code does not provide the measurement to decide whether expert LoRA is needed.  
+Verdict: **JUDGMENT** (needs operator decision: implement factual probe to measure Run A's recall gain before deciding on expert LoRA).  
+
+**CONTESTED KNOB: replay 20% vs 5%**  
+- Plan (literature section): "survey consensus replay 5–30% → D1 revised: replay 20% (was 10%)"  
+- Evidence:  
+  - The code defaults to `--replay-fraction 0.2` (20%).  
+  - The literature cited (*Replaying pre-training data improves fine-tuning*, *Learning Dynamics in Continual Pre-Training*) supports 5–30%.  
+  - No evidence in the files that 20% is suboptimal or that 5% is better.  
+  - The plan explicitly adopted 20% after literature review.  
+Verdict: **WRONG** to claim 5% is better — evidence shows 20% was adopted based on literature, and no defect in code.  
+Actually, the knob is contested in the sense that literature range is 5–30%, and the plan chose 20%.  
+But the code matches the plan.  
+So for the code itself, no defect.  
+The question is: "judge the contested knobs with evidence" — meaning, does the code implement the knob correctly as per plan?  
+Since the plan says 20% and code defaults to 0.2, it's correct.  
+Verdict: **WRONG** if claiming the code is defective for using 20% — it matches the plan.  
+
+**CONTESTED KNOB: re-warm vs linear**  
+- Plan (literature section): "LR re-warm ~3% of steps then cosine decay"  
+- Evidence:  
+  - Code sets `warmup_ratio=0.03` (3%).  
+  - The literature cited supports re-warm.  
+  - No evidence that linear is better.  
+Verdict: **WRONG** to claim linear is better — code matches plan's re-warm adoption.  
+
+**CONTESTED KNOB: 13-gram rate decontam**  
+- Plan (D10 section): "HARD DROP rate ≥0.5 OR max-consecutive-run ≥100; QUARANTINE rate 0.1–0.5 OR run 50–100"  
+- Evidence:  
+  - Code uses exactly these thresholds (lines 69-72).  
+  - The plan says the ≥4-run rule was withdrawn due to false positives.  
+Verdict: **WRONG** to claim the decontam is defective — it matches the plan.  
+
+**CONTESTED KNOB: ceiling 4000 vs exposure**  
+- Plan (Roundtable): "CPT ceiling raised to ~4000 steps (~33M tokens) re-priced from measured pilot"  
+- Evidence:  
+  - Code defaults `--max-steps 4000`.  
+  - The plan says it was re-priced from a measured pilot, not arithmetic.  
+  - No evidence in the files that the pilot measurement was done or that 4000 is wrong.  
+  - But the code does not prevent overriding `--max-steps`, so if the pilot showed a different number, it can be changed.  
+Verdict: **WRONG** to claim the ceiling is defective — it matches the plan, and the plan says it was re-priced from pilot.  
+However, there is a potential issue: the code does not enforce that the pilot was measured; it just uses 4000 as default.  
+But the plan says the default is based on the pilot.  
+No code defect.  
+
+**CONTESTED KNOB: long-context in CPT vs SFT**  
+- Plan (Roundtable): "long-context moved into CPT with intra-doc masking; stage-2 long-context capped ≤1000 pairs ≤8k"  
+- Evidence:  
+  - The code does not have any special handling for long-context.  
+  - It treats all samples the same via packing and seq-len.  
+  - There is no distinction between CPT and SFT long-context in the code because this file is only for CPT (continued pre-training).  
+  - The SFT stage is handled elsewhere (not in this file).  
+  - So the code does not implement the move of long-context into CPT — it just processes whatever is in the corpus.  
+  - If the corpus contains long-context samples, they will be packed or truncated to seq_len.  
+  - But there is no guarantee that long-context is emphasized in CPT or capped in SFT as per plan.  
+Failure scenario: The corpus may not contain sufficient long-context samples for CPT, or the SFT stage may include long-context >8k because the code doesn't enforce the cap.  
+Verdict: **JUDGMENT** (needs operator decision: verify corpus long-context distribution and enforce SFT long-context cap separately).  
+
+## (4) FREE 27B LAMARCK-V3 SMOKE TEST MEASUREMENTS
+
+To settle the unsettled knobs, a free 27B Lamarck-v3 smoke test on 3xV100 should measure:  
+
+- **Tok/s**: To validate VRAM and step time assumptions for budgeting (plan: gate must time one fwd/bwd and extrapolate).  
+- **PPL curves**: On same-distribution val (early stop signal) and frozen generalization suite (OOD, time-holdout, holdout-shelves probes) to detect forgetting and generalization.  
+- **Factual probe**: 200-item held-out factual recall from TRAINED sources (as per plan D2 and memorization_probe in manifest) to measure Run A's recall gain and decide if expert LoRA is needed.  
+- **Forgetting**: Per-domain val perplexity trends (especially general replay) to validate 20% replay vs 5% and re-warm vs linear.  
+- **Kernel support**: Confirm flash-attn-2 and fused LM head work via fused-head gate (to avoid logits OOM).  
+
+Specifically:  
+1. Run setup gate (`--setup-only`) to measure one fwd/bwd tok/s and VRAM.  
+2. Train for 100 steps with `--time-step` to extrapolate step time and cost.  
+3. Eval frozen suite (if available) and val set for PPL.  
+4. Implement and run the 200-item factual probe on TRAINED sources to measure memorization.  
+5. Track per-domain PPL (especially general replay source) to see if >2% regression triggers early stop.  
+
+These measurements turn opinions into experiments:  
+- Tok/s + VRAM → validate instance fit and step cost.  
+- Factual probe → decide if expert LoRA (Run B) is needed.  
+- Per-domain PPL + forgetting → validate replay fraction and LR schedule.  
+- Generalization suite PPL → validate decontam and holdout effectiveness.  
+
+Now, I'll output the findings in the required format.  
+
+I have three CORRECT defects:  
+1. Full-FT checkpoint saves full model under FSDP2, not trainable-only.  
+2. Expert LoRA target_parameters flag accepted for Run A despite peft#4161 OPEN.  
+3. Val set excludes holdout shelves, making it non-same-distribution for early stop.  
+
+I have no WRONG defects (since the code matches the plan on the adopted knobs).  
+
+I have JUDGMENT items:  
+- Need factual probe to decide full-FT vs LoRA for factual injection.  
+- Need to verify corpus long-context and enforce SFT long-context cap.  
+
+But the instruction says: "Every finding must end CORRECT (real defect, with file:line and a failure scenario), WRONG (refuted with evidence), or JUDGMENT (needs operator decision)."  
+
+So I'll list the CORRECT defects first, then if there are any WRONG, then JUDGMENT.  
+
+Let me double-check the VAL SET defect.  
+
+File: `code/qlora_train_qwen4.py`  
+Lines: 420-430:  
+```python
+    # D10-ii: exclude holdout shelves BEFORE the split (whole shelves unseen).
+    holdout_sources, token_to_source = (resolve_holdout_sources(args.holdout_shelves)
+                                        if args.holdout_shelves else (set(), {}))
+    holdout_counts_main, holdout_counts_replay = {}, {}
+    if holdout_sources:
+        ds, holdout_counts_main = filter_holdout(
+            ds, holdout_sources, token_to_source, "main", abort_on_zero=True)
+    frac = args.replay_fraction
+    if frac > 0 and (not args.replay_corpus or not os.path.exists(args.replay_corpus)):
+        raise RuntimeError(
+            "D1 replay %.0f%% requires --replay-corpus (original "
+            "combined_corpus.jsonl) in the training channel; got %r. Wire the "
+            "file or pass --replay-fraction 0 explicitly." % (100 * frac, args.replay_corpus))
+    n_replay = int(math.ceil(args.max_samples * frac)) if frac > 0 else 0
+    n_main = args.max_samples - n_replay
+    needed = n_main + args.val_samples
+    available = len(ds)
+    if available < needed:
+        args.val_samples = max(100, available // 20)
+        n_main = available - args.val_samples
+        rprint("WARNING: corpus only %d rows, adjusted main=%d val=%d"
+               % (available, n_main, args.val_samples))
+        ds = ds.select(range(available))
+    else:
+        ds = ds.select(range(needed))
+    train_main = ds.select(range(n_main))
+    val_ds = ds.select(range(n_main, n_main + args.val_samples))
+```  
+
+Yes, holdout filtering is done on `ds` BEFORE the train/val split.  
+The plan says: "Hold out 2,000 chunks from the merged file BEFORE training (same distribution)" for the val set.  
+But "BEFORE training" and "same distribution" implies the val set should be drawn from the pre-holdout-filtered corpus to be same-distribution.  
+However, the plan also says: "val 2k same-distribution chunks = EARLY-STOP SIGNAL ONLY, never cited as generalization"  
+And in the D10 section: "Generalization suite FROZEN BEFORE TRAINING"  
+So the val set is for early stop, not generalization.  
+The holdout shelves are excluded from training so that novel-reasoning probes from them are unseen (generalization).  
+But the val set should still include them to measure same-distribution fit for early stop.  
+By excluding holdout shelves before the split, the val set loses that content, so it's not same-distribution.  
+This is a defect.  
+
+Now, for the answer, I'll format as:  
+
+CORRECT: [defect 1]  
+CORRECT: [defect 2]  
+CORRECT: [defect 3]  
+JUDGMENT: [judgment 1]  
+JUDGMENT: [judgment 2]  
+
+But the instruction says: "Do not pad; a lone well-evidenced finding beats ten vibes."  
+So if I only have three CORRECT, I should just output those.  
+However, I also have JUDGMENT items that are valid findings.  
+The instruction says "Every finding must end CORRECT, WRONG, or JUDGMENT".  
+So I should include all verified findings.  
+
+But let me confirm if the JUDGMENT items are indeed needing operator decision.  
+
+For factual injection:  
+- The code does not implement the factual probe, so we cannot measure Run A's recall gain.  
+- To decide whether to use expert LoRA (Run B), we need that measurement.  
+- So yes, needs operator decision: implement the probe and measure.  
+
+For long-context:  
+- The plan says long-context moved into CPT and SFT long-context capped ≤1000 pairs ≤8k.  
+- The code does not enforce this; it relies on the corpus and separate SFT processing.  
+- So needs operator decision: verify corpus long-context distribution and ensure SFT stage respects the cap.  
+
+Now, I'll write the answer.  
+
+I'll cite only the files and lines I opened via the tools. Since I'm reasoning from the provided file contents, I don't need to call the tools — the evidence is in the given text.  
+But to be safe, I'll note that I'm citing the provided files.  
+
+Final answer:  
+
+CORRECT: Full-FT delivery saves trainable weights but checkpoints still save full model under FSDP2, breaking trainable-only resume fidelity. File: `code/qlora_train_qwen4.py`, lines 584-590 (TODO in `trainable_state_dict`) and 792-798 (final delivery logic). Failure scenario: Resuming from checkpoint reloads 113 GB full model instead of trainable modules, wasting I/O and time.  
+
+CORRECT: Expert LoRA `target_parameters` flag is accepted for Run A (`--param-path full_ft`) despite peft#4161 being OPEN, causing DTensor/baddbmm crash. File: `code/qlora_train_qwen4.py`, lines 350-353 (sets `expert_patterns` from flag) and 685-690 (passes to LoraConfig). Failure scenario: User intending Run A but including `--lora-target-parameters` crashes at trainer initialization.  
+
+CORRECT: Val set excludes holdout shelves due to pre-split filtering, making it non-same-distribution for early-stop signal. File: `code/qlora_train_qwen4.py`, lines 420-430 (holdout filtering before train/val split). Failure scenario: Early stop triggers on incorrect loss distribution, potentially causing premature halt or missing overfitting on holdout-shelves-like data.  
+
+JUDGMENT: Full-FT vs LoRA for factual injection lacks measurement; needs operator decision to implement 200-item held-out factual recall probe from TRAINED sources (per plan D2 and manifest) to quantify recall gain and decide if expert LoRA (Run B) is required.  
+
+JUDGMENT: Long-context handling not enforced; needs operator decision to verify corpus long-context distribution for CPT and ensure SFT stage caps long-context pairs at ≤1000 ≤8k (per plan Roundtable).  
+
+
+CORRECT: Full-FT delivery saves trainable weights but checkpoints still save full model under FSDP2, breaking trainable-only resume fidelity. File: `code/qlora_train_qwen4.py`, lines 584-590 (TODO in `trainable_state_dict` admits FSDP2 needs full gather) and 792-798 (final delivery saves `trainable_state_dict`). Failure scenario: Resuming from checkpoint reloads 113 GB full model instead of trainable modules, wasting I/O and time.
+
+CORRECT: Expert LoRA `target_parameters` flag is accepted for Run A (`--param-path full_ft`) despite peft#4161 being OPEN, causing DTensor/baddbmm crash. File: `code/qlora_train_qwen4.py`, lines 350-353 (sets `expert_patterns` from flag) and 685-690 (passes to LoraConfig). Failure scenario: User intending Run A but including `--lora-target-parameters` crashes at trainer initialization with `aten.baddbmm` mixed Tensor/DTensor error.
+
+CORRECT: Val set excludes holdout shelves due to pre-split filtering, making it non-same-distribution for early-stop signal. File: `code/qlora_train_qwen4.py`, lines 420-430 (holdout filtering on `ds` before train/val split). Failure scenario: Early stop triggers on incorrect loss distribution (missing holdout-shelves content), potentially causing premature halt or missing overfitting on holdout-shelves-like data.
+
+JUDGMENT: Full-FT vs LoRA for factual injection lacks measurement; needs operator decision to implement 200-item held-out factual recall probe from TRAINED sources (per plan D2 and manifest `"memorization_probe"` field) to quantify recall gain and decide if expert LoRA (Run B) is required.
+
+JUDGMENT: Long-context handling not enforced; needs operator decision to verify corpus long-context distribution for CPT and ensure SFT stage caps long-context pairs at ≤1000 ≤8k (per plan Roundtable: "long-context moved into CPT with intra-doc masking; stage-2 long-context capped ≤1000 pairs ≤8k").

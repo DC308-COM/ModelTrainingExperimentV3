@@ -1,0 +1,94 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=538
+
+# NEON Round — Verification Report
+
+**Scope/method.** All file citations below were opened in `/tmp/v3-review-snapshot`. `NEON-RECOMMENDATIONS.md` on disk matches the paste (sha `170295ab…`). Important timing fact: **NEON audited commit `423614a` (2026-12-14 00:06); the working tree's uncommitted diff to `code/qlora_train_qwen4.py` has since rewritten parts of what NEON describes** (NEW-1 cadence fix, F17, F18) — verdicts below distinguish "still true," "already fixed," and "got worse." WebSearch/WebFetch were permission-denied in this run, so PEFT-version feature presence is judged against the repo pins and the real public-paper lineage, and labeled UNVERIFIED where it cannot be closed locally.
+
+## (1) Section 1 blocking claims vs. current code
+
+| NEON item | Verdict | Evidence / correction |
+|---|---|---|
+| v2 unusable on V100 (NF4+bf16, single GPU) | CORRECT | `qlora_train_v2.py:193-198,204-205,346`; no replay/holdout args (grep empty) |
+| qwen4 hardcoded `Qwen4MoeForConditionalGeneration` | CORRECT | `qlora_train_qwen4.py:110,1212` vs `Qwen3_5ForConditionalGeneration` at `qlora_train_v2.py:60`, `common.py:8` |
+| MLP regex misses dense MLPs | CORRECT | `qlora_train_qwen4.py:129` (`mlp\.shared_expert\.…`); dense naming `mlp.(gate\|up\|down)_proj` at `qlora_train_v2.py:83,95-99`; 48 layers (36 SSM+12 attn) at `qlora_train_v2.py:31-35`. State-dict prefix matches (`common.py:15-18`), so only the MLP branch misses — attn targets *do* hit on 27B |
+| FSDP2 hardcodes bf16 | CORRECT | `qlora_train_qwen4.py:452`, unconditional `param_dtype=torch.bfloat16` |
+| `--ple-on-cpu` default aborts on 27B | CORRECT, **worsened** | `qlora_train_qwen4.py:1096-1097` (F18 made it fixed-True, opt-out removed); raises at `:349-350`. NEON's implied `--no-ple-on-cpu` escape no longer exists — and `sagemaker_entry_qwen4.py:133-134` still passes `--no-ple-on-cpu` → **new argparse crash NEON missed** |
+| `ram_preflight` 76.3 GiB Qwen4-only | CORRECT | `:145,211-219`; pluto ~18 GiB available (`:59-61`; plan line 52) |
+| multi → silent `full_ft` | CORRECT-as-code, JUDGMENT as "error" | `:1116` is the documented coordinator design (`:1113-1115`). NEON **understates** it: with F17 (`:1122-1123`) full_ft loads fp32 → 113 GB/3 ≈ 38 GiB/card > 32 GiB V100 → the multi-rank default is guaranteed-OOM on pluto, not merely "unexpected" |
+| PEFT applied after FSDP2 wrap | CORRECT, wrong failure mode | Wrap `:1333-1334` + `checkpoint_wrapper` renames paths `:470`; `peft_config` applied inside trainer `:1388`; anchored regex `:125-130`. Consequence on lora+multi is a **loud** PEFT "no target modules" error, not silent skip. The **silent** damage is on full_ft multi: `TrainableOnlySave`'s name filter `:1482` matches wrapped FQNs against `LORA_TARGETS` → pruned artifact is **empty** — a defect NEON missed |
+| ZeRO-3 docs vs FSDP2 code, no `deepspeed` installed | CORRECT | `VERIFICATION-PLAN.md:64`, `QWEN4-35B-TRAINING-PLAN.md:29`; grep empty in `requirements-qwen4.txt` and `scripts/v3-prep.sh:9` |
+| tokens/step math | CORRECT | `VERIFICATION-PLAN.md:28` ("V100 seq1024/b1/accum8" → 24,576 @ 3 ranks vs the 8,192 invariant on the same line); trainer resolves accum=3 → 9,216 (`:1139-1146`) |
+
+## (2) Section-1.2 data claims
+
+- **Subset OOM: CORRECT (figure overstated).** `v3_subset.py:6-14` lists both full files; sizes confirmed: 30,587,645,800 B (`VERIFICATION-PLAN.md:28`) + ~29 GB canonical (`QWEN4-35B-TRAINING-PLAN.md:11`). Realistic peak is ~60–70 GB RSS, not "90–100+" — the conclusion is unchanged on a box with ~18 GiB free. The "already globally shuffled seed=42" point is true (`merge_qwen4.py:26,48-51`).
+- **REPLAY ⊂ SRC, no dedup vs val/train: CORRECT.** `merge_qwen4.py:7-8,20-22` ingests every `*_corpus.jsonl` from the *same 2026-11-12 directory* the replay file was built from, so `v3_subset.py:14-15` re-samples rows that exist in SRC — duplicated train exposure and nonzero val leakage.
+- **Missing satellite/2600 filter on replay: overstated.** Those shelves are new in the 12-13 dir (`VERIFICATION-PLAN.md:28`); the old corpus lacks those source tags (trainer comment `:1282-1287` says so, and filters defensively anyway). **The real leak NEON half-missed:** the 2026-11-12 NVD shelf contains CVEs inside the 2026-09-01..11-19 test window; `v3_subset.py` never filters them, and the trainer applies `--pre-cutoff-ids` **only to main** (`:1257-1259`), never to the replay dataset (`:1280-1291`) — time-holdout leakage survives NEON's own proposed fix.
+- **No `MERGE_QWEN4_DONE` check in subset script: CORRECT** (`v3_subset.py` has none; trainer gate `:392-406` is bypassed by the offline script).
+- **Broken handoff: CORRECT.** No `--val-corpus` anywhere in the parser (`:1020-1106`); `filter_holdout(..., abort_on_zero=True)` on pre-filtered input raises `:536-543`; val is re-carved from `--corpus` `:1277-1279`.
+- **"General replay is cybersecurity data": JUDGMENT, overstated.** The plan itself defines "general replay" as the original `combined_corpus.jsonl` (`QWEN4-35B-TRAINING-PLAN.md:145-146`), and that corpus carries general shelves (libcs/libmath/wikibooks/libai, lines 143-144); D4 anchors forgetting on GSM8K/MMLU controls (line 169). The *naming* is the sin, plus the window-CVE issue above; FineWeb-style replay is a defensible upgrade, not an error fix. (Curiosity: the trainer's own gate docstring at `:422` says "Wikipedia-replay" — Wikipedia appears nowhere else in the repo; even the intent is drifting.)
+- **Weighted curriculum unimplemented: CORRECT.** D1 weights (`QWEN4-35B-TRAINING-PLAN.md:143-144`) vs uniform head-slices (`v3_subset.py:12-13`; `qlora_train_qwen4.py:1277-1291`). The selection-gate docstring references a "weighted-sampler" that does not exist (`:422-423`).
+- **Base-variant mismatch: CORRECT.** `v3-prep.sh:5` (Heretic) vs `EXEC_SUMMARY.md:7` / `MODEL_CARD_V2.md:3` (huihui); v3-vs-v2 comparisons need a Heretic baseline.
+
+## (3) Section-1.3 runtime claims
+
+- **eval 100 vs save 50: CORRECT** — defaults `:1051,1055` with `load_best_model_at_end=True` `:1371` violate HF's `save_steps % eval_steps == 0` rule. It raises in `SFTConfig.__post_init__` (`:1336`), not `Trainer.__init__`; the SageMaker entry masks it (eval default 50, `entry:111`), the direct `torchrun` pluto invocation (`entry:53-54`) hits it. Note the repo's own spec says 50/50 (`VERIFICATION-PLAN.md:35`) — the code default contradicts its own plan.
+- **CadenceCallback bugs 1–2 (full_every=250 gate, nested `evaluate`): ALREADY FIXED** in the working tree (git diff removes `on_step_end`/`full_every` entirely; current class `:944-985` is the NEW-1 dict-key design). NEON was right against the tree it audited.
+- **Bug 3 (general_512 is in-domain): CORRECT and still live.** `:1321` takes `val_ds[:512]` — cybersecurity chunks — yet it is `metric_for_best_model` `:1372` and the >2% forgetting stop `:983`. The "F2: real general slice" comment at `:1320` marks it as a half-done fix.
+- **Bug 4 (RouterLoadHook): CORRECT.** Cumulative `counts` never reset (`:926-927,934-941`); attaches to 0 modules on dense 27B (`:930`).
+- **T_max=2000: CORRECT.** `:994-997`; intentional per codex C (`VERIFICATION-PLAN.md:34`) but mismatches the 600-step smoke arms (`VERIFICATION-PLAN.md:64`) and the 1000 full-FT horizon (`:1125`). `meta["max_steps"]`/`early_stopped` use `args.max_steps`, not `eff_max_steps` (`:1548,1634`) — as claimed.
+- **Checkpoint/multi-rank races: PARTIALLY CORRECT.** `rmtree` loop `:1502-1504` and final saves run on all ranks unguarded; `trainable_state_dict` `:322` is rank-local (repo's own TODO `:318-321,1512-1515` concedes it). "Full shards left on disk" is plausible under `SHARDED_STATE_DICT` (`:1189`). Plus the missed empty-artifact bug at `:1482`.
+- **CPU batch in fused-head dry run: CORRECT for the FSDP/multi path** (`batch` never moved to device, `:1410,820`); on the single-card `device_map` path accelerate per-module dispatch hooks may mask it. `trainer.training_step` itself prepares inputs internally, so the claim applies to the gate, not the smoke step.
+- **Entry LR clobber: CORRECT.** `entry:110` always passes `--lr 2e-4`, killing the 2e-5 full_ft auto (`:1117`) — a 10× LR error on the multi-rank default path.
+- **v3-prep.sh swallows smoke failure: CORRECT.** `v3-prep.sh:25-28`: catch → print → exit 0, no `|| exit 1` on the heredoc, "PREP DONE" unconditional.
+
+## (4) The NF4+fp16 DDP proposal (3×V100, dense 27B)
+
+**Adopt as primary smoke path.** The reasoning survives checking:
+- **VRAM:** NF4 ≈ 27B × 4.25 bits ≈ 14.0–15.5 GB/card static (`bnb_4bit_use_double_quant` pattern per `v2:193-198`); r=64 LoRA on 27B ≈ 467M trainable (v2:93-94 scaling) → fp32 AdamW ≈ 3.7 GB + grads ≈ 1 GB; activations seq1024/b1 + AC ≈ 2–4 GB. Total **~23–26 GiB — fits**, but NEON's "18–22 GiB" only holds at r=32; treat their figure as optimistic at r64. Note the repo's *own* unmeasured estimate says "~40 GB" total (`v2:14-19`) — that tension is exactly what the setup gate must settle; do not launch on NEON's number.
+- **PCIe is the decisive argument (agree with NEON):** DDP syncs only adapter grads (~0.5–1 GB fp16/step ≈ <0.1 s); FSDP2/ZeRO-3 all-gathers the full 54 GB weights in fwd and again in bwd ≈ 100+ GB/step over PCIe-without-NVLink (`VERIFICATION-PLAN.md:23`) ≈ single-digit-seconds comm floor per step. On this box fp16 FSDP2 is effectively a dead path for 27B, not a "fallback."
+- **GradScaler/overflow:** replicated-params DDP + fp16 QLoRA is standard, proven mechanics (v2 ran NF4 end-to-end — NF4 is *closer* to the v2 baseline than FSDP2-fp16 would be); FSDP2 + fp16 + PEFT-after-wrap is the uncharted combination, and the code's FSDP2 path can't even do fp16 today (`:452`). NEON's residual caveats stand: smoke-test fp16 overflow on the real model **and extend the kernel smoke to bnb 4-bit fwd/bwd on sm_70 at 0.51.0 — `v3-prep.sh:12-27` currently tests only fla, so the proposal's own foundation is untested.**
+- NF4+DDP does **not** port to Qwen4: the withdrawal there is architectural (fused 3D experts + PLE unquantizable — `REVIEWS.md:26-27`, `VERIFICATION-PLAN.md:44-49`), and NEON correctly restricts it to dense 27B.
+
+## (5) Section-2 technique claims (peft 0.22.0 / transformers 5.27.1 / torch 2.8)
+
+Feature-presence claims ("new in PEFT 0.22.0", `preprocess_astra`, `EvaConfig(rho=2.0)`) are **UNVERIFIABLE offline** (no vendored peft; web denied) — treat as acceptance risk, resolvable in five minutes by reading the pinned wheel's `lora/config.py`. What I can judge:
+
+| Technique | Assessment | Adopt? |
+|---|---|---|
+| NoRA | Mechanism matches the *public* NoRA family (Aug-2025-era papers) poorly in one respect: real NoRA's signature is normalized **and** orthogonality-adjusted B + removed scaling conflicts, not "B=0, α=r". B=0 makes step-0 a no-op for *any* init. Cited ID/format plausible but unconfirmed. | Pilot (zero-cost claim is credible; config advice α=r is low-risk) |
+| Astra | Tail-eigenvector activation-subspace init is a real, established family (O-LoRA/MiLoRA-line); "Astra in peft 0.22" unverifiable. Data-aware init needs a calibration pass — hidden cost NEON understates for a 32 GB box. | Defer; only with a working calibration hook |
+| EVA | Rank-redistribution-by-explained-variance matches the real EVA paper's method; `rho` knob plausible. Highest-value claim for a *hybrid* arch where layers differ. | Pilot, if present in 0.22 |
+| rsLoRA | α/√r description is exactly the real paper (arXiv:2312.03732); `use_rslora` is long-standing PEFT. LR-collapse caveat directionally sound. | Not now — v2 baseline is α=2r; changing two variables at once breaks the v2-comparability that the whole v3 exercise hinges on |
+| DoRA skip | **Agree.** Materializing W+BA per layer for row-norms is real transient VRAM cost on 32 GB; multi-seed literature genuinely shows weak consistency. | Skip — CORRECT |
+| LoRA+ | Real (arXiv:2402.12354); `create_loraplus_optimizer` is long-real PEFT API; zero VRAM. Ratio 4–8 for CPT is a tuned judgment, not a fact. | Adopt in paired pilot |
+| WSD | Real (arXiv:2404.06395); note the repo itself already lists "or WSD" as an open TODO (`qlora_train_qwen4.py:1622`; `QWEN4-35B-TRAINING-PLAN.md:399`). Native `lr_scheduler_type` support at 5.27.1 is unconfirmed — likely custom. Best answer to the T_max problem *because* early stopping decides the horizon. | Adopt for the 600-step smoke arms |
+| dropout=0.0 | CPT-no-repeat argument is sound practice; "simplifies gradient checkpointing" is fluff. | Adopt (zero risk) |
+| LoRA-Pro | Description matches the real paper family (per-step A/B gradient correction, extra factorizations); cost warning honest. | Defer — NEON agrees |
+| Checkpoint averaging / two-stage merge / real replay eval | Averaging same-run cooldown checkpoints is genuinely free (averaging across different inits is not — basis mismatch; NEON doesn't say so). "Merge CPT LoRA into the BF16 base" is sloppy on the V100 path where the base is NF4 — merge needs a dequantized fp16/fp32 copy (~54 GB, host-side). | Adopt averaging; two-stage hygiene for Stage 2 only |
+| "AACL 2026 multi-seed audits" | Unresolvable offline; the *methodological caveat* (verify variants in cheap paired pilots) matches the real multi-seed PEFT literature and is the most important sentence in NEON. | Adopt the caveat itself |
+
+## (6) Ranked adoption lists
+
+**27B smoke (pluto, free):**
+1. **Dedicated `lora_train_27b_v100.py`**: `Qwen3_5ForConditionalGeneration`, targets incl. dense `mlp.*`, no PLE/RAM preflight, explicit lora-only param path — NEON 3.1; both existing scripts are provably non-runnable here (§1).
+2. **NF4+fp16 DDP** with a measured setup gate: bnb sm_70 fwd/bwd + 1-step overflow check added to `v3-prep.sh`, non-zero exit on failure (§4 above; `v3-prep.sh:25-28`).
+3. **Fix `v3_subset.py`**: streaming/reservoir, `MERGE_QWEN4_DONE` gate, replay dedup vs train/val, window-CVE exclusion from **both** files.
+4. **eval=save=50 + WSD-or-horizon-sized decay** for 600-step arms (`qlora_train_qwen4.py:1051` default vs its own spec at `VERIFICATION-PLAN.md:35`).
+5. **Real general-domain control slice** for the >2% forgetting stop and `metric_for_best_model` (`:1321,1372`).
+6. **Paired 50–100-step pilot**: vanilla vs {dropout-0 + NoRA-style + LoRA+ r4} — all near-zero-cost, all hypothesis-tier.
+7. **Re-baseline Heretic** before quoting any v3-vs-v2 delta (`v3-prep.sh:5` vs `EXEC_SUMMARY.md:7`).
+8. Top-3 checkpoint averaging at export.
+
+**Qwen4 paid run:**
+1. **PEFT-before-shard** ordering fix (+ drop `peft_config` from SFTTrainer) — multi-rank lora path is otherwise dead (`:1333-1334,1388,470`).
+2. **Repair the F18/F17 fallout NEON couldn't see**: entry's `--no-ple-on-cpu` break (`entry:133-134`), full_ft-fp32-on-V100 infeasibility, empty `TrainableOnlySave` artifact under wrapped names (`:1482`).
+3. `fsdp2_wrap` honor `--dtype fp16` or hard-abort fp16+multi (`:452`).
+4. eval/save default alignment (50/50) — direct torchrun currently crashes.
+5. T_max derived from horizon; meta `max_steps`/`early_stopped` switched to `eff_max_steps` (`:994,1548,1634`).
+6. Entry: pass `--lr` only when explicitly set (`entry:110`) — 2e-4 on full_ft is a 10× error.
+7. Data integrity: `--pre-cutoff-ids` on replay too (`:1257-1259`), set `--audited-selection-hash` at launch (gate is warn-only when unset, `:425-428`), implement D1 weights or amend D1.
+8. RANK0-guard + barriers on final cleanup/save, DTensor gather before extraction, device-move the gate batch (`:1502-1517,322,1410`).
+   **Do NOT port** to Qwen4: NF4 (withdrawn for fused experts/PLE), DoRA, rsLoRA, LoRA-Pro.
+
+**Bottom line:** NEON's blocking section is ~90% real against the code it read, with two stale cadence items (fixed since), one worsened item (PLE flag), one wrong failure-mode (wrap order crashes loudly; the *silent* variant is the full-FT save filter), and one missed leak (pre-cutoff CVEs via replay in the trainer itself). Its technique section is directionally sound, version-presence claims unverifiable offline, and its single biggest missed opportunity is that DDP-vs-FSDP2 on PCIe-only pluto is not a close call.

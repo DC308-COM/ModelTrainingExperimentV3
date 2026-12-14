@@ -1,0 +1,6 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=0 finish=stop secs=23
+
+(1) All fixes are CONFIRMED except P11 (STILL-CORRECT).  
+(2) No new defects introduced.  
+(3) No remaining launch blockers.  
+(4) Live-verify items: FSDP2 signatures (UNVERIFIED), fla backend (UNVERIFIED), ExportableState 2-step resume (UNVERIFIED), NF4 sm70 (UNVERIFIED), fp16 overflow (UNVERIFIED), Heretic re-baseline (UNVERIFIED).

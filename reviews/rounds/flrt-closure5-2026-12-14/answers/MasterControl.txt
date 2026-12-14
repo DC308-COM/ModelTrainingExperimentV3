@@ -1,0 +1,20 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=604
+
+**CLOSURE 5 VERDICT: NOT CLEAN — surviving code defects block launch.** (`buzz messages send` call was approval-blocked; reporting here.)
+
+**Code defects, most-severe first**
+
+1. **Frozen-suite hash broken (blocker).** `eval/manifest.json:17` pins `71d37b…`, but `eval/time_holdout_post.jsonl:1` hashes `877e62d4…` (18 lines rewrote `expected` to nulls). `eval/run_eval.py:101` strict verify aborts via 77-80; `code/qlora_train_qwen4.py:1293-1297` raises inside `on_save` (1322), so training dies at first save. Claim "manifest regen" STILL-CORRECT.
+2. **Pluto path cannot start.** `scripts/pluto-pilot.sh:8,28-31` feeds `v3_train.jsonl`, already stripped of `satellite`/`2600` by `scripts/v3_subset.py:25,41-46`; `code/lora_train_27b_v100.py:259` calls `filter_holdout(abort_on_zero=True)`, which raises on zero match (`code/qlora_train_qwen4.py:643-650`).
+3. **Selection gate unbindable.** `588604dc…` (`eval/manifest.json:531-534`) was built on reservoir 40k + 8k deduped Wikipedia replay (`scripts/v3_subset.py:69-72,79-87,105`). Trainers construct different selections: 35B weighted 32k main + 8k (`code/qlora_train_qwen4.py:1686-1687,1699-1703,1735-1743`); 27B ≤38k weighted + first 8k undeduped (`code/lora_train_27b_v100.py:265-277,282-283`). `assert_selection_hash` hard-aborts (`code/qlora_train_qwen4.py:525-530`), so R11's "matching v3_subset+audit_v2" (1719-1721) is false; `eval/manifest.json:455` still says PENDING and `eval/audit/audit_v2_by_component.json:1-72` is untracked.
+4. **Nested suites never sha-verified.** `code/qlora_train_qwen4.py:1293` uses `os.path.basename(comp["file"])`, while components are `public_ood/…` (`eval/manifest.json:27,33`).
+5. **Live holdout scoring ignores the frozen prompt.** `eval/eval_runtime.py:138-151` prompts raw text and regex-parses; `eval/scoring.py:256-265,268-287` is used only by `eval/run_eval.py:117,122` → save-point recall uninterpretable.
+6. **S2 null-text crash.** `cve_re.findall(ex.get("text",""))` on None (`code/qlora_train_qwen4.py:673-674`).
+7. **Prep smoke tests wrong class.** `scripts/v3-prep.sh:54,62,67` loads `Qwen3_5ForConditionalGeneration`; base is text-only `Qwen3_5ForCausalLM` (`docs/VERIFICATION-PLAN.md:23`, `code/lora_train_27b_v100.py:219-222`), under `set -euo pipefail` (`scripts/v3-prep.sh:2`). Launch gate requires prep PASS (`eval/manifest.json:475`).
+8. **Soup / wrap edge defects.** `code/lora_train_27b_v100.py:372-377` may average stable-phase ckpts; `--fsdp-layer-cls` false-aborts after AC wrap (`code/qlora_train_qwen4.py:1796,569-575`).
+
+**Claimed fixes CLEAN (FIXED, cited):** fp32 trainable-only upcast (289-300,324-326,563); rank0-only load (1620-1628,1881); uniform val carve (1700-1703; 265-269; v3_subset 69-72); D10 gates in 27B (254-263,282-283,326-328); prune non-empty guard (1040-1045); pre-cutoff hard abort + no-source-guard (1461-1465,1673-1679,666-676); entry forwarding incl `--resume` (159-175); ZeRO-3 purge (`docs/QWEN4-35B-TRAINING-PLAN.md:29`); router single-attach (1091-1097); cooldown continuation + scheduler rebuild (1220-1243,2032-2053; 27B 142-148,354-375); DeltaW soups (354-410,2077-2092); null handling (`eval/scoring.py:140-160`; `eval/eval_runtime.py:92-101,147-148`).
+
+**Blocker rank:** 1→3 above; then 7; then 4/5/8.
+
+**Declared gate-time LIVE-VERIFY, not code defects:** FSDP2 signatures/PLE device (1876-1877), fla backend (983-984), generation harness + judge (1252-1253), cooldown endpoint (2042-2043), ExportableState 2-step resume (1153-1166; 27B 84-93), NF4 sm70 (`scripts/v3-prep.sh:32-50`), fp16 overflow (51-78), Heretic re-baseline (`scripts/pluto-pilot.sh:33-34`).

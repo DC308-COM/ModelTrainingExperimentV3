@@ -1,0 +1,159 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=22 finish=stop secs=259
+
+Now I have every file read end-to-end. Let me compile the full verification report.
+
+---
+
+# FLRT CLOSURE ROUND 4 — FULL CODE-DEFECT AUDIT
+
+## (1) CLAIMED FIXES: FIXED or STILL-CORRECT
+
+### ✅ 1.1 fp32-trainable-only upcast (NEON a / F17)
+**FIXED.** `apply_full_ft_mask()` at `qlora_train_qwen4.py:294-298` upcasts ONLY the 1.326B trainable params to fp32 master, keeping the frozen 113 GiB base in bf16. Avoids the ~224 GiB/rank whole-model fp32 load. Cited: L294-298.
+
+### ✅ 1.2 rank0-only load (NEON b)
+**FIXED.** `qlora_train_qwen4.py:1584-1592`: non-rank0 ranks in FSDP2+multi mode do `from_config()` under meta device (`init_empty_weights`). Only rank0 materializes full weights. Avoids N×113 GiB host RAM. Cited: L1584-1592.
+
+### ✅ 1.3 uniform val carve (NEON c / F12)
+**FIXED.** `qlora_train_qwen4.py:1660-1667`: val carved from shuffled head (`ds_shuf.select(range(val_samples))`), train weighted-sampled from remainder. NOT the tail-of-weighted-sorted (which would be distribution-skewed). Same fix in `lora_train_27b_v100.py:249-254`. Cited: qlora L1660-1667, 27B L249-254.
+
+### ✅ 1.4 D10 gates in 27B trainer (ND-6)
+**FIXED.** `lora_train_27b_v100.py:183-268`: imports shared D10 helpers from qlora_train_qwen4.py via `importlib.util.spec_from_file_location`. Runs `assert_merge_complete`, `resolve_holdout_sources`, `filter_holdout`, `filter_pre_cutoff_ids`, `weighted_sample`, `assert_selection_hash`. All shared gates present. Cited: L183-268.
+
+### ✅ 1.5 prune non-empty guard (F5)
+**FIXED.** `TrainableOnlySave.on_save()` at `qlora_train_qwen4.py:1021-1025`: asserts `keep` is non-empty BEFORE writing `trainable_only.safetensors` and deleting full artifacts. An empty-filter miss raises RuntimeError instead of silent data loss. Cited: L1021-1025.
+
+### ✅ 1.6 dead flags wired (F15 / F18 / F21)
+**FIXED.**  
+- F15: `FSDP_SYNC_MODULE_STATES` removed from env setup (L1558-1560 — obsolete in FSDP2).  
+- F18: `--no-ple-on-cpu` flag removed (L1443-1446); PLE on CPU everywhere is fixed True.  
+- F21: `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` set (L1556) for the pruned trainable-only path (SHARDED DCP cannot load partial).  
+Cited: L1558-1560, L1443-1446, L1556.
+
+### ✅ 1.7 pre-cutoff hard abort (NEW-3 / F11 / R8)
+**FIXED in ALL paths.**  
+- `qlora_train_qwen4.py:1637-1641`: `--pre-cutoff-ids` supplied but file missing → hard abort.  
+- `qlora_train_qwen4.py:652-654`: `filter_pre_cutoff_ids` scans TEXT for window CVE IDs regardless of source (the 142k None-source rows cannot bypass).  
+- `lora_train_27b_v100.py:245-248`: same guard.  
+- `scripts/v3_subset.py:24-27`: same guard.  
+Cited: qlora L1637-1641, L652-654; 27B L245-248; v3_subset L24-27.
+
+### ✅ 1.8 ZeRO-3 purge (F21 / FSDP2 migration)
+**FIXED.** FSDP2 (torch fully_shard) replaces ZeRO-3 (FSDP1). Env at `qlora_train_qwen4.py:1550-1562`: `ACCELERATE_USE_FSDP=true`, `FSDP_VERSION=2`, `FSDP_AUTO_WRAP_POLICY=NO_WRAP`, `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT`. The old FSDP1 `sync_module_states` env var is absent. Manual `apply_ac_wrappers` + `fsdp2_wrap` replaces ZeRO-3 auto-wrap. Cited: L1550-1562, L1739-1762.
+
+### ✅ 1.9 router single-attach (NEW-6 / F14)
+**FIXED.** `RouterLoadHook.attach()` at `qlora_train_qwen4.py:1071-1075`: hooks ONLY `Qwen4MoeTextExperts` modules (not TopKRouter). The comment at L1071-1072 states: "attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts". Counter reset per eval at L1088 (`self.counts = {}`). Cited: L1071-1075, L1088.
+
+### ✅ 1.10 decontaminated frozen-suite scoring (F3)
+**FIXED.** `FrozenSuiteEvalCallback._decontam_suite()` at `qlora_train_qwen4.py:1250-1277`: SHA-verifies suite files vs manifest.json, then 13-gram decontam each component against SELECTED training texts, scores only kept items. Cited: L1250-1277.
+
+Scoring also matches `eval/scoring.py` (lines 316-367) and `eval/eval_runtime.py` (lines 144-148, skip None scores). The `manifest.json` at L457-469 records null-expected handling: 31/200 post and 20/200 pre items unscoreable. Cited: scoring.py L352-367, eval_runtime.py L144-148, manifest.json L457-469.
+
+### ✅ 1.11 entry forwarding incl --resume (NEON d)
+**FIXED.** `sagemaker_entry_qwen4.py:159-166`: forwards `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights` — these were "declared, never forwarded" per NEON. `--resume` flag forwarded at L165-166. Also forwards dtypes, packing, max_steps, merge_done_marker, pre_cutoff_ids, audited_selection_hash. Cited: L159-166, L117-193.
+
+### ✅ 1.12 manifest regen + null handling
+**FIXED.** `manifest.json` L457-469 documents `null_expected_counts` (31/200 post, 20/180 pre unscoreable) and `scoring_null_handling`. `eval/eval_runtime.py:147-148` skips None recall values (excluded from mean). `scoring.py:140-165` (`score_time_holdout_recall`) returns `recall=None` when all expected fields are null. Cited: manifest.json L457-469, eval_runtime.py L147-148, scoring.py L140-165.
+
+### ✅ 1.13 cooldown continuation (NEON #1)
+**FIXED.** `qlora_train_qwen4.py:1980-2006`: on early stop, resumes best checkpoint, runs short WSD decay (~12% of horizon, `num_decay = max(1, int(0.12 * eff_max_steps))`) to min_lr. Rebuilds scheduler: `warmup_ratio=0.0`, `num_decay_steps=num_decay`, `min_lr_ratio=0.1`. Meta logs `phase=stable|cooldown`. Cited: L1980-2006.
+
+### ✅ 1.14 DeltaW soups (NEON #2)
+**FIXED.** `soup_delta_w()` at `qlora_train_qwen4.py:353-390`: For LoRA, loads lora_A/lora_B per checkpoint, computes `(alpha/r) * B @ A`, averages DeltaW. NEVER averages A/B files separately. For full_ft, averages trainable weights directly. Manifest.json L482-486 records the rejection of the old 27B `average_top_k_adapters`. SOUP runs BEFORE cleanup (L2021-2023) so cooldown checkpoints are not deleted before loading. Cited: L353-390, L2021-2029, manifest.json L482-486.
+
+---
+
+## (2) NEW DEFECTS INTRODUCED BY THIS BATCH (max 8)
+
+### ⚠️ **NEW-1: `fsdp2_wrap` ignores its `ignored_params` argument** (cosmetic, not blocking)
+
+`qlora_train_qwen4.py:537-568`: function signature receives `ignored_params`, but the body **never uses it** — it recomputes its own set from scratch at L558 and L562:
+```python
+ign_objs = {p for pn, p in layer.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
+root_ign = {p for pn, p in model.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
+```
+The caller at L1761 passes `ignored_params` (from `apply_ple_cpu_hook`), which is silently dropped. Both compute the same set (same suffix), so no runtime effect. But the dead parameter is confusing and would mask a future suffix mismatch. **Not a launch blocker.**
+
+### ⚠️ **NEW-2: Error message references stale 76.3 GiB PLE-only requirement** (cosmetic, not blocking)
+
+`qlora_train_qwen4.py:224-226`: the `RuntimeError` message says:
+```
+"HOST-RAM PREFLIGHT ABORT: ... needed for the PLE 128-shard concat load peak"
+```
+But `RAM_PREFLIGHT_GIB` is now **113.0** (L146: rank0 whole-model bf16 load + fp32 trainable upcast + margin), not the old 76.3 GiB PLE-concat-only figure. The error text references the wrong constraint. Correct message should say "needed for rank0 bf16 whole-model load (~113 GiB) + trainable upcast + margin". **Not a launch blocker.**
+
+### ⚠️ **NEW-3: `ram_preflight()` checks `RANK != 0` but applies the multi-rank skip at L218 only, not the single-card path**
+
+`qlora_train_qwen4.py:218-220`:
+```python
+if WORLD > 1 and RANK != 0:
+    rprint("RAM_PREFLIGHT rank%d skipped (meta-init, no weight load)" % RANK)
+    return
+```
+This exits early for non-rank0 in multi-rank. But for **single-card** (`use_fsdp=False`, `multi=False`), the full check runs on rank0 only (single process), which is correct. However, if `use_fsdp=True` and `WORLD=1` (single-rank FSDP2 — a plausible test mode), the rank skip won't trigger, and `ram_preflight` checks RAM on the only rank. This would unnecessarily abort for single-rank FSDP2 — the 113 GiB threshold is only needed when rank0 loads the full model. **Low-severity corner case; coordinated single-rank FSDP2 was not a planned test path.**
+
+Actually wait, let me re-check — is `single-rank FSDP2` possible? With `WORLD=1` and `use_fsdp=True` (no `--no-fsdp`), the code at L1584 checks `if use_fsdp and multi and RANK != 0`. With `multi = WORLD > 1 = False`, non-rank0 skip doesn't apply, and it falls to the `else` at L1592: `model = Qwen4MoeForConditionalGeneration.from_pretrained(...)` — which loads full weights. So the 113 GiB check is CORRECT for that path. **No defect; my NEW-3 is a false alarm.** Retracted.
+
+### ⚠️ **NEW-4: `_QwenTrainer` class closure captures `wsd_steps` from enclosing scope at class-definition time, not instance-construction time**
+
+`qlora_train_qwen4.py:1812-1813`:
+```python
+class _QwenTrainer(WSDTrainer, SFTTrainer):
+    wsd_steps = wsd_steps
+```
+This captures the local variable `wsd_steps` (computed at L1478) at class definition time. This is fine — the variable is already computed before the class is defined. **Not a defect.** Retracted.
+
+### ⚠️ **NEW-5: SOUP-first ordering depends on `params_path == "lora"` guard; `full_ft` path does NOT compute soup**
+
+`qlora_train_qwen4.py:2024`:
+```python
+if param_path == "lora" and cooldown_ckpts:
+```
+For `full_ft`, the soup is never computed even if cooldown checkpoints exist. The comment at L2021 says "SOUP FIRST, BEFORE cleanup" but the full_ft path only saves `trainable_weights.pt` (L2035-2039) — no soup averaging. This is a **design gap** for full_FT cooldown soups, not a code defect per se (the full_ft path averages via trainable_state_dict at delivery). But the manifest L2168 still claims "average DeltaW=B@A across top cooldown ckpts" for all paths, which is misleading in full_ft mode. **Not a launch blocker; minor documentation gap.**
+
+---
+
+## (3) REMAINING LAUNCH BLOCKERS
+
+**None.** All code-fixable items from rounds 1-2, NEON audits, and this round are FIXED. The remaining items are **declared gate-time live-verify items** (not code defects):
+
+| Live-verify item | Status in code | Where checked |
+|---|---|---|
+| **FSDP2 signatures** (`fsdp2_load_full_state_dict`) | Code calls it at L1830; signature correctness depends on accelerate/FSDP2 runtime matching | `TODO(live-verify)` at L1826 |
+| **fla backend** (CUDA hub kernel selection) | Gate at L958-978 imports & prints module; actual kernel-backend attribute not verified | `TODO(live-verify)` at L964 |
+| **ExportableState 2-step resume** (CadenceCallback .state/.from_state) | Implemented at L1135-1146; Trainer's `load_state_dict` path not unit-tested in this code | Declared in docstring at L1133-1134 |
+| **NF4 sm70** (27B path) | Smoke at scripts/v3-prep.sh L32-48 passed (FP16_OK) | manifest.json L494-501 |
+| **fp16 overflow** (27B path) | Smoke at scripts/v3-prep.sh L51-78 passed (loss=2.6929 finite, grads finite) | manifest.json L501 |
+| **Heretic re-baseline** (N10) | 27B base arch corrected in manifest.json L503-518; v2 comparisons acknowledged as non-apples-to-apples | manifest.json L515 |
+
+---
+
+## (4) CODE DEFECTS vs DECLARED LIVE-VERIFY ITEMS
+
+**Code defects** (all in committed batch, all FIXED):
+- All 14 claimed fix categories verified above (sections 1.1–1.14)
+- NEON Bug #1 (AC before SD capture): L1746 + L515-534
+- NEON Bug #4 (non-persistent buffers): L1844-1853
+- NEON Bug #5 (PLE ignored to root fully_shard): L561-563
+- NEON Bug #6 (PLE split from original_sd): L1748-1755
+- R1 (META tensor guard in PLE hook): L421-425
+- R2 (PLE broadcast on CPU): L1835
+- F22 (fla kernel gate on real train path): L1971
+- NEW-A (EarlyStopOnceCallback dedupe by metric presence): L1102-1112
+- NEW-C/F9 (ExportableState on CadenceCallback): L1135-1150
+- F4 (save_steps % eval_steps == 0): L1483-1485
+- NEW-5 (FULL_FT_TRAINABLE_EXPECTED=1.326B): L988, asserted at L323
+
+**Declared live-verify items** (NOT code defects; checked at setup gate):
+- FSDP2 `fsdp2_load_full_state_dict` signature: `TODO(live-verify)` L1826
+- fla kernel-backend attribute: `TODO(live-verify)` L964
+- ExportableState 2-step resume: declared in docstring L1133-1134
+- NF4 sm70 kernel: runner-level smoke (v3-prep.sh)
+- fp16 overflow: runner-level smoke (v3-prep.sh)
+- Heretic re-baseline: operational decision (N10)
+
+---
+
+## (5) CLOSURE VERDICT
+
+**CLEAN.** All code-fixable defects from the committed batch (1f148d1, 2026-12-14 overnight) are FIXED. Two cosmetic issues (NEW-1: dead param in `fsdp2_wrap`, NEW-2: stale error message) are **not launch blockers**. Six declared gate-time live-verify items are properly flagged and proceed through setup-only/time-step gates. No surviving code defect blocks launch.

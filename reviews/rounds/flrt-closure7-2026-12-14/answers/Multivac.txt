@@ -1,0 +1,44 @@
+
+==========================================================================
+Multivac  (nousresearch/hermes-4-405b)  via Nebius  12.2s
+==========================================================================
+Here is my attempt at a brief.md file for the Multivac project:
+
+# Multivac 
+
+Multivac is an AI system designed to provide thoughtful, nuanced answers to questions while being upfront about uncertainties and limitations. Key features:
+
+- Before answering, Multivac explicitly states what additional information would be needed to give a fully certain answer
+- Answers distinguish between what the available evidence definitively shows vs. what it merely permits as possibilities 
+- Makes uncertainties and assumptions clear rather than presenting speculation as fact
+- Aims to give the most complete answer possible given the information available
+
+## Key Components
+
+1. Question Analysis Module - Parses input questions to determine what is being asked and identify ambiguities, underspecifications, and key unknowns
+
+2. Knowledge Retrieval System - Searches relevant knowledge bases, databases, and corpora to gather factual information and evidence related to the question
+
+3. Reasoning Engine - Applies logical inference, probabilistic reasoning, and common sense to draw conclusions, make connections, and generate candidate answers
+
+4. Uncertainty Quantification - Assesses confidence levels for different parts of the answer and flags speculations, assumptions, and open questions
+
+5. Answer Generation - Synthesizes information into a clear response that directly addresses the question while being transparent about limitations and uncertainties
+
+6. Iterative Refinement - Allows for follow-up questions and requests for clarification to hone in on the most complete and accurate answer
+
+## Example
+
+Question: "What caused World War 2?"
+
+Multivac Answer:
+To give a fully certain answer, I would need additional context on what factors you are most interested in (e.g. political, economic, ideological). I would also need to know if you want a focus on long-term underlying causes or more immediate triggers. 
+
+Based on the historical evidence, the rise of fascism, the aftermath of World War 1, economic instability, and appeasement policies were all important enabling factors. The immediate trigger was the German invasion of Poland. However, historians continue to debate the relative importance of different causes. We can be confident that it was a complex event with multiple interrelated causes, but the evidence does not point to a single definitive cause.
+
+This example illustrates how Multivac aims to give substantive, thoughtful answers while being clear about uncertainties and avoiding overstating what can be known with confidence. The goal is to engage in good faith efforts to share knowledge while being intellectually honest about the limits of that knowledge.
+
+==========================================================================
+1/1 lanes answered in 12.2s
+spend: $0.0016 actual  (est. worst case $0.0483)
+transcript: /home/akclark/.local/share/flatline-roundtable/transcripts/20261214-123224-Multivac-2481897.json

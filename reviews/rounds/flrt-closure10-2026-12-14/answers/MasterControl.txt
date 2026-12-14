@@ -1,0 +1,21 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=510
+
+**Posting unavailable:** no `buzz messages send` tool is exposed to this session, and every `buzz` CLI invocation returned "This command requires approval"; the channel post therefore did not happen. Report below for relay.
+
+Prior reviewer/commit material (`reviews/brief-closure.md:1590`, `3bed940` message) was read first; all findings below are verified against committed source. Legend: C=`code/qlora_train_qwen4.py`, B=`code/lora_train_27b_v100.py`, E=`code/sagemaker_entry_qwen4.py`, M=`eval/manifest.json`, R=`eval/eval_runtime.py`, S=`eval/scoring.py`, V=`scripts/v3_subset.py`, P=`scripts/v3-prep.sh`, N=`scripts/n10_base_rebaseline.py`, D=`docs/QWEN4-35B-TRAINING-PLAN.md`.
+
+**VERDICT: round 10 NOT CLEAN — 35B launch stays blocked.**
+
+**(1) Claimed fixes — FIXED:** trainable-only fp32 upcast (C:319-325, C:1897); rank0-only load (C:1917-1925); uniform val carve (C:2019-2026, B:307-312, V:69-72); 27B D10 gates (B:288-306,341-347,351-364,403-409); prune non-empty guard (C:1077-1082); dead flags + `--resume` (E:163-204); pre-cutoff hard abort, no source bypass (C:1996-2002, C:703-711, B:303-306, V:28-32); ZeRO-3 purge (D:29); router single-attach (C:1203-1209); decontaminated suite scoring (C:1502-1573,1582-1623, S:352-372); manifest regen + null handling (M:549-551,486, R:101-110,183-185); cooldown (C:2413-2462, B:443-477); DeltaW soups (C:389-445,2480-2485,2493-2495, B:482-490). **PARTIAL:** manifest `selection_gate.audit_v2` still "PENDING" (M:472) and gate_list 76.3 GiB (M:468) vs code 113/153/160 (C:149,245,232); at-save time_holdout prompt is raw advisory text (R:162-177), not `time_holdout_model_prompt` (S:256-265) → field recall ~0. Both pre-existing, not launch-blocking.
+
+**(2) NEW defects, batch 11 (3bed940), most severe first:**
+1. **Z3 momentum N-1 bug.** `inner_state.pt` saved rank0-only (C:1127-1133) from sharded DTensor masters (C:1333-1337, C:1106-1109), but `restore_masters` loads it on ALL ranks (C:1166-1168). Cooldown resume-from-best (C:2445) gives ranks 1..N-1 rank0's exp_avg/exp_avg_sq → wrong AdamW updates for 3/4 of 1.326B trainables; the Z3 persistence claim fails.
+2. **Z4 under-budgeted broadcast.** Non-rank0 need 160 GiB (C:232), rank0 153 (C:245), checked once pre-load (C:1858); at broadcast rank0 holds ple_sd + 40 GiB pickle buffer and 3 peers hold 40 GiB each (C:2230-2246, C:153-154) ≈190 GiB. Failure: 160–189 GiB MemAvailable passes preflight, then host OOM.
+3. **Z1 reshard assumes equal shards.** `full[rank*n:(rank+1)*n]` with global rank and `local.shape[0]`, no padding trim or mesh-rank map (C:1149-1159) → shape mismatch on padded/sub-mesh shards at resume.
+4. N10: `%.4f % gsm_acc` crashes if gsm empty → None (N:59-64). Minor.
+
+Z2 dict choices verified against `eval/public_ood/cybermetric_500.jsonl:1` — clean. Clean categories: entry forwarding, prune guard, pre-cutoff abort, holdout/carve, router attach, soup structure.
+
+**(3) Blockers ranked:** defects 1–3; then operator gates — `--audited-selection-hash` REQUIRED on real runs (C:554-561, E:185-186), quotas PENDING (D:18-27), compute pick pluto/27B-first (M:487-492).
+
+**(4) NOT code defects — declared gate-time live-verify:** FSDP2 signature/gloo subgroup (C:2225-2226,2234), fla backend (C:1020-1021,2308,2400), ExportableState 2-step resume (C:1269-1284,2198,2403-2411, M:693,707), NF4 sm70 (P:32-50), fp16 overflow (P:51-78), Heretic re-baseline (N:1-7, M:492).

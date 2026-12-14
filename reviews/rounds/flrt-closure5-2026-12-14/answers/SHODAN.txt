@@ -1,0 +1,51 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=458
+
+## SHODAN — FLRT closure round 5
+
+Runtime (as instructed): DeepSeek `deepseek-v4.1-flash` via the Alibaba Model Studio Token Plan through Codex CLI. OMI `recall-note` was blocked ("interactive approval is unavailable in exec mode"), so I proceeded from the bootstrap capsule; note that as a degraded-input caveat, not a pass.
+
+**Verdict: NOT CLEAN.** Three launch paths hard-abort on code, and the eval suite cannot be scored as shipped. The tree also is not what the brief says it is: at `13ed41e` `eval/manifest.json` still says `audit_v2 = PENDING` (`eval/manifest.json:455`); the `audit_v2` block and a 36-line edit to `time_holdout_post.jsonl` exist only as uncommitted working-tree changes (`git status`: `M eval/manifest.json`, `M eval/time_holdout_post.jsonl`, `?? eval/audit/audit_v2_by_component.json`). No `git fetch` run (read-only/network-restricted sandbox).
+
+### Claimed fixes
+
+- **fp32-trainable-only upcast — FIXED.** `code/qlora_train_qwen4.py:296-299` upcasts only unfrozen target params; base stays bf16. Guard against the 1.326B constant at `:324-326`. Residual risk is the mixed-dtype FSDP group (gate item, below).
+- **rank0-only load — IMPLEMENTED, with caveats.** `:1621-1626` meta-inits non-rank0; rank0 loads full and captures. Two unaddressed costs: non-rank0 `from_config` gets no `dtype` (meta params default fp32), and rank0 capture clones the whole SD (`:1801-1809`).
+- **Uniform val carve — FIXED.** Shuffle-then-head at `:1700-1703`, before weighted sampling.
+- **D10 gates in 27B trainer — NOT FIXED (see defect 3).** Main-corpus filters are wired (`code/lora_train_27b_v100.py:254-263`) but the shipped pilot feeds an already-filtered subset, and replay is neither filtered nor deduped (`:270-279`).
+- **Prune non-empty guard — FIXED.** `code/qlora_train_qwen4.py:1040-1046` refuses to delete artifacts on a zero-tensor match.
+- **Dead flags wired — FIXED in the entry.** Forwarding loop `code/sagemaker_entry_qwen4.py:158-176` (`general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`, `resume`, `merge_done_marker`, `audited_selection_hash`, `target_tokens_per_step`). But the entry docstring still tells the operator to set replay to “the original combined_corpus.jsonl,” which contradicts the Wikipedia-replay selection `audit_v2` was computed on (`eval/manifest.json:534` note) — following the doc guarantees a hash mismatch.
+- **Pre-cutoff hard abort — FIXED.** `:1676`, `code/lora_train_27b_v100.py:261-262`, `scripts/v3_subset.py` R8; default file exists (`eval/pre_cutoff_window_ids.json`, 814 KB).
+- **ZeRO-3 purge — vacuous.** No `zero_stage`/DeepSpeed config remains anywhere in `code/`; only a passing comment at `:894`. Meanwhile docs still prescribe `SHARDED_STATE_DICT` (`docs/VERIFICATION-PLAN.md:21`) while code sets `FULL_STATE_DICT` (`:1592`) — doc drift, not a code bug.
+- **Router single-attach — FIXED.** Experts-only attach, `:1094-1097`.
+- **Decontaminated frozen-suite scoring — NOT FIXED (defects 1 and 5).** The decontam re-scoring path exists (`:1280-1307`) but the sha gate is currently unsatisfiable and the generation prompts are wrong.
+- **Entry forwarding incl. `--resume` — FIXED.** `code/sagemaker_entry_qwen4.py:165-166`.
+- **Manifest regen + null handling — PARTIAL.** Null handling is correct (`eval/eval_runtime.py:92-102`, `:146-147`; `eval/scoring.py:score_time_holdout_recall` returns `None` for all-null). The regen is uncommitted, the `time_holdout_post` sha is stale, and quarantine counts disagree (manifest review says 21; `audit_v2` has 27 quarantined: 20+5+2).
+- **Cooldown continuation — FIXED, one caveat.** `:2026-2059` and `code/lora_train_27b_v100.py:356-378` with S3 scheduler rebuild. Caveat: after `load_best_model_at_end`, the adapter written to `final_dir` can be the pre-cooldown best; the deliverable is the soup, not that adapter.
+- **DeltaW soups — FIXED.** `soup_delta_w` (`:354-410`), lora/full_ft wiring (`:2078-2091`), `scripts/merge_full_ft.py` casts fp32→base dtype and asserts full application.
+
+### New / surviving defects (max 8)
+
+1. **Frozen suite mutated without manifest regen — sha gate fails both consumers.** `sha256(eval/time_holdout_post.jsonl) = 877e62d4…` but manifest declares `71d37b50…` (`eval/manifest.json:17`). `eval/run_eval.py:76-82` aborts strict; `code/qlora_train_qwen4.py:1296-1297` raises inside `_decontam_suite`, which `on_save` calls *outside* its try (`:1322`), so training dies at the first save. Failure scenario: any run with `--frozen-suite-dir` crashes ~step 100.
+2. **Replay dedup makes the selection gate unreachable.** `eval/v3_replay_general.jsonl` is exactly 8000 rows; the trainer dedups against `train_main`+val and raises if fewer than 8000 survive (`:1719-1735`). `audit_v2.n_train = 39992` (`eval/manifest.json:534`) implies 8 collisions, i.e. 7992 — so the shipped construction either raises *or* produces 40000 rows, never the audited 39992. Failure scenario: `--audited-selection-hash 5886…` aborts at `:1742`.
+3. **27B D10 gates are incompatible with the declared pilot inputs.** `scripts/pluto-pilot.sh:10-11` feeds `v3_train.jsonl` + `v3_replay.jsonl` into a trainer that (a) requires `MERGE_QWEN4_DONE` beside the corpus dir (`:254`, `:487-497`) — the sentinel lives beside the source corpus, not the subset dir; (b) re-runs `filter_holdout(abort_on_zero=True)` on a subset where satellite/2600 were already removed → “matched ZERO rows” abort (`:259`, `:640-651`); (c) adds 8000 replay rows to 40000/38000 main with no dedup (`:269-277`), so the audited hash cannot match. Failure scenario: the free smoke cannot start at all.
+4. **38 GiB object broadcast on a CPU tensor in the NCCL default group.** `:1886` and `:1896` call `broadcast_object_list(..., device=cpu)`. ProcessGroupNCCL rejects CPU tensors; even if a torch version stages them, it pickles ~38 GiB in one shot on rank0. Failure scenario: the 4-rank AWS path dies immediately after `fully_shard`, i.e. after the expensive load.
+5. **Save-time suite scoring is invalid and its failure is swallowed.** `eval/eval_runtime.py:135-142` builds prompts from `text` only: CyberMetric choices are a separate dict (`eval/public_ood/cybermetric_500.jsonl`), MMLU `answer` is an int → `parse_mcq_letter(2)` raises `AttributeError` (`:40-41`), SecQA has `text:""`/`answer:""` with content under `raw`. `time_holdout` never gets `scoring.time_holdout_model_prompt`. The exception is caught at `code/qlora_train_qwen4.py:1327-1331`, so all components — including the GSM8K regression guard — silently produce nothing. Additionally `batch_generate` encodes a whole component (1319 GSM8K prompts) in one call (`eval/eval_runtime.py:114-115`), which OOMs before that.
+6. **The “general” guard is not held out from replay.** `scripts/pluto-pilot.sh:10-11` uses `v3_replay_general.jsonl` for `--general-val-corpus` while replay training rows come from the subset generated out of that same file; the 512-chunk guard is effectively a subset of replay. The forgetting/PPL signal is contaminated by construction. (The 35B trainer honors whatever path it is given, so this is a launch-config defect.)
+7. **RAM preflight understates rank0’s capture peak.** `RAM_PREFLIGHT_GIB = 113` (`:148`) covers the bf16 load, but rank0 then clones ~106 GiB more into `original_sd`+`ple_sd` while the model is still resident (`:1801-1809`), a ~219 GiB peak. Failure scenario: a host with 130–200 GiB passes preflight and OOMs mid-capture.
+8. **MCQ parser accepts any standalone A–D in the first 40 chars.** `eval/eval_runtime.py:41-42`; verified `parse_mcq_letter("A buffer overflow occurs…") -> "A"`. Failure scenario: free-text explanations score as letter answers, inflating MCQ accuracy.
+
+Minor, not counted: every `eval_steps=100` evaluation runs the full ~2000-row dict set (only `val_general_512` is sliced), not the planned 512-subset cadence; nested `public_ood/*` shas are never verified because `_decontam_suite` uses `basename` (`:1293`); LoRA multi-rank checkpoints still take a FULL_STATE_DICT gather (~113 GB) per save while the entry sizes the volume as 1 GB/ckpt (`code/sagemaker_entry_qwen4.py` F5/F6 block).
+
+### Remaining launch blockers, ranked
+
+1. Selection gate unreachable (defect 2) — blocks the 35B run and the 27B full smoke.
+2. Frozen-suite sha + uncommitted `audit_v2` (defect 1) — blocks `run_eval` and crashes training at first save.
+3. 27B pipeline aborts (defect 3) — blocks the free smoke that is the immediate next step.
+4. CPU object broadcast on NCCL (defect 4) — blocks the 4×L40S path.
+5. Suite scoring invalid (defects 5, 6, 8) — does not block training, but invalidates the scientific claim the run exists to make.
+
+### Code defects vs. declared gate-time live-verify
+
+Code defects: 1–8 above. Declared live-verify items I agree belong at the gate: `fsdp2_load_full_state_dict` signature/PLE device, fla backend attribute, ExportableState two-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline. I would add to that gate list: mixed fp32/bf16 params inside one FSDP2 group (full_ft), `StateDictOptions(ignore_frozen_params)` availability in the pinned torch, `PeftModel` + FULL_STATE_DICT save semantics, and the resume-order question — `create_scheduler(..., optimizer=self.optimizer)` in `_load_from_checkpoint` will raise if transformers calls `_load_from_checkpoint` before optimizer creation (optimizer is then `None`).
+
+Bottom line: the batch fixed the mechanical items it claims, but the two gates that bind the artifact to the data (selection hash, frozen-suite hash) are both currently unsatisfiable, and the 27B smoke cannot start from the shipped pilot script. Round 5 does not close clean.

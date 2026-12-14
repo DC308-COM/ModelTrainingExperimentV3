@@ -1,0 +1,25 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=888
+
+I read the coordinator's round-3 brief (relaying prior audits) and one line of `reviews/brief-closure.md` before auditing; findings below are from committed files. **The `buzz messages send` post was attempted twice but blocked by the permission system ("This command requires approval" / "A variable in this command can't be checked"), so nothing was posted to a channel.** Review follows.
+
+**MasterControl R3 @ff35854 — VERDICT: NOT CLEAN**
+
+**FIXED** (claimed fixes): fp32-trainable-only upcast (`code/qlora_train_qwen4.py:295-299,:146`); rank0-only load (`:1567-1577,:218-220`); uniform val carve (`:1645-1649`; `code/lora_train_27b_v100.py:234-239`); pre-cutoff hard abort in both trainers (`:1621-1626`; `code/lora_train_27b_v100.py:230-233`); ZeRO-3 purge (`docs/QWEN4-35B-TRAINING-PLAN.md:29`; `docs/VERIFICATION-PLAN.md:64`); router single-attach (`:1059-1068`); entry forwarding incl `--resume` (`code/sagemaker_entry_qwen4.py:153-163`); prune non-empty guard as written (`:1009-1013`); cooldown continuation (`:1960-1988`); soup-before-cleanup (`:2003-2011`); suite decontam (`:1235-1262`); manifest regen + null handling (`eval/manifest.json:457-469,:17,:23,:61`; `eval/eval_runtime.py:141-143`; 31/20 null counts confirmed; sha256 values match suite files).
+
+**STILL-CORRECT**: "dead flags wired" — `--wsd-steps`/`--wsd-decay-steps` (`:1384-1387`) unforwarded (`code/sagemaker_entry_qwen4.py:153-163`); 27B `--gsm8k-val`/`--frozen-suite-dir` (`code/lora_train_27b_v100.py:164-165`) unused. "DeltaW soups" — `dw=B@A` (`:379`) omits (alpha/r)=2 (`:1599`; `code/qlora_train_v2.py:227`) → exact merge 2× under-applied. "pre-cutoff hard abort" — `scripts/v3_subset.py:23` silently empties IDs on missing path, leaking the window.
+
+**NEW DEFECTS (ranked)**
+1. AC-wrapper FQNs break prune: docstring states `_checkpoint_wrapped_module.` FQNs (`:505`); lambda `:1939-1940` uses anchored `LORA_TARGETS` (`:126-131`) → `keep` empty → `:1011` raises at first save. Default `full_ft` multi-rank (`:1450`) aborts at step 100.
+2. Rank0 clone/broadcast RAM: `:1736-1744` clones full SD (~113 GiB, `:146`) before meta; `:1819-1825` broadcasts the 38.15 GiB PLE dict via `broadcast_object_list` and assigns per rank (`docs/QWEN4-35B-TRAINING-PLAN.md:47`). Preflight 113 GiB (`:222`) passes, then OOM.
+3. 27B general guard dead: KEY `eval_general_512_loss` (`code/lora_train_27b_v100.py:68`) vs dict key `val_general_512` (`:257`) and metric `eval_general_512_ppl` (`:276`); callback never fires (`:83`), `EarlyStopOnGeneral` never ticks (`:101`), `load_best_model_at_end` (`:275`) lacks the metric → no early stop, no forgetting guard.
+4. `v3-prep.sh` fp16 smoke wrong arch: `Qwen3_5ForConditionalGeneration` + `language_model` regex (`scripts/v3-prep.sh:54,62,67`) vs text-only `Qwen3_5ForCausalLM`/`model.layers.N` (`code/lora_train_27b_v100.py:189-190`; `eval/manifest.json:505,511`); with `set -euo pipefail` (`scripts/v3-prep.sh:2`) prep aborts.
+5. Selection hash cannot bind: `scripts/v3_subset.py:58-61,94` hashes 40k train + 8k replay; 27B carves another 2k (`code/lora_train_27b_v100.py:236-237`) and samples `:239,:241-243` → 38k+8k; `:248-249` with `code/qlora_train_qwen4.py:479-501` abort/mismatch.
+6. SHA-verify skipped: `:1248` `basename()` collapses `public_ood/...` (`eval/manifest.json:27-63`) → `os.path.exists` false at `:1249`; `__init__` loads only top-level jsonl (`:1220-1224`).
+7. `cooldown_ckpts` last-3 overall (`:1984-1987`), not cooldown-only; 27B `ExportableState` uses dead `state_dict` pattern (`code/lora_train_27b_v100.py:75-80`; cf `code/qlora_train_qwen4.py:1121`).
+8. Cutoff gate matches only `time_holdout`/`time-holdout`/`temporal` (`:841-845`) while items are `time_holdout_post`/`_pre` (`eval/time_holdout_post.jsonl`; `eval/manifest.json:17,23`) → enforcement absent there.
+
+**LAUNCH BLOCKERS (ranked)**: (1) `audit_v2` PENDING + hard selection gate (`eval/manifest.json:455,:446,:475`); (2) defect 4; (3) defect 5; (4) defect 3; (5) defects 1-2 on Qwen4 paid path. Non-blocking code defects: 6, 7, 8, WSD flags, soup scaling (delivery-time).
+
+**DECLARED GATE-TIME LIVE-VERIFY, NOT CODE DEFECTS**: FSDP2 signatures (`:1811,:1815`), fla backend (`:946-967,:1953`), ExportableState 2-step resume (`:1121-1139`), NF4 sm70 (`scripts/v3-prep.sh:35-50`; `eval/manifest.json:497-501`), fp16 overflow (`scripts/v3-prep.sh:51-78`; `eval/manifest.json:501`), Heretic re-baseline (`eval/manifest.json:475`), earlyoom/RAM/merge-marker checklist (`scripts/pluto-prelaunch-check.sh:12-40`; `code/qlora_train_qwen4.py:452-467`).
+
+**CLEAN CATEGORIES (explicitly)**: manifest hash/null regen, ZeRO-3 purge, router single-attach, entry forwarding, soup ordering, cooldown scheduling, uniform val carve, rank0-only load code-level, fp32 upcast, prune guard, suite decontam. Surviving code defects block launch → round 3 does **not** close CLEAN.

@@ -1,0 +1,175 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=29 finish=stop secs=183
+
+## FLRT CLOSURE ROUND 7 — VERIFICATION REPORT
+
+I've traced every claimed fix through the committed files. Here's the detailed audit.
+
+---
+
+### (1) EACH CLAIMED FIX — VERIFIED or STILL-CORRECT
+
+| # | Claim | File & Lines | Verdict |
+|---|---|---|---|
+| **F1** | **fp32-trainable-only upcast** (NEON a) | `qlora_train_qwen4.py:308–311` — `if p.dtype != torch.float32: p.data = p.data.float()` inside loop over `mods[n].parameters(recurse=False)` for matched targets only | ✅ **FIXED**. Only the trainable modules' direct params (weight/bias) are upcast; frozen base untouched. **Caveat:** Under FSDP2 `MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32)`, the shard is re-cast to bf16 anyway — the `p.data.float()` is redundant for FSDP2 path. The *actual* fp32 master lives in `Fp32MasterOptimizer`. Single-card (`--no-fsdp`) path benefits directly. Not a defect — both paths are covered. |
+| **F2** | **rank0-only load** (NEON b) | `qlora_train_qwen4.py:1742–1748` — `if use_fsdp and multi and RANK != 0: model = Qwen4MoeForConditionalGeneration.from_config(_cfg)` with `init_empty_weights()` | ✅ **FIXED**. Non-rank0 ranks get meta-init, avoiding N×113 GB host RAM. |
+| **F3** | **uniform val carve** (NEON c) | `qlora_train_qwen4.py:1844–1851` — `ds_shuf = ds.shuffle(seed=args.seed); val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf)))); train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf))); train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)` | ✅ **FIXED**. Uniform shuffle → head-val, then weighted training from remainder. Mirrored in `lora_train_27b_v100.py:283–284`. |
+| **F4** | **D10 gates in 27B trainer** (ND-6) | `lora_train_27b_v100.py:264–301` — calls `_shared.assert_merge_complete`, `_shared.resolve_holdout_sources`, `_shared.filter_holdout`, `_shared.filter_pre_cutoff_ids`, `_shared.assert_selection_hash` | ✅ **FIXED**. All D10 gates shared via `_shared` import. |
+| **F5** | **prune non-empty guard** (F5/F6) | `qlora_train_qwen4.py:1055–1059` — `if not keep: raise RuntimeError("F5: trainable-only prune matched 0 tensors...")` | ✅ **FIXED**. Prevents data loss on name-filter miss. |
+| **F6** | **dead flags wired** (NEON d) | `sagemaker_entry_qwen4.py:164–170` — forwards `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights` plus `--resume` (line 171) and `--no-cooldown` (line 173) | ✅ **FIXED**. All declared-but-unwired args now forwarded. |
+| **F7** | **pre-cutoff hard abort** (NEW-3) | `qlora_train_qwen4.py:1821–1825` — `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing...")`. Also `lora_train_27b_v100.py:279–281`. | ✅ **FIXED**. File-missing → hard abort, never silent skip. |
+| **F8** | **ZeRO-3 purge** (F15) | `qlora_train_qwen4.py:1715,1717-1718` — `FSDP_SYNC_MODULE_STATES` removed, `FSDP_CPU_RAM_EFFICIENT_LOADING` enabled (line 1715). Comment documents removal. | ✅ **FIXED**. No stale FSDP1 env vars. |
+| **F9** | **router single-attach** (NEW-6) | `qlora_train_qwen4.py:1105–1111` — `for n, m in model.named_modules(): if type(m).__name__ == "Qwen4MoeTextExperts":` hooks only Experts (not TopKRouter) | ✅ **FIXED**. No double-count. |
+| **F10** | **decontaminated frozen-suite scoring** | `eval/scoring.py:1–12` (changelog), `186–201` (balanced-brace `\boxed{}`), `104–121` (tightened parse_cve_expected regexes), `260–265` (judge_prompt no ground-truth leakage), `140` (CWE separated), `295–310` (wilson_ci) | ✅ **FIXED**. All 4 fixes verified. |
+| **F11** | **entry forwarding incl `--resume`** | `sagemaker_entry_qwen4.py:171–172` — `if str(hp.get("resume", "false")).lower() == "true": cmd.append("--resume")` | ✅ **FIXED**. |
+| **F12** | **manifest regen + null handling** | `eval/manifest.json` — `audit_v2.selection_hash = "588604dccb..."`, `null_expected_counts` documents 31/200 post + 20/200 pre unscoreable | ✅ **FIXED**. |
+| **F13** | **cooldown continuation** (NEON #1) | `qlora_train_qwen4.py:2191–2231` — early stop detected → resume best checkpoint + short WSD decay (12% horizon); cooldown ckpts tagged with `phase.json`, top 3 used for soup. Also `lora_train_27b_v100.py:360–390`. | ✅ **FIXED**. |
+| **F14** | **DeltaW soups** (NEON #2) | `qlora_train_qwen4.py:367–410` — `soup_delta_w()` computes `scaling * (B @ A)` for LoRA / average weights for full_ft. Soup before cleanup ordering enforced at lines 2224–2232. | ✅ **FIXED**. |
+
+---
+
+### (2) NEW DEFECTS INTRODUCED BY THIS BATCH (max 8)
+
+#### **BLOCKING DEFECT 1: `_full_ft` set AFTER optimizer creation → Fp32MasterOptimizer NEVER executes**
+
+**Location:** `code/qlora_train_qwen4.py:2020–2027`
+
+**Description:** The class `_QwenTrainer(WSDTrainer, SFTTrainer)` is defined at line 2020–2022, then instantiated at line 2023:
+```python
+trainer = _QwenTrainer(model=model, args=sft, ...)
+trainer._full_ft = (param_path == "full_ft")  # line 2027 → AFTER
+```
+`SFTTrainer.__init__` → `Trainer.__init__` → `create_optimizer()` runs *inside the constructor*. `WSDTrainer.create_optimizer()` (line 1283) checks:
+```python
+if getattr(self, "_full_ft", False) and self.optimizer is None:
+```
+Since `_full_ft` does not exist as an instance attribute at constructor time, `getattr` returns `False`. The `Fp32MasterOptimizer` is **never created**. The default `adamw_torch` optimizer (line 1648) is used on bf16 FSDP shards with fp32 optimizer states (standard AdamW). The entire fp32-master-weight scheme is dead code.
+
+**Failure scenario:** Multi-rank full-FT (the default when `WORLD > 1`) trains the 1.326B trainable params at bf16 precision with no fp32 master. Small gradient updates (< ~ulp of bf16 relative to weight magnitude) underflow to zero. The T7 gate (line 1290–1296) that would assert fp32 master dtype never fires because `create_optimizer` returns before reaching it.
+
+**Fix:** Set the class attribute BEFORE instantiation:
+```python
+_QwenTrainer._full_ft = (param_path == "full_ft")  # class-level, before __init__
+trainer = _QwenTrainer(...)
+# remove line 2027
+```
+
+---
+
+#### **Defect 2: `ple_wrapper_modules` has a risky fallback match on `".ple_embedding"`**
+
+**Location:** `code/qlora_train_qwen4.py:439–442`
+
+**Description:**
+```python
+for n, m in model.named_modules():
+    if type(m).__name__ == PLE_WRAPPER_CLS or n.endswith(".ple_embedding"):
+        mods.append((n, m))
+```
+
+If the class-name check fails but the embedding child path matches, the hook attaches to a raw `nn.Embedding` module instead of `Qwen4MoeTextNGramEmbedding` wrapper. The `AlignDevicesHook` would then be on the wrong module, and `ple_ignored_param_objects` (which filters by `PLE_PARAM_SUFFIX = ".ngram_embedding.weight"`) would find no params — leading to empty `ignored_params` and FSDP sharding the 38 GiB PLE table → OOM.
+
+**Severity:** Medium. Only triggers if class name changes, but the fallback gives a false sense of safety.
+
+---
+
+#### **Defect 3: `apply_full_ft_mask` `parameters(recurse=False)` may miss LayerNorm/bias on some modules**
+
+**Location:** `code/qlora_train_qwen4.py:306`
+
+**Description:**
+```python
+for p in mods[n].parameters(recurse=False):
+    p.requires_grad_(True)
+    if p.dtype != torch.float32:
+        p.data = p.data.float()
+```
+
+`recurse=False` on `nn.Linear` captures only `weight` and `bias`. If any target module has submodules (e.g., a fused `nn.Linear` with no submodules vs a composed module), the submodule's params would not be unfrozen. The `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` check at line 336 would catch this (the dim-check would mismatch). So this is self-correcting via abort. Low severity.
+
+---
+
+#### **Defect 4: `CadenceCallback` injects `eval_general_512_ppl` into shared metrics dict — ordering dependency with `EarlyStopOnceCallback`**
+
+**Location:** `code/qlora_train_qwen4.py:2156–2162`
+
+**Description:** Both callbacks are registered, insertion-order. `CadenceCallback` runs first (line 2156) and injects `eval_general_512_ppl`. `EarlyStopOnceCallback` (line 2157) reads it. If callback ordering changes in a future transformers version (moving `on_evaluate` dispatch order), `EarlyStopOnceCallback` would see the key missing and skip every tick → never stops.
+
+**Severity:** Low. Currently works; documented in comments at line 1137–1142.
+
+---
+
+#### **Defect 5: `TrainableOnlySave.on_save` deletes the full model artifacts BEFORE the cooldown continuation can read them**
+
+**Location:** `code/qlora_train_qwen4.py:1062–1076`
+
+**Description:** The prune callback deletes full FSDP model artifacts, keeping only `trainable_only.safetensors` and `pytorch_model_fsdp.bin`. The cooldown continuation at line 2217 calls `trainer.train(resume_from_checkpoint=best)` which triggers `_load_from_checkpoint` (line 1299). That code path checks for `pytorch_model_fsdp.bin` (line 1306):
+```python
+path = os.path.join(resume_from_checkpoint, "pytorch_model_fsdp.bin")
+if os.path.exists(path):
+    sd = torch.load(path, ...)
+```
+Since the prune keeps this file (line 1061), resume works. But `pytorch_model_fsdp.bin` contains only the pruned trainable weights — the frozen base is NOT in this file. `set_model_state_dict(strict=False)` would miss the frozen params, which remain in meta/initialized state.
+
+**Severity:** High for full_ft resume path. The `_load_from_checkpoint` override assumes `pytorch_model_fsdp.bin` contains *all* params the model needs, but it only has trainable ones. The frozen base must be reloaded separately (base model from original path) — this is mentioned in the docstring comment at line 1264–1265 ("frozen base reloaded from original path") but **not implemented** in the actual `_load_from_checkpoint` code at lines 1299–1314.
+
+---
+
+#### **Defect 6: `fsdp2_load_full_state_dict` broadcasting PLE on CPU may exceed the `PLE_RECEIVE_GIB` budget for large-node counts**
+
+**Location:** `code/qlora_train_qwen4.py:2038–2043`
+
+**Description:** `broadcast_object_list` on CPU sends the ~38 GiB PLE tensor to all ranks simultaneously (line 2039: `torch.distributed.broadcast_object_list(ple_list, src=0, device=torch.device('cpu'))`). On a 4-rank setup, rank0 sends and 3 ranks receive — each receiving rank needs ~38 GiB + buffer. `PLE_RECEIVE_GIB = 40.0` is the budget. This fits on a single receiver, but the **simultaneous** memory spike across all ranks at the same moment may exceed host swap if the kernel copies multiple receives at once. Very low probability on 4 ranks.
+
+---
+
+#### **Defect 7: `build_val_by_domain` silently drops domains with `source=None`**
+
+**Location:** `code/qlora_train_qwen4.py:613`
+
+**Description:** `groups.setdefault(s or "unknown", []).append(i)` — if `source` is `None`, it goes to `"unknown"` group. If that group has < 20 items, it goes to `val_misc`. This is fine for general, but if the corpus has a significant fraction of None-source rows, they all funnel into one group and potentially one misc bucket, losing per-source visibility.
+
+---
+
+#### **Defect 8: `lora_train_27b_v100.py` uses `_shared.assert_merge_complete` which refers to `eval/MERGE_QWEN4_DONE` — not `MERGE_V3_DONE`**
+
+**Location:** `code/lora_train_27b_v100.py:265`
+
+**Description:** The 27B trainer uses the same `MERGE_QWEN4_DONE` marker as the 35B trainer. If the 27B merge (`v3-prep.sh` produces its own corpus) completes before the Qwen4 merge, the 27B trainer would launch prematurely before the Qwen4 data is ready, or vice versa. These should have separate markers if the merges are independent operations. The existing marker exists in `eval/MERGE_QWEN4_DONE` — the 27B will pass this gate even if its own corpus isn't merged yet.
+
+**Severity:** Low. If both merges share the same pipeline or the marker is written only after both complete, this is fine. But as coded, the gate is shared and could allow a premature v3 launch.
+
+---
+
+### (3) REMAINING LAUNCH BLOCKERS
+
+| # | Blocker | File | Severity |
+|---|---------|------|----------|
+| **B1** | **`_full_ft` timing** — Fp32MasterOptimizer dead code, multi-rank full_FT silently runs bf16 AdamW | `qlora_train_qwen4.py:2027` | **HIGH — blocks launch** |
+| **B2** | **TrainableOnlySave pruned resume** — `_load_from_checkpoint` only loads `pytorch_model_fsdp.bin` (trainable weights) but never reloads the frozen base from model_path | `qlora_train_qwen4.py:1299–1314` | **HIGH — blocks launch** for full_ft resume/cooldown path (the cooldown calls `trainer.train(resume_from_checkpoint=best)` at line 2217; `pytorch_model_fsdp.bin` lacks frozen base → model state incomplete) |
+
+---
+
+### (4) CODE DEFECTS vs. DECLARED GATE-TIME LIVE-VERIFY ITEMS
+
+Per the round structure, these are **NOT code defects** — they are verified at runtime:
+
+| Item | Status | Verification point |
+|------|--------|-------------------|
+| **FSDP2 signatures** | Live-verify | `fsdp2_load_full_state_dict` at line 2035 — exact API must match accelerate 1.16.0 |
+| **fla backend** | Live-verify | `fla_kernel_gate()` at line 2082 + setup-only at line 2091 — verifies CUDA hub kernel |
+| **ExportableState 2-step resume** | Live-verify | `CadenceCallback.state()/from_state()` at lines 1162–1168 + LOAD_STATE in `on_evaluate`: runtime test of `Trainer._load_from_checkpoint` restoring best_general |
+| **NF4 sm70** | Pre-verified | v3-prep.sh smoke ✅ **PASSED** (pluto GPU2, triton 3.5.0, bnb 0.51.0 fwd+bwd) |
+| **fp16 overflow** | Pre-verified | v3-prep.sh smoke ✅ **PASSED** (FP16_27B_SMOKE_OK, loss=2.6929, vram_peak=23.57GiB, finite grads) |
+| **Heretic re-baseline** | Pre-launch procedural | N10: re-baseline BEFORE arms comparison (not a code issue) |
+
+---
+
+### FINAL VERDICT: **NOT CLEAN**
+
+Two code defects block launch for the **multi-rank full_ft** path (which is the default when `WORLD > 1`):
+
+1. **`_full_ft` timing** (Defect B1): Fp32MasterOptimizer never instantiated. Fix: set `_QwenTrainer._full_ft = (param_path == "full_ft")` before `_QwenTrainer(...)` constructor call, not after.
+
+2. **Pruned resume missing frozen base** (Defect B2): `_load_from_checkpoint` loads only `pytorch_model_fsdp.bin` (trainable weights) without reloading the frozen base from the original `model_path`. The cooldown continuation path (`trainer.train(resume_from_checkpoint=best)`) will inherit a partially init'd model. Fix: explicitly reload the frozen base from `model_path` before applying the pruned trainable state dict.
+
+The **lora** path is unaffected by both defects (doesn't use Fp32MasterOptimizer, and `_load_from_checkpoint` falls through to `super()._load_from_checkpoint` which uses the standard HuggingFace resume). The **single-card** path is also unaffected (no FSDP2).

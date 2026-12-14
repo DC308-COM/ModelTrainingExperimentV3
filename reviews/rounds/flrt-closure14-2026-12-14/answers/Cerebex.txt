@@ -1,0 +1,67 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1280
+
+**OVERALL GRADE: B- — "Fourteen fixes landed; the safety gate forgot to count its own declared hazard, and the launch config lives in a JSON file instead of the argparse defaults."** The batch is the strongest of the three audited, but a round that closes CLEAN cannot contain a provably incomplete preflight, two orders-of-magnitude wrong volume math, and a mandated launch config that exists only as prose.
+
+---
+
+## 1. Claimed-fix verification (all 14, cited)
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:327` (`p.data = p.data.float()` inside the trainable-module loop only); frozen base untouched |
+| 2 | rank0-only load | **FIXED** | `qlora_train_qwen4.py:1991` (`RANK != 0` meta-init branch, A1 attn/dtype parity) |
+| 3 | Uniform val carve | **FIXED** | `qlora_train_qwen4.py:2104-2106` (`ds_shuf` → val head → weighted sample from remainder) + `:2148` V11 overlap hard-abort |
+| 4 | D10 gates in 27B | **FIXED** | `code/lora_train_27b_v100.py:307,339,346,372` (shared merge gate, E4 replay filters, Y8 dedup, selection hash); U2 `:248-250` |
+| 5 | Prune non-empty guard | **FIXED** | `qlora_train_qwen4.py:1091` (F5 raise before delete) |
+| 6 | Dead flags wired | **FIXED** | `code/sagemaker_entry_qwen4.py:163-171` (NEON (d) loop + `--resume`), `:130-133` (R10 WSD), `:206-209` (C7) |
+| 7 | Pre-cutoff hard abort | **FIXED** | `qlora_train_qwen4.py:2080` (NEW-3), `:708` (S2 no-source-guard); `scripts/v3_subset.py:30` (R8); sentinel **exists** (`eval/pre_cutoff_window_ids.json` committed, contains CVE ids) |
+| 8 | "ZeRO-3 purge" | **FIXED (by removal)** | grep of `qlora_train_qwen4.py`: zero hits for `deepspeed/ZeRO/load_in_4bit`; only header comment "NF4 WITHDRAWN" (`:5-7`) remains. Claim is satisfied vacuously — nothing left to purge |
+| 9 | Router single-attach | **FIXED** | `qlora_train_qwen4.py:1256` (NEW-6), `:1270` (E6 fail-closed on 0 captured counts) |
+| 10 | Decontaminated frozen-suite scoring | **FIXED** | `qlora_train_qwen4.py:1593` (U6/U8 fail-closed sha), `_decontam_suite` (Y5 fail-closed, quarantine KEPT-and-flagged per manifest ALL-KEEP) |
+| 11 | Entry forwarding incl `--resume` | **FIXED** | `sagemaker_entry_qwen4.py:163-186` |
+| 12 | Manifest regen + null handling | **FIXED** | `eval/manifest.json:472` (`audit_v2_status DONE`, hash `588604dc…`, n_train 39992 `:552`), null_expected_counts/scoring_null_handling present |
+| 13 | Cooldown continuation | **FIXED** | `qlora_train_qwen4.py:2524-2569`; `lora_train_27b_v100.py:494-531`; E3 bounds at `:2565` / `:529` |
+| 14 | DeltaW soups | **FIXED** | `qlora_train_qwen4.py:447` (R7 `scaling*(B@A)`), `:394`; 27B prefix strip `lora_train_27b_v100.py:541-543` (W7) |
+
+Supporting artifacts verified present in-tree: `eval/MERGE_QWEN4_DONE`, `eval/general_val.jsonl` (512 lines), `eval/pre_cutoff_window_ids.json`, `scripts/pluto-pilot.sh`, `scripts/merge_lora_27b.py`, `scripts/merge_full_ft.py`, `scripts/n10_base_rebaseline.py`. Kernel gates closed with exit-code propagation: `scripts/v3-prep.sh:28,47,72,76` (`sys.exit(1)` on fla/NF4/fp16-smoke failure), triton 3.5.0 pin `:10`.
+
+---
+
+## 2. NEW defects introduced/exposed by this batch (7 of max 8)
+
+1. **SENDER_PICKLE_GIB is a dead constant — rank0's own declared hazard is unaccounted in the preflight.** Defined at `qlora_train_qwen4.py:153` ("rank0 SENDER-side pickle buffer" ~40 GiB), referenced **nowhere else**; the rank0 aggregate `need0 = RAM_PREFLIGHT_GIB + (W-1)*PLE_RECEIVE_GIB` (`:248`) omits it. Failure scenario: during `broadcast_object_list` of the ~38 GiB PLE (`ple_sd`), rank0 simultaneously holds the live SD refs (kept alive by Y6 by-reference capture) **and** a transient ~38 GiB pickle buffer — host need ≈ 233 + ~38 ≈ 271 GiB, while the gate passes anything ≥ 233 GiB. On a 256 GiB host this is a mid-load OOM kill after the gate said GO. The repo itself never states g6e.12xlarge host RAM (the plan's "192 GB" is GPU VRAM), so the gate's own numbers are provably incomplete. Two-line fix; blocking-grade until fixed.
+
+2. **Entry volume sizing for the lora path is wrong by ~2 orders of magnitude.** `sagemaker_entry_qwen4.py:214` (`_pruned_gb = 1 if param_path == "lora" else 24`) → prints ~26 GB total. But `TrainableOnlySave` is attached **only** for full_ft (`qlora_train_qwen4.py:2482`, guarded by `param_path == "full_ft"`), and the team's own F5/F6 comment establishes that Trainer writes **full FSDP model artifacts per checkpoint** which only the prune deletes. Lora checkpoints therefore retain ~113 GB-class artifacts × `save_total_limit=6`. Failure scenario: operator provisions per the printed number on the lora fallback path → ENOSPC mid-run. Primary full_ft path unaffected.
+
+3. **The mandated 27B launch config is not in the code that will be launched.** `lora_train_27b_v100.py` defaults: `--seq-len 1024` (`:203`), `--lora-r 64` (`:207`), `lr 2e-4`, r64→466.9M trainables. The coordinator-mandated delivery config (r32/seq768/lr1e-4, tokens/step 6912) exists **only** in `eval/manifest.json` (`rank_deviation`, `lr_deviation`). Failure scenario: a torchrun with defaults reproduces the recorded r64/seq1024 29.44 GiB OOM ladder, or silently trains the wrong arm and invalidates the paired-NoRA comparison. This is E1-class config drift, reintroduced through the back door.
+
+4. **`phase.json` written by ALL ranks, unguarded.** `qlora_train_qwen4.py:2566`, `lora_train_27b_v100.py:530`. The adjacent cleanup is `RANK == 0`-guarded; this loop is not. On the shared `/opt/ml/checkpoints` volume, N ranks concurrently `open(...,"w")` the same file — torn/partial `phase.json` is possible, which downstream soup/phase tooling reads. Low severity, trivial fix.
+
+5. **`restore_masters` reshard assumes uniform shard sizes.** `qlora_train_qwen4.py:1187` — `full[rank * n:(rank+1) * n]` uses **this rank's** local length `n` for both offset and length; any parameter with `dim0 % world != 0` gets a misaligned slice for the last rank (DTensor uneven splits are legal). Save side (`full_tensor()`) is correct; restore side corrupts those params. Currently masked because training dims are powers-of-two-divisible, but the assert-free code is wrong in general.
+
+6. **Stale generalization-claim numbers in the regenerated manifest.** `eval/manifest.json:318` — claim_hierarchy asserts "time_holdout_post (182 clean + 18 … KEEP)" and the top-level audit block still carries 182/309 (`:210,222,267,279`), while audit_v2 (the binding audit) records **180 kept/20 quarantined** (`:564`) and **307/2** (`:620`). A document whose entire purpose is frozen, hash-bound reporting ships two different decontamination truths for the same component. The audit_v2 object wins; the stale prose must be corrected or explicitly marked superseded — an external reader will cite 182.
+
+7. **Roundtable cadence adoption not implemented — doc claims what the code does not do.** Header and manifest say "eval every 100 on the 512 val subset, full 2000 at saves." The code evaluates the **entire** dict `eval_dataset` every `eval_steps`; `--val-eval-samples` only caps the general_512 slice. There is no 512-subset/full-2000 differentiation. Cost and claimed-behavior mismatch, not a correctness bug — but the manifest records an adoption that isn't in the tree.
+
+---
+
+## 3. Ranked remaining launch blockers
+
+1. **B1 — Fused-head F10 fatal gate vs. the full_ft path.** `fused_head_gate` static check demands `co_name == "_fused_forward"` (`qlora_train_qwen4.py:934`, raise at `:1020`, invoked unconditionally at `:2375`) and F10 extended it to **all** paths. If TRL 1.20 patches the root forward only for PeftModel, the **default** multi-rank full_ft path hard-aborts at construction — even `--setup-only`. Fail-fast at a free gate (good), but launch is blocked until one library-behavior question is answered. Cheapest test: the gate itself.
+2. **B2 — Preflight arithmetic hole** (ND-1). Conditional OOM on the AWS 4-rank PLE broadcast.
+3. **B3 — 27B config drift** (ND-3). Default launch reproduces a recorded OOM.
+4. **B4 — Lora fallback ENOSPC** (ND-2).
+
+## 4. Code defects vs. gate-time live-verify
+
+**Code defects (must fix in-tree):** ND-1, ND-2, ND-3, ND-4, ND-5, ND-6 (doc), ND-7 (doc/code parity). All are small; none are deep.
+
+**Gate-time live-verify (library/claims, correctly unprovable from this snapshot):** `fsdp2_load_full_state_dict` signature + rank0-only-SD semantics on accelerate 1.16.0; TRL fused-head engagement on non-peft models (B1); gloo CPU subgroup + a 38 GiG `broadcast_object_list`; ExportableState 2-step resume **and** the `_load_from_checkpoint`-vs-`create_optimizer` ordering — `restore_masters(self.optimizer, …)` is a silent no-op if the optimizer is `None` at call time, which would nullify Y4/S3 resume fidelity; E6 `top_k_index` location; fla hub-kernel attribute; N10 baseline parity caveat (baseline measured at seq256 vs arms at seq768 — the manifest itself flags fla fp32 OOM at seq512+; PPL comparisons across seq lengths are not apples-to-apples, so re-baseline or annotate); validate the 113/40 GiB preflight constants against the actual instance's MemAvailable.
+
+**Closed, verified by prior smokes (no residue demanded):** NF4 sm70 (`FP16_OK`), fla sm70 (`TRITON35_OK`), fp16 overflow (`FP16_27B_SMOKE_OK`, loss 2.6929, 23.57 GiB), r32/seq768 arm actually run (pilot_nora_arm, 100 steps).
+
+---
+
+## Verdict
+
+**The round does NOT close clean.** No surviving defect is structural — but a closure round whose preflight under-counts its own declared 40 GiB hazard, whose entry prints checkpoint volumes off by 100×, and whose mandated launch config is absent from the launch script does not meet this round's own bar. Fix ND-1..ND-4 (all <10 lines), correct the manifest's stale claim numbers, encode the r32/seq768/lr1e-4 mandate as defaults or a loud runtime assert, then B1 resolves itself at the free setup gate. Until then: no launch.

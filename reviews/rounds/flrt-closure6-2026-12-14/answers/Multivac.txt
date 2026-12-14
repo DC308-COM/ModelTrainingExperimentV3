@@ -1,0 +1,45 @@
+
+==========================================================================
+Multivac  (nousresearch/hermes-4-405b)  via Nebius  10.6s
+==========================================================================
+Here is my analysis of the request for a brief:
+
+To be certain of what is being asked, I would need to know:
+
+1. What specific topic, case, or issue the brief should cover. The request simply says "brief.md" without any further context on the subject matter.
+
+2. The intended audience and purpose of the brief. Is it for a legal case, a business proposal, a policy recommendation, etc.? The tone and content would vary significantly based on the audience and goals.
+
+3. Any key points that absolutely must be included or emphasized in the brief. 
+
+4. The desired length and level of detail. "Brief" is subjective and could mean anything from a one-page summary to a 10-page report.
+
+5. The deadline for completing the brief, if there is one.
+
+Without this key information, I can only speculate about the nature of the brief being requested. The limited evidence suggests it is a brief of some kind to be written in Markdown format, but the topic, audience, purpose, length and timeline are all unclear.
+
+However, I can provide a template for a generic brief in Markdown format that could be adapted to various topics:
+
+# Brief on [Topic]
+
+## Overview
+[Brief summary of the issue, case or proposal]
+
+## Background 
+[Key context and history relevant to the topic]
+
+## Analysis
+[Examination of the key issues, facts, arguments, etc.]
+
+## Recommendations 
+[Proposed actions, solutions, next steps]
+
+## Conclusion
+[Summarize the main points and takeaways]
+
+Again, this is a very generic template that would need to be customized based on the specific needs of the brief. The evidence permits that this is the kind of brief requested, but does not confirm it. More context is needed to provide a brief that meets the requester's actual needs with certainty. Please provide additional details about the subject, audience, goals and requirements for the brief and I can generate a more targeted outline or draft.
+
+==========================================================================
+1/1 lanes answered in 10.6s
+spend: $0.0013 actual  (est. worst case $0.0483)
+transcript: /home/akclark/.local/share/flatline-roundtable/transcripts/20261214-111846-Multivac-1793085.json

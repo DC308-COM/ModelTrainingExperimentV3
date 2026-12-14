@@ -1,0 +1,81 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=954
+
+# FLRT Closure Round 2 — verdicts @ 65ef79c
+
+**Chunk 1/3 — F-items**
+
+| Item | Verdict | Evidence |
+|---|---|---|
+| F1 entry overrides | **FIXED** | `code/sagemaker_entry_qwen4.py:131-138` — `--max-steps/--lr/--eval-steps/--save-steps` forwarded only when explicitly in `hp`; the unconditional block (113-129) passes only knobs whose entry defaults equal the trainer defaults. |
+| F2 general-guard same-dist | **FIXED (file) / UNREACHABLE (config)** | `code/qlora_train_qwen4.py:1520-1531`: true-general Wikipedia slice becomes the `val_general_512` dict key, loud fallback warning at 1526-1527. But the entry never wires `--general-val-corpus` (no `general` hit anywhere in `code/sagemaker_entry_qwen4.py`) → the real launch config always keeps the same-dist fallback. See NEW-1. |
+| F3 frozen suite never evaluated | **STILL-CORRECT (wiring layer)** | Callback exists (`qlora:1134-1178`) and registers only if paths given (1718-1719) — entry passes none, so it never attaches. Deeper: the *decontaminated* `frozen_items` (1499-1512) are never given to anything; `FrozenSuiteEvalCallback` re-reads **raw** files from `--frozen-suite-dir` (1149-1153) with no sha-verify, no decontam, no cutoff gate. The generation harness is declared-live, but the scaffold it would plug into is wired to the wrong (unfrozen) data. |
+| F4 save/eval crash | **FIXED** | `qlora:1310-1312` hard-abort when `save_steps % eval_steps`; defaults 100/100, both strategies "steps" (1590-1594). |
+| F5 checkpoint prune | **FIXED (code)** | `qlora:927-970`: collective `get_model_state_dict(...ignore_frozen_params=True)` before rank0 early-return (944-949); keep-set covers optimizer/scheduler/rng (955-957); deletion pattern 959-968 removes `model*`/`.distcp`/`.bin`. Caveat: prune is main-process-only (948-949) → on non-shared FS other nodes keep 113 GB artifacts; single-node SageMaker unaffected. `get_model_state_dict` semantics = declared-live. |
+| F6 multi-rank delivery | **FIXED** | `qlora:326+` `trainable_state_dict` (all ranks call the collective `full_tensor()`), 1763 all-ranks gather, 1764-1767 rank0 save, 1768-1769 barrier. |
+| F7 clamp reporting | **FIXED** | `qlora:1308` `eff_max_steps`; ceiling printed in HOST (1351-1358), TRAIN, and the TIME_STEP ladder includes `eff_max_steps` (1692). |
+| F8 LR schedule | **FIXED (mechanism) / REGRESSED (sizing)** | WSD at 1567-1571, override 1115-1116, no `num_training_steps` in kwargs (1110). But sizing defect NEW-4 below. |
+| F9 resume state | **FIXED (opt-in)** | `--resume` gate at 1725-1734; pruned-checkpoint resume override 1118-1131 (`strict=False`, rank0 load + broadcast); `save_only_model=False` 1592; per-rank `rng_state_*.pth` files survive deletion (pattern at 963 doesn't match `.pth`). Optimizer-file layout under FSDP2 = live-verify. |
+| F10 fused-head abort | **FIXED** | `qlora:882-886` raises on all paths; gate runs after construction (pre-1652 region) and again with dry batch in the setup branch; B1/B2/B3/B4 checks at 816-830, 861-880. |
+| F11 pre-cutoff replay leak | **PARTIAL** | Text-scan regardless of source is real (`qlora:583-588`), applied to main (1448-1450) and replay (1485-1486). But both call sites require `os.path.exists(args.pre_cutoff_ids)` — a *supplied-but-missing* file silently skips the entire time-holdout exclusion (no abort, no count printed). See NEW-3. |
+| F12 weighted curriculum | **FIXED (function) / BROKEN (pipeline)** | `qlora:603-623` without-replacement weighted choice, deterministic via `idx.sort()` (617). Pipeline defect NEW-2. |
+| F13 long-context claim | **FIXED (dropped)** | seq auto-resolves 1024/2048 max (`qlora:1323-1326`); plan's Roundtable section records "long-context-in-CPT claim DROPPED… stage-2 capped ≤8k"; RULER/NIAH appears only as eval TODO in manifest (1876-1884 region). |
+| F14 router logging | **PARTIAL** | Hook (983-999), per-eval reset (1008), injection (1090-1093). Residual: NEW-6 (window mislabel; also double-count — the hook attaches to both `Qwen4MoeTextExperts` and the router, 997). |
+| F15 multi-rank load / fp16 / single-card trap | **STILL-CORRECT** | Meta-init/broadcast scaffolding is in place (1550-1553, 1619-1627), but **rank0-only materialization is not implemented**: every rank runs `from_pretrained` at 1403 (comment at 1364-1366 states the 4×114 GB hazard the fix is supposed to prevent), meta-conversion happens only afterwards at 1553, and `FSDP_CPU_RAM_EFFICIENT_LOADING` (1379) is never read by anything — loading is raw transformers, `args.fsdp` unset (1369). With F17 forcing fp32 (1305-1306), 4 ranks ≈ 900 GiB host peak > g6e.12xlarge RAM → OOM at Stage-0 gate. Signature check is declared-live; the *absence* of rank0-only load is not. |
+| F16 bias assert | **FIXED** | `qlora:292-298` bias numel added to `dim_total`; assert 309-310; audited-constant assert 312-316; recurrent-param freeze assert 318-323. |
+| F17 bf16 no fp32 master | **FIXED (multi-rank) / NEW TRAP (elsewhere)** | 1301-1306 + MixedPrecisionPolicy 469. Side effects NEW-7. |
+| F18 PLE flag | **FIXED** | `qlora:1276-1279` fixed-True, `--no-ple-on-cpu` removed; entry's conditional append is harmless. |
+| F19 short items | **FIXED** | `qlora:679-681` `<n` words → hard-drop `too_short`, counted in stats (696-714). |
+| F20 tokens/step | **FIXED** | 1328-1333 resolution; printed HOST 1351-1358, TRAIN ~1630-1640, TIME_STEP 1689-1691, manifest 1846-1849. Deviations (e.g. 3-rank→9216) are loud via "(target %d)". |
+| F21 peft/wrap order | **FIXED** | 1543-1545 `get_peft_model` before wrap; 1612 omits `peft_config` for multi-rank, passes it single-card. |
+| F22 fla gate | **FIXED (code) / LIVE (backend)** | `fla_kernel_gate` 888-903; called in setup branch (1652) *and* real train path (1736). It prints the kernel module rather than asserting hub-vs-fallback — declared live. |
+
+**Chunk 2/3 — N-items and NEW-A..E**
+
+| Item | Verdict | Evidence |
+|---|---|---|
+| N1 27B support | **IMPLEMENTED** | Dedicated `code/lora_train_27b_v100.py` (NF4+fp16+DDP, NoRA, LoRA+, WSD, tokens/step 9216 logged at 103-106). Nit: `torch_dtype=` at 113 — deprecated alias the sibling file explicitly avoided (`qlora:1385`). |
+| N3 ZeRO-3 docs | **FIXED (docs)** | plan Stage-0 free-alternatives paragraph + 27B docstring "FSDP2 fp16 is a fallback". |
+| N4 NF4-fp16 DDP viability | **CODE OK / LIVE** | 112-124 (kbit prep → PEFT before DDP), 156 `ddp_find_unused_parameters=False`; degradation check = declared pilot (docstring 50-100-step vanilla-vs-NoRA). |
+| N6 subset OOM/leak | **FIXED** | `scripts/v3_subset.py:37-55` Algorithm R, O(k); merge gate 26-28; 3× oversample 68. |
+| N7 val handoff | **PARTIAL** | Script 62-64 writes `v3_val.jsonl`; trainer consumes `--val-corpus` (1473-1475) — but entry never forwards it (NEW-1). |
+| N8 replay-is-security | **PARTIAL** | Script replays Wikipedia (`v3_subset.py:5,11`), yet trainer/entry still document `--replay-corpus` as "original combined_corpus.jsonl" — two contradictory replay definitions; nothing forces the Wikipedia file on the AWS path. |
+| N9 subset curriculum | **BROKEN** | Function fixed (F12) but pipeline defect NEW-2. |
+| N10 base variant | **LIVE** | Declared re-baseline; not a code defect. |
+| N11 cadence/router | **FIXED (main) / PARTIAL (router)** | eval-100/512-slice, one tick, >2% hard stop — `qlora:1594, 1520-1531, 1019-1029, 1097-1099`; router residual NEW-6. |
+| N12 WSD horizon | **PARTIAL** | See NEW-4: horizon sized from ceiling (1605), not the likely stop the docstring itself specifies (1108-1113). |
+| N13 delivery races | **FIXED (single-node)** | barrier 1768-1769; all-rank rmtree is race-safe via `ignore_errors=True` (1746-1748); node-local prune gap folded into F5 caveat. |
+| N16 prep exit code | **FIXED** | `scripts/v3-prep.sh:5,7,9` `\|\| exit 1`; smoke `sys.exit(1)` :27; `smoke_rc` propagate :29-30. |
+| NEW-A patience dedupe | **FIXED** | `qlora:1019-1029` presence-gated tick; ordering safe — Cadence (1712) appended before EarlyStop (1713), and `val_general_512` is the last dict key (1529). |
+| NEW-B PeftModel prefix | **FIXED** | search regex `qlora:473-474` matches `base_model.model.model.language_model.layers.N`. Side note: the `ignored_params` argument of `fsdp2_wrap` is never used (re-collected per-layer at 485). |
+| NEW-C ExportableState | **PARTIAL** | 1050-1067. `from_state` (1058-1063) builds an instance with **no `trainer`/`router_hook`** — if transformers restores via `from_state` instead of `load_state_dict` on the live instance, resume crashes at `self.trainer.log` (1078). Restore mechanism is library behavior → live-verify, but the trap is authored-in. |
+| NEW-D dead flags | **PARTIAL** | `--val-corpus/--gsm8k-val/--frozen-suite-dir/--val-eval-samples/--shelf-weights` now consumed (1473, 1520, 1718). Still dead: `--fsdp-layer-cls` — defined in args, referenced nowhere; the wrap-class check only *prints* the class set (477-479), never asserts `EXPECTED_WRAP_CLS` or accepts the override. |
+| NEW-E WSD sizing | **FIXED for the zero-decay bug, superseded by NEW-4** | `qlora:1568-1570` 15% of `eff_max_steps`. |
+
+**Chunk 3/3 — NEW defects from the fix batch, blockers, classification**
+
+## New defects introduced/exposed by this batch (8)
+
+1. **Entry drops every new eval-arch flag.** `sagemaker_entry_qwen4.py` (full file) never forwards `--general-val-corpus`, `--val-corpus`, `--gsm8k-val`, `--frozen-suite-dir`, `--shelf-weights`. Failure scenario: the actual SageMaker launch runs F2 fallback (security slice labeled "general"), registers no FrozenSuiteEvalCallback (qlora:1718 is false), and can't retune curriculum — the fix batch is invisible in production config. Code-fixable.
+2. **Trainer re-samples the subset's selection → the selection-hash gate can never bind to `v3_subset` outputs.** qlora:1469 `weighted_sample(ds, needed=34000)` over the 40k `v3_train.jsonl` (drops 6000, reweights), 1489 replays first 8000, 1496 hashes that; `v3_subset.py:94` hashes its own 48k texts. Failure scenario: `--corpus v3_train.jsonl --replay-corpus v3_replay.jsonl` with the script's `SELECTION_HASH` → guaranteed `SELECTION_GATE ABORT`; run without the hash → the audit (decontam/paraphrase) is bound to rows that were not trained — precisely the leak the gate exists to catch. Also the second weighted pass double-biases the D1 curriculum (reservoir uniform × weights).
+3. **Cutoff enforcement misses the real suite files; evaluated suite bypasses the frozen one.** `load_frozen_eval` gates only `suite in ("time_holdout","time-holdout","temporal")` (qlora:785) but the committed files are `"suite": "time_holdout_post"` / `"time_holdout_pre"` (`eval/time_holdout_post.jsonl:1`, `eval/time_holdout_pre.jsonl:1`) → the "post-cutoff, genuinely unseen" check silently never fires; a pre-cutoff item leaking into the post file survives. Compounded by F3: the callback loads raw dir files (1149-1153), so even a hash-verified+decontaminated suite isn't the one that would be scored.
+4. **WSD sized to the ceiling, not the likely stop.** qlora:1605 `wsd_steps = eff_max_steps` + 1570 decay=15% of ceiling; the class docstring (1108-1113) sized the stable phase to 2500 *because the run stops early*. Failure scenario: early stop at step 300-600 of a 1000/4000 ceiling → LR never leaves plateau, "best checkpoint" is a plateau-LR model; the F8 re-inflation rationale is honored but the decay half of WSD is dead code in practice. Same pattern in `lora_train_27b_v100.py:139`.
+5. **Multi-rank load: claimed fix absent + rank0-only PLE verification.** All-rank materialization (1403) with the env-var "fix" unread (1379, 1369); and the device check prints only on rank0 (1624-1627) while ranks>0 hold meta PLE params (1553) that `fully_shard(ignored_params=...)` (485-495) explicitly excludes from the sharded/broadcast set. Failure scenario: gate prints `PLE weight device=cpu`, rank0 is genuinely fine, rank1 dies (or silently runs meta weights) on the first PLE forward. The `m.to("cpu")` at 370/856 cannot materialize a meta tensor. Independent of the declared-live signature question.
+6. **`eval_router_load_cv` is a mixed window (and double-counted).** Hooks fire on every forward including all training forwards (qlora:996-998); reset happens only inside `load_cv` (1008) called from the general-eval branch (1090-1091) → the metric reported as eval-window load actually averages ~100 steps of train traffic + eval traffic; attaching to both Experts *and* TopKRouter (997) duplicates per-layer series.
+7. **F17's fp32 master turns the single-card full_ft path into a load-time CUDA OOM with a stale comment.** qlora:1305-1306 forces fp32; single-card path maps `{"": "cuda:0"}` (1392-1394) → ~2× the ~113 GB bf16 weights onto an 80 GiB A100: crash at `from_pretrained`, never reaching the "<75 gate" the decision comment (1296-1298) claims catches it. The pluto fp16 multi plan ("fp16-FSDP", plan Stage-0) also silently becomes an fp32 load.
+8. **FrozenSuite scaffold has no rank guard and no non-main exclusion** (qlora:1162-1174): when the declared-live harness lands, every rank will run generate+judge over the whole suite at every save (N× cost, interleaved logs; `rprint` hides only output, not spend). Minor but authored-in by this batch.
+
+## Remaining launch blockers (ranked)
+
+1. **#2 multi-rank load blow-up (new-5)** — the primary AWS config (g6e.12xlarge, full_ft) cannot pass the Stage-0 gate; also invalidates the 76.3 GiB preflight's claim to cover load (qlora:212-222).
+2. **#1 entry wiring + #3 frozen-suite bypass (new-1/new-3, F3)** — the run's entire purpose (provable generalization) is unverifiable as launched.
+3. **#0 selection-hash pipeline (new-2 / F12+N9)** — either hard-abort or audit-not-bound-to-data; both unacceptable.
+4. **#4 WSD sizing (new-4)** — degrades result quality, cheap fix.
+5. **#5 single-card/pluto fp32 trap (new-7) + F11 silent skip (pre_cutoff path missing → no abort, qlora:1448/1485) + NEW-D `--fsdp-layer-cls` dead / no wrap-class assert (477-479)**.
+6. **#6 router window (new-6), NEW-C from_state trap, node-local prune (F5 caveat), N8 replay-doc contradiction.**
+
+## Gate-time / live-verify vs code-fixable now
+
+- **Genuinely gate-time (declared, scaffold shape OK):** F22 hub-vs-fallback kernel assertion (888-903 prints module; needs fla 0.6.0 live); F5/F6 `get_model_state_dict`/`full_tensor`/DTensor semantics (944-947, 326+); F15 `fsdp2_load_full_state_dict` exact signature (1621); F9 optimizer/rng file layout under FSDP2 FULL_STATE_DICT; F3 generation + judge endpoint (1157-1160, 1176-1178); N10 base re-baseline; N4 NF4 degradation pilot + N1 NoRA/LoRA+ pilot; TRL dict-`eval_dataset` acceptance (TODO at 506) and the metrics-mutation→best-model timing (1082-1088) — both library-behavior claims.
+- **Code-fixable now, no live access needed:** #1 entry flag wiring; #2 selection pipeline (make trainer skip sampling on subset corpora, or hash from the script and pass `--max-samples` semantics through); #3 suite-name matching + route decontaminated items into the callback; #4 size `wsd_steps` to expected stop; #5 implement actual rank0-only load (or per-rank `device_map="cpu"` avoidance via transformers' lazy loading) and check PLE device on **all** ranks; #7 gate `param_path=full_ft and not multi` at arg-resolution time with a clear message; F11 abort when `--pre-cutoff-ids` is set but the file is absent; NEW-D assert wrap class against `EXPECTED_WRAP_CLS`/override; NEW-C make `from_state` carry constructor deps or delete it and rely solely on `load_state_dict`; #6 reset counts on a training-step boundary flag instead of eval.
+
+One extra observation, pre-existing but in the modified working tree: `parse_cve_expected` (`eval/scoring.py:78-93`) produced sentence-span garbage in `eval/time_holdout_post.jsonl:1` (`product` captured ~40 words across sentences, `version="43"` from "Fedora 43 test"). Since time-holdout recall is a *primary* generalization claim, the extractor's failure mode (no sentence boundary in the `\bin …` alternatives) should be spot-checked across the post file before the suite is frozen — nulls are safer than garbage when the field feeds exact-match scoring.

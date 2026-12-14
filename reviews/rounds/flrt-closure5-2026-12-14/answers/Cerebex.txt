@@ -1,0 +1,78 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1233
+
+All evidence is in. The audit closes.
+
+---
+
+# FLRT CLOSURE ROUND 5 — AUDIT VERDICT
+
+**Overall Grade: C− (High Fix Throughput, Zero Respect for Its Own Invariants)**
+The batch fixes fourteen claims mechanically and most of them hold. But the round *mutated a frozen, sha256-pinned eval artifact in the working tree without regenerating the pin*, shipped a soup that eats exactly the checkpoints its own design doc forbids, and wired a selection gate that the 27B path cannot mathematically satisfy. These are not exotic distributed-systems bugs; they are failures to read your own manifest. That is the unpardonable class.
+
+---
+
+## 1. CLAIMED FIXES — VERDICT TABLE (verified against the committed tree)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `apply_full_ft_mask` upcasts only `recurse=False` params of targeted modules; frozen base stays bf16; dim-consistency assert + recurrent-freeze assert (assertion at `code/qlora_train_qwen4.py:285`, `code/qlora_train_qwen4.py:1504`) |
+| rank0-only load | **FIXED (wired)** | meta-init from_config on non-rank0; `fsdp2_load_full_state_dict` broadcast; meta-buffer broadcast — signature itself is declared live-verify |
+| Uniform val carve | **FIXED** | shuffle→head-val→weighted train pool (NEON (c) ordering present in both trainers) |
+| D10 gates in 27B trainer | **MOSTLY FIXED** | merge gate, holdout zero-match, pre-cutoff hard abort, selection hash, gsm8k R4 all present (`code/lora_train_27b_v100.py:259,277,294`) — but see **N-3**: the gate is unsatisfiable there |
+| Prune non-empty guard (F5) | **FIXED** | raises before delete; keep-list protects pruned artifacts |
+| Dead flags wired (NEON d) | **FIXED** | entry forwarding loop incl. `--resume`, `--no-cooldown` |
+| Pre-cutoff hard abort (NEW-3) | **FIXED** | supplied-but-missing aborts in all three files; `eval/pre_cutoff_window_ids.json` exists (verified) |
+| ZeRO-3 purge | **FIXED** | grep of all three code files: zero DeepSpeed/ZeRO-3 config; residual matches are "zero-match"/`zero_grad` strings and one comment (`code/qlora_train_qwen4.py:894`) |
+| Router single-attach (NEW-6) | **FIXED** | Experts-only attach, F14 per-eval reset |
+| Decontaminated frozen-suite scoring (F3-n) | **FIXED, with caveat** | `_decontam_suite` sha-verifies + decontaminates vs selected texts; parser divergence caveat (**N-4**) |
+| Entry forwarding incl `--resume` | **FIXED** | verified in `code/sagemaker_entry_qwen4.py` |
+| Manifest regen + null handling | **FAILED (regen)** | null handling present; regen incomplete — manifest:17 pins a sha the artifact no longer has (**N-2**); manifest:455 still says `audit_v2: PENDING` directly contradicting the `audit_v2` block at manifest:532 |
+| Cooldown continuation (NEON #1, S3) | **FIXED mechanics** | resume-best + scheduler rebuild in both trainers (`code/qlora_train_qwen4.py:2031-2055`, `code/lora_train_27b_v100.py:359-372`) — but see **N-1** |
+| DeltaW soups (NEON #2, S4) | **FIXED** | `(α/r)·B@A` at `code/qlora_train_qwen4.py:394`, full_ft branch, pruned-artifact loader, prefix stripping — composition caveat (**N-1**) |
+| Per-instance WSD (S5) | **FIXED** | instance attribute shadows the class attribute in both trainers; triton pin claim verified (`code/requirements-qwen4.txt:29`) |
+
+## 2. NEW DEFECTS INTRODUCED BY THIS BATCH (max 8)
+
+**N-1 (HIGH — poisons the delivered artifact).** "Soup across top cooldown checkpoints" is implemented as `sorted(all checkpoint-*)[-3:]` — `code/qlora_train_qwen4.py:2055`, `code/lora_train_27b_v100.py:372`. With `save_steps=100` and `num_decay = 0.12×1000 = 120`, cooldown saves 1–2 checkpoints; `[-3:]` therefore reaches back into **stable-phase checkpoints saved at peak LR** and averages them into the soup. Failure scenario: early stop at 400, best at 300 → cooldown ckpts {400, 500}, `[-3:]` = {300, 400, 500} → the delivered `soup_delta_w.pt`/`trainable_weights.pt` averages a pre-decay model. This directly violates NEON #1's own sentence: "soups/cooldown checkpoints come from THIS phase." Fix: tag checkpoint dirs with phase (or filter `step > global_step_at_stop`).
+
+**N-2 (HIGH — the freeze is falsified in the working tree).** `eval/time_holdout_post.jsonl` is edited in the working tree (18 items, `git diff`: `expected.product` garbage cross-sentence strings → null) — a legitimate consequence of the `parse_cve_expected` fix — **but `eval/manifest.json:17` still pins the pre-edit sha `71d37b50…`; measured sha of the file is `877e62d4…`**. time_holdout_pre (`f5630b27…`) and novel_reasoning (`bdf108b4…`) match. Consequences: (a) launch with `--frozen-eval-sha256` from the manifest = hard abort; (b) launch without it = the manifest's "frozen before training, sha256 manifest committed" claim is factually false; (c) audit_v2's time_holdout_post counts (180/20) are now bound to no recorded sha. Failure scenario: the operator passes the manifest hash at launch and burns a debug cycle on a gate abort that is pure bookkeeping.
+
+**N-3 (HIGH — blocks the pluto full smoke).** The 27B replay takes the first *n* rows with no dedup (`code/lora_train_27b_v100.py:277`), while the 35B has R11 dedup, and audit_v2 binds a 32k-main+8k-replay (40k total, n_train 39992) selection. The 27B selection is 40k main + 8k replay = 48k with different sampling — **no recorded hash can match it**. The manifest's own launch gate demands `selection_hash == audit_v2 or abort`, so the full ~600-step smoke aborts at startup unless someone first runs a fresh audit on the 27B pipeline. Only `--time-step` bypasses. Fail-closed, yes — but the gate was wired with no way to pass it.
+
+**N-4 (MED — claimed parser fixes not wired where scoring actually runs).** The save-time path is `FrozenSuiteEvalCallback → eval_runtime.score_exact_components`, which uses `eval_runtime.parse_math_boxed` (single-level brace regex, `eval/eval_runtime.py:33`) and `field_recall` (CWE lumped into recall, `eval/eval_runtime.py:92`) — **not** the fixed `scoring.extract_last_boxed` / `score_time_holdout_recall` that the manifest's `scoring` section names as the functions of record. `eval_runtime.exact_match` also lacks `_strip_think`/`_norm_math_expr` parity. Failure scenario: a `\boxed{{\frac{1}{2}}}`-depth answer or a `<think>`-padded generation scores differently than the manifest-documented method, and the manifest lies about which function produced it.
+
+**N-5 (MED — leakage control dead on arrival).** "CORPUS_CUTOFF … ENFORCED on load" (`code/qlora_train_qwen4.py:173`) is enforced nowhere that matters: the gate whitelist at `code/qlora_train_qwen4.py:873` is `("time_holdout", "time-holdout", "temporal")`, but the actual items carry `"suite": "time_holdout_post"` (verified from the file) → the branch never fires; and the `FrozenSuiteEvalCallback` suite-dir path applies **no** cutoff gate at all. Failure scenario: a pre-cutoff item with a corrupted date ships as a post-cutoff time-holdout — the exact leak D10-iii exists to prevent.
+
+**N-6 (MED — unguarded host-RAM spike on the paid path).** The PLE broadcast pickles the entire 38 GiB payload through `broadcast_object_list` (`code/qlora_train_qwen4.py:1886`). On a single 4-rank host (ml.g6e.12xlarge), every rank materializes the pickle plus the object — ~38–76 GiB *extra* per non-rank0 rank — and `ram_preflight` explicitly **skips** non-rank0 (`code/qlora_train_qwen4.py:147` region). Failure scenario: preflight passes on rank0, host OOMs at broadcast 90 seconds later, with 3× the load you just paid to avoid.
+
+**N-7 (LOW-MED).** The roundtable cadence "eval/100 on 512 subset, full 2000 at saves" is not implemented: `build_val_by_domain` loads the full 2000-row domains into `eval_dataset`; every eval point runs everything. Cost drift, not correctness.
+
+**N-8 (LOW).** `eval_dataset["val_gsm8k"] = …` (`code/lora_train_27b_v100.py:294`) — GSM8K rows are `{question, answer}`; with `dataset_text_field="text"` TRL will KeyError at the first eval unless those rows carry `text`. Unverifiable against the val file from here; fail-fast at step 50 if wrong.
+
+Not counted (nits, for the record): `smoke_rc=$?` unreachable under `set -e` in `scripts/v3-prep.sh` (graceful message dead; abort still propagates); `holdout_excluded_main/replay` manifest fields hold presence booleans while named "counts"; audit_v2 `n_train=39992` vs 40000 unexplained; "closure round 3" staleness in `scripts/pluto-prelaunch-check.sh` and manifest `launch_gate`; `EarlyStopOnce` step-dedupe can swallow one cooldown eval at a repeated step number.
+
+## 3. REMAINING LAUNCH BLOCKERS — RANKED
+
+1. **N-2** — sha mismatch: guaranteed abort (or manifest falsification) on the primary generalization component.
+2. **N-3** — 27B full smoke cannot pass the selection gate as configured.
+3. **N-1** — default-path soup averages wrong-phase checkpoints; silently degrades the deliverable.
+4. **N-6** — PLE broadcast RAM on the 4-rank AWS path.
+5. **N-5** — cutoff enforcement inert (leakage-class control).
+6. **N-4** — scoring-vs-manifest method divergence.
+7. **N-7 / N-8** — minor.
+
+## 4. CODE DEFECTS vs DECLARED GATE-TIME LIVE-VERIFY
+
+**Gate-time (correctly deferred, not defects):** `fsdp2_load_full_state_dict` signature and — critical — **whether FSDP2 shards keep fp32 after load under `MixedPrecisionPolicy(param_dtype=bf16)`** (if shards get cast, the entire NEON (a) fix is void); fla backend attribute; ExportableState 2-step restore; TRL dict-eval acceptance; fused-head patch on the full_ft (non-peft) path; cooldown decay endpoint unit test. **Closed:** NF4 sm70 and fp16-overflow smokes (manifest evidence); Heretic re-baseline N10 is pending and non-code.
+
+## MANDATORY REVISION REQUIREMENTS
+
+1. Re-commit `eval/time_holdout_post.jsonl` and regenerate `manifest.json:17` (and the `time_holdout_post` rows of audit_v2) from the mutated artifact — one commit, one sha chain, dated. Never edit a pinned artifact in place again.
+2. Filter soup candidates to post-stop, cooldown-phase checkpoints only (both files), or tag checkpoint dirs by phase.
+3. Either add R11 dedup to the 27B replay **and** produce a 27B-pipeline audit hash, or document that the 27B smoke runs hash-exempt — the current state where the mandated gate is unsatisfiable is not a gate, it's a wall.
+4. Route `score_exact_components` through `scoring.py`'s parsers (or amend the manifest's `scoring` section to name the functions actually used).
+5. Replace the suite whitelist at `code/qlora_train_qwen4.py:873` with prefix matching (`suite.startswith("time_holdout")`) and apply the cutoff gate in the `FrozenSuiteEvalCallback` path.
+
+---
+
+**ROUND 5 VERDICT: NOT CLEAN.** Three code defects (N-2, N-3, N-1) block launch; N-5/N-6/N-4 follow. The engineering in this batch is genuinely better than rounds 1–4 — but "frozen" means *nothing* if the team edits the frozen file between commits and ships the stale pin. The next submission fixes five line-level items and one re-audit; do not launch the pluto smoke until items 1–3 are committed.

@@ -1,0 +1,24 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=543
+
+Posting-tool note: `buzz messages send` is not callable in this session (Bash calls to `buzz` were denied; ToolSearch returns no such tool). Review delivered here; nothing was posted to a channel.
+
+# FLRT closure round 9 — @6926c55, MasterControl (read-only snapshot)
+
+## (1) Claimed fixes — FIXED (12/14)
+fp32-trainable-only upcast `code/qlora_train_qwen4.py:315-321,345-347` (base stays compute dtype `:1867`); rank0-only load `:1887-1895,2108-2126,2200`; uniform val carve `:1993-1996`, `code/lora_train_27b_v100.py:308-312`, `scripts/v3_subset.py:69-72`; D10 gates in 27B `:288-289,299-306,341-347,351-364,403-409`; prune non-empty guard `:1073-1078`; dead flags + `--resume` `code/sagemaker_entry_qwen4.py:164-204,170-171`; pre-cutoff hard abort `:1966-1972`, `code/lora_train_27b_v100.py:303-306`, `scripts/v3_subset.py:28-32`; ZeRO-3 purge `docs/QWEN4-35B-TRAINING-PLAN.md:29`; router single-attach `:1173-1179`; decontaminated sha-verified suite scoring `:1451-1461,1484-1518,1519-1543`, `eval/eval_runtime.py:155-160,173-187` (all 11 component sha256 values match `eval/manifest.json:29-100`); manifest regen + null handling `eval/manifest.json:474-486`, `eval/scoring.py:140-165`; cooldown continuation `:2390-2432,1384-1394`, `code/lora_train_27b_v100.py:446-477,151-167`; DeltaW soups `:385-441,2450-2455,2463-2467`, `code/lora_train_27b_v100.py:482-490`. Batch 9/10 spot-checks Y1 `scripts/pluto-pilot.sh:37-46`, Y4 `:1101-1147`, Y6 `:2113-2126`, Y7 `eval/eval_runtime.py:20`, Y10 `eval/manifest.json:699-710` are consistent.
+
+## (2) NEW/surviving defects (most severe first)
+1. **Y2 "functional MCQ" STILL-CORRECT.** `eval/eval_runtime.py:165-169` does `ch[:4]`; `eval/public_ood/cybermetric_500.jsonl:1` stores `choices` as a **dict**; `eval/manifest.json:29-34` routes it as `kind: mcq`. Failure: first `on_save` with `--frozen-suite-dir` → `TypeError` in prompt construction, outside the per-item guard (`:173-184`) → `code/qlora_train_qwen4.py:1569-1575` re-raises → run aborts. Dict enumeration would also emit `"A. A"` options. Blocks the 35B D10 scoring path; pluto pilot omits that flag (`scripts/pluto-pilot.sh:50-52`).
+2. **Y8 27B raw path can never satisfy the audit gate.** `code/lora_train_27b_v100.py:312,318,336` builds 40k main + 8k replay = 48k (35B uses 32k: `code/qlora_train_qwen4.py:1980`), then `:346` asserts against 39,992-row audit (`eval/manifest.json:551,660-663`); `--time-step` skips the gate (`:347`) and trains unaudited.
+3. **Y9 re-attach runs too late.** `code/qlora_train_qwen4.py:2371,2373-2381,2415`; `code/lora_train_27b_v100.py:433,435-441,463`. `from_state` instances (`code/qlora_train_qwen4.py:1243-1250`, `code/lora_train_27b_v100.py:95-101`) have `trainer=None` during resumed/cooldown training → injected metrics not logged (`code/qlora_train_qwen4.py:1266-1267,1282-1284`).
+4. **Y2 GSM8K guard silent-disable:** all per-item parser errors → `value=None` (`eval/eval_runtime.py:183-187`) → `code/qlora_train_qwen4.py:1584-1593` skips the >2% hard stop despite fail-closed intent.
+5. **`load_frozen_eval` cutoff gate dead:** `code/qlora_train_qwen4.py:904-911` matches only `"time_holdout"`, but tags are `time_holdout_post/pre` (`eval/time_holdout_post.jsonl:1-200`); mitigated by `:1519-1537`.
+6. **In-training time_holdout recall uninformative:** `eval/eval_runtime.py:163-171,20,58-83` feeds raw advisory text and regexes the continuation, while `eval/run_eval.py:117-124` uses `eval/scoring.py:256-265`'s JSON prompt; logged as `suite_*` (`code/qlora_train_qwen4.py:1581-1582`) for a primary claim `eval/manifest.json:317-334`.
+7. **Stale manifest:** `eval/manifest.json:472` says audit_v2 PENDING (bound at `:549-551`); gate RAM `:468` = 76.3 GiB vs code 113+40 (`:149,241`).
+8. **Nit:** `--time-warmup/--time-reps` (`code/qlora_train_qwen4.py:1757-1758`) not forwarded (`code/sagemaker_entry_qwen4.py:201-204`).
+
+## (3) Launch blockers, ranked
+1. #1 (35B frozen-suite abort). 2. #2 (raw-corpus path only). 3. #3/#4 (resume/guard fidelity). **Immediate pluto time-step pilot is unblocked** (`eval/manifest.json:487-492`); I do **not** declare the closure CLEAN, since #1 is a surviving code defect blocking the 35B run's scoring path.
+
+## (4) Code defects vs declared gate-time live-verify
+Code defects: #1–#8. **Live-verify (not code defects):** FSDP2 signatures/master DTensor restore `code/qlora_train_qwen4.py:2195-2205,1119-1139`; fla backend `:1011-1018`; ExportableState 2-step resume `:1228-1250,2168`; NF4 sm70 `scripts/v3-prep.sh:32-50`; fp16 overflow `scripts/v3-prep.sh:51-78`; Heretic re-baseline `scripts/pluto-pilot.sh:54-55`. **Clean category:** data/freeze integrity — hashes, counts, cutoff, decontam constants, and selection-hash implementations all match (`code/qlora_train_qwen4.py:534-541`, `eval/scoring.py:298-305,317-372`, `scripts/v3_subset.py:92-105`).

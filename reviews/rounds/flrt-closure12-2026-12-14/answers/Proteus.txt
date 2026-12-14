@@ -1,0 +1,73 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=667
+
+# FLRT Closure Round 12 — verdict: **NOT CLEAN** (2 surviving code defects block the launch path; 1 is newly introduced by batch 14)
+
+Audited tree: @6f8d9de. Note a process artifact first: the "verbatim" dump you supplied contains the **uncommitted** working-tree manifest section `rank_deviation` (`git diff eval/manifest.json` adds it at 6f8d9de); the committed `eval/manifest.json` does **not** contain it. All findings below cite the committed files; where the deviation record matters, I say so.
+
+---
+
+## (1) Claimed fixes — verification
+
+| # | Claim | Verdict | Evidence (opened lines) |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `qlora_train_qwen4.py:324-329` — upcast inside `apply_full_ft_mask` per-module loop, only `requires_grad_(True)` params (`p.data = p.data.float()`); frozen base untouched |
+| 2 | rank0-only load | **FIXED** (parity itself is gate-checkable) | `:1953-1966` — `use_fsdp and multi and RANK != 0` → `from_config` under `init_empty_weights`, with A1 `attn_implementation`/`dtype` parity kwargs (`:1959-1961`) |
+| 3 | uniform val carve | **FIXED** | `:2066-2069` — shuffle → val=head → `train_pool`=tail → weighted-sample from tail; `lora_train_27b_v100.py:312-316` mirrors |
+| 4 | D10 gates in 27B trainer | **FIXED** (code) | 27B: `_shared` import `:216-220`, merge gate `:293`, holdout `:306`, pre-cutoff `:308-310`, V11 `:346-349`, selection hash `:350-351`, V1 guard `:357-368`, Y5 index + frozen suite `:408-412`. Gap: 27B writes **no train_meta.json** — the D10 counts (holdout/pre-cutoff) exist only in stdout |
+| 5 | prune non-empty guard | **FIXED** | `:1082-1085` — `if not keep: raise` before any write/delete; keep-list extended (`:1096-1101`) |
+| 6 | dead flags wired | **FIXED** (trainer) | `--val-eval-samples` `:2147,2153`; `--gsm8k-val`/`--frozen-suite-dir` `:2431-2434`; `--replay-texts` provenance `:2013-2016`; `--shelf-weights` `:2064`; `--audited-selection-hash` hard gate `:2114-2115`; `--ple-on-cpu` removed knob F18 |
+| 7 | pre-cutoff hard abort | **FIXED** | `:2040-2044` (supplied-but-missing abort), S2 no-source-guard scan `filter_pre_cutoff_ids`; 27B `:308-310`; `scripts/v3_subset.py` R8 |
+| 8 | ZeRO-3 purge | **FIXED** | zero hits for ZeRO-3/DeepSpeed config across `code/` (only an unrelated unwrap comment `:934`); entry sets `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` `:1917-1929` block |
+| 9 | router single-attach | **FIXED** | `:1241-1246` — hooks `Qwen4MoeTextExperts` only; `load_cv` resets per window `:1258-1266` |
+| 10 | decontaminated frozen-suite scoring | **FIXED** (mechanism) | `FrozenSuiteEvalCallback._decontam_suite` `:1539-1564` — recursive sha-verify fail-closed (`:1556`, `:1564`), decontam vs prebuilt index, quarantine KEEP; `eval_runtime.py:207-211` — per-kind prompts (A5), null skip `:231-234` |
+| 11 | entry forwarding incl `--resume` | **FIXED** | `sagemaker_entry_qwen4.py:170-171` resume, `:172-173` no-cooldown, `:174-178` marker/pre-cutoff, `:181-186` no_pre_cutoff/allow_train_guard/audited hash, `:163-169` eval/val args |
+| 12 | manifest regen + null handling | **FIXED** (committed part) | `audit_v2.selection_hash` == top-level `selection_hash` == `588604dc…` (manifest:549/551/662); `null_expected_counts` :474-486; skip logic verified in code. **Stale:** `selection_gate.gate_list` still says "host-RAM>=76.3GiB" (:468) vs code 113+(W-1)·38 (`qlora:248`) |
+| 13 | cooldown continuation | **CODE PRESENT, EFFECTIVELY DEAD** | `:2476-2502` and 27B `:466-484` are wired, but the trigger reads `trainer.state.best_model_checkpoint`, which is **never set** on these configs (defect B below) → `if best:` is always false → no cooldown train, no cooldown ckpts. Claim NOT satisfied end-to-end |
+| 14 | DeltaW soup | **ALGORITHM FIXED, PATH INERT** | `soup_delta_w:392-437` — B@A averaging, `alpha/r` scaling from `adapter_config.json` (R7), wrapper-prefix strip (S4), full_ft linear branch; wired `:2538/:2551`, 27B `:502-508`. But fed only `cooldown_ckpts`, which defect B keeps empty → soup silently skipped |
+
+---
+
+## (2) Defects — newly introduced by this batch / surviving this round
+
+**A. (NEW, batch-14, blocker) The gate-gap fix itself crashes the mandatory gates.** `qlora_train_qwen4.py:2372-2378` and `lora_train_27b_v100.py:429-433`:
+```python
+trainer.create_scheduler(...)          # return value DISCARDED
+...
+trainer.scheduler.step()               # no such Trainer attribute
+```
+Everywhere else both files use `lr_scheduler` (`qlora:1461,1480,1487,2502`; 27B `:163`), and the proven v2 checkpoint artifacts on this box are named `scheduler.pt` derived from `self.lr_scheduler` (`AWS_RUN_LOG.md:504,529,624`). The create_scheduler override returns without self-assignment (`qlora:1449`). Failure scenario: 27B --time-step with the fixed non-paged AdamW8bit now *succeeds* at `optimizer.step()` — then `trainer.scheduler.step()` raises AttributeError on loop iteration 1 → **the checklist's required --time-step PASS is unreachable at this tree** (and the "gate-gap PASS" unit-test claim in the commit message cannot have exercised this line; an earlier OOM would have aborted before it). One-line fix: `sched = trainer.create_scheduler(...)` + `sched.step()` (and same in 35B).
+
+**B. (SURVIVING, critical silent) `metric_for_best_model="eval_general_512_ppl"` is injected inside `on_evaluate` — too late for the built-in best-model handler.** Callbacks fire in registration order on the shared metrics dict; `add_callback` APPENDS (`qlora:2425-2429`, 27B `:403-407`), while the transformers best-model / `load_best_model_at_end` bookkeeping lives in the *default* callbacks that precede custom ones. `CadenceCallback` injects the key at `:1342` (27B `:111`) — DefaultFlow-style handlers already ran their `on_evaluate` on that dispatch and saw only `eval_val_general_512_loss`. The team's own comments ("Cadence MUST precede EarlyStopping", "NEW-2: injected metrics are LOGGED via trainer.log (copy semantics)") prove they reason about this dispatch order but fixed it only relative to EarlyStopping. Failure scenario (default early-stop path, both trainers): `state.best_model_checkpoint` stays None every eval → `load_best_model_at_end` no-op → cooldown `if best:` never fires (fix-13 dead) → soup never runs (fix-14 dead) → delivery at peak LR; meta records `best_eval_loss: None`; A4's "standard name so load_best_model_at_end FINDS the best" (fix-12/`1087-1095`) is moot — nothing points at a best. One-line fix: set `metric_for_best_model="eval_val_general_512_loss"` (monotone-identical argmin, key exists pre-callback). *Version-caveat:* decisive 30-second check at the gate — in the pinned transformers 5.27.1, confirm the best-model check runs inside a default callback's `on_evaluate` (grep `DefaultFlowCallback` / `metric_for_best_model` in `trainer.py`); if it does, B is CONFIRMED.
+
+**C. (NEW by A4 + prior V3/Y4, high) Checkpoint-size arithmetic is wrong by ~5-7× on the full_ft path.** Per checkpoint on multi-rank full_ft: TrainableOnlySave now writes the gathered fp32 trainable dict THREE times (`:1086-1093`: `trainable_only.safetensors` + `pytorch_model_fsdp.bin` + `model.safetensors` ≈ 3×5.3 GB), plus `optimizer.bin` ≈ 16 GB (Fp32MasterOptimizer.state_dict embeds inner fp32 states + masters, `:1420-1424`), plus `masters.pt` 5.3 GB + `inner_state.pt` 10.6 GB (`:1153-1156`) → ~48 GB/ckpt × save_total_limit 6 ≈ **288 GB**, and a transient ~113 GB full-model `save_fsdp_model` write before the prune callback deletes it (`:1070` docstring premise). `sagemaker_entry_qwen4.py:208-212` advertises `VolumeSizeInGB >= 68`. Failure scenario: ENOSPC mid-save on the paid g6e job, or pluto home-disk exhaustion at the first full smoke. Either raise the sizing formula or deduplicate (drop `model.safetensors` copy, or stop embedding masters in `optimizer.bin` since masters.pt/inner_state.pt carry them).
+
+**D. (NEW via A2/Z1 restore, medium-high) Manual rank-offset reshard assumes uniform dim-0 chunks of the UNPADDED tensor.** `restore_masters:1174-1186` (masters) and `:1188-1199` (inner momentum) compute `n = local.shape[0]` and slice `full[rank*n:(rank+1)*n]`. FSDP2 pads uneven dim-0 shards while `full_tensor()` returns the unpadded tensor; any target module whose `out_features % WORLD != 0` makes every rank's slice misaligned and the last rank's `copy_` shape-mismatched. Failure scenario: 4×L40S resume of a 2-step pilot (a declared live-verify item) crashes — or worse, silently restores shifted rows where shapes happen to divide. Correct pattern: assign the full tensor to the DTensor (distribute/`to_local` copy via torch), not hand-slicing.
+
+**E. (SURVIVING ordering, medium) Y9 re-attach runs BEFORE the cooldown's second `trainer.train()`.** `qlora:2463-2468` then `:2501-2502` (27B `:456-460` then `:482`). With `restore_callback_states_from_checkpoint=True`, the cooldown train re-derives ExportableState callbacks (`from_state` → `trainer=None, router_hook=None`), so during exactly the phase meant to feed the soup: no `trainer.log` of domain/general PPL (`:1333-1334,1348-1350` guards) and no router-load CV (`:1344-1347`). Hard-stop control still works; the audit trail does not.
+
+**F. (NEW, medium) The 27B launch config in committed artifacts is the OOM config the coordinator rejected.** Accepted deviation (working-tree manifest only — not committed): r32/seq768/accum3 = 6912 tokens/step. Committed reality: `lora_train_27b_v100.py:187-192` defaults seq1024/r64, docstring `:14` still asserts "9216 (ACCEPTED)", and `scripts/pluto-pilot.sh:50-52` launches `--seq-len 1024 --grad-accum 3` with default `--lora-r 64`. Failure scenario: the "re-run both paired arms from scratch" step reproduces the recorded non-paged AdamW8bit OOM at 29.44 GiB (rank_deviation), because the deviation was never committed nor encoded in the pilot. Related: the vanilla arm (`pluto-pilot.sh:65`, `--loraplus-ratio 1.0`) falls to `super().create_optimizer()` → `optim="adamw_torch"` fp32 states, while the NoRA arm gets bnb-8bit LoRA+ (`:137-147`) → the paired pilot is confounded by optimizer/precision, not just init.
+
+**G. (SURVIVING, low-medium) `--train-texts` without `--val-texts` is a dead branch with a misleading abort.** `qlora:2012` sets `val_ds = train_ds.select(range(...))` then `:2108-2112` V11 hard-aborts on 100% overlap ("val-subset-of-train is leakage"); 27B `:296-298`/`:346-349` identical. Either require `--val-texts` explicitly or carve the fallback from a disjoint tail.
+
+**H. (NEW residue, low) A3 removed the sender term it documented: `SENDER_PICKLE_GIB=40` (`:153-154`) is now referenced nowhere in the preflight**, while the broadcast path still pickles ~38 GiB on rank0 (`:2281-2285`); the new formula `113+(W-1)*38=227` (`:248`) is a time-merged aggregate — it simultaneously double-counts rank0's load peak (already freed pre-broadcast, comment `:243-246`) and omits rank0's own receive+pickle. Net effect is instance-dependent: on a 192 GiB g6e.12xlarge host this fails CLOSED on the intended hardware; verify the actual g6e.12xlarge MemAvailable before any AWS launch (gate-time).
+
+Minor (beyond budget, recorded not counted): `filter_holdout` comment claims "Arrow-efficient… no full-column materialization" but calls plain `ds.filter(lambda…)` (`:693`); `--frozen-eval` file-path items are loaded+decontaminated but never scored (only the `--frozen-suite-dir` path reaches `FrozenSuiteEvalCallback`) — two frozen-eval mechanisms coexist.
+
+---
+
+## (3) Ranked launch blockers
+
+1. **A — gate AttributeError** (`trainer.scheduler.step()`): blocks the mandatory --time-step/--setup-only evidence for BOTH paths. Trivial fix; must be re-verified on pluto after fix.
+2. **B — best-model injection order**: silently voids fixes 11/13/14 (best reload, cooldown, soup) on every early-stop run. One-line key change + confirm against pinned source.
+3. **F — pilot config drift vs accepted deviation** (and rank_deviation uncommitted): next 27B arm launch OOMs by construction. Commit the deviation record, set script/arg defaults (or pass `--lora-r 32 --seq-len 768` in `pluto-pilot.sh`), and unify the paired-arm optimizer or declare the confound.
+4. **C — checkpoint disk arithmetic** (~48 GB/ckpt + ~113 GB transient vs advertised 68 GB volume): crashes the paid full_ft path mid-run; pluto disk also at risk at 6 rotations.
+5. **H — RAM preflight constants vs chosen instance** (227 GiB fail-closed; g6e.12xlarge host RAM unverified) + manifest gate_list staleness (76.3 GiB).
+6. **D/E/G** — fix before the 2-step resume / cooldown observability / fallback-branch gates.
+
+## (4) Code defects vs declared gate-time live-verify
+
+- **Code defects:** A, B, C, D, E, F, G, H above (D/E partly observable only at the resume gate but their *mechanics* are wrong on inspection).
+- **Declared live-verify, legitimately open at this tree:** `fsdp2_load_full_state_dict` signature + post-broadcast PLE device (`:2270-2275`); whether `accelerator.prepare` wraps `Fp32MasterOptimizer` such that `MastersSaveCallback`'s isinstance check (`:1132`) silently no-ops — the V9 gate print (`:2346-2349`) does expose `type(trainer.optimizer)`, so read it; gloo subgroup (`:2279`); WSD cooldown endpoint == min_lr; fla hub-kernel selection on the CUDA/bf16 35B path; ExportableState 2-step resume. **Closed by recorded evidence, not pending:** NF4 sm70 (`NF4_SM70: FP16_OK`), fla sm70 (`TRITON35_OK`), fp16 overflow smoke (`FP16_27B_SMOKE_OK` 23.57 GiB), N10 Heretic re-baseline — all in committed `manifest.json` (`sm70_kernel_finding`, `n10_heretic_base_rebaseline`).
+- **Non-code blockers:** AWS quotas PENDING + $197.60 ceiling (35B paid path only; moot for the pluto-first decision).
+
+**Closure:** round 12 does NOT close clean. Items 1-2 (A, B) are the delta to batch 15; both are ≤2-line fixes, and B's fix restores end-to-end function to the already-correct cooldown/soup machinery (claims 13-14), with A4's purpose finally reachable.

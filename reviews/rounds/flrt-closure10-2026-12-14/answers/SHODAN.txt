@@ -1,0 +1,40 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=462
+
+**SHODAN verdict: NOT CLEAN for the 35B path.** The claimed fix batch is mostly real and verifiable, but it introduced at least one launch-blocking defect in the FSDP multi-rank load path (rank0-only load dropped `attn_implementation` on the other ranks), plus several secondary code defects. One "fixed" item (in-training frozen-suite scoring) is wired but measures garbage for time_holdout/GSM8K. The 27B pluto path (the actually-imminent run) has no code defect I can prove blocks it, but its optional eval callback shares the same weak harness.
+
+Method: opened the committed tree at `3bed940`; Python-syntax OK on all 7 files; recomputed all 11 frozen-suite sha256s vs `eval/manifest.json` — **all match** (so the fail-closed gate won't spuriously abort). Data-scale sanity on `eval/pre_cutoff_window_ids.json` (44,203 IDs, 43,263 CVE-2026) matches the team's own `docs/VERIFICATION-PLAN.md:28` "~44k IDs" claim — not a defect.
+
+**Claimed fixes — verified**
+- fp32-trainable-only upcast: FIXED — upcast in place only for targeted module params, frozen base stays low-precision (`code/qlora_train_qwen4.py:314-327`).
+- prune non-empty guard (F5): FIXED — asserts `keep` non-empty before write/delete (`:1080-1082`).
+- router single-attach: FIXED — hooks `Qwen4MoeTextExperts` only, router not hooked (`:1203-1209`).
+- uniform val carve: FIXED — shuffle → head for val, weighted-sample remainder (`:2023-2026`; 27B `code/lora_train_27b_v100.py:308-312`).
+- D10 gates in 27B: FIXED — merge/holdout/pre-cutoff/selection-hash/ngram-index all delegated to shared (`lora_train_27b_v100.py:289,299-312,346,404-409`).
+- pre-cutoff hard abort: FIXED — supplied-but-missing aborts in 35B (`:1998-2000`), 27B (`:304-305`), `scripts/v3_subset.py:27-32`.
+- entry forwarding incl `--resume`: FIXED — `--resume`, `--no-cooldown`, all eval/val/sampler flags forwarded (`code/sagemaker_entry_qwen4.py:135-186`).
+- cooldown continuation: FIXED — resume-best + fresh decay scheduler, horizon=cooldown (`:2413-2446`; 27B `:445-479`).
+- DeltaW soups (B@A, not A/B) + soup-before-cleanup: FIXED (`:389-445`, `:2477-2501`).
+- decontaminated frozen-suite scoring wiring: FIXED (sha-verify + 13-gram decontam + cutoff gate + scored on cleaned set) (`:1502-1598`).
+- manifest regen + null handling: FIXED/CONSISTENT — `selection_hash == audit_v2`; all component shas/counts match; all-null-expected skipped (post 31 / pre 20) (`eval/manifest.json`, `eval/eval_runtime.py:177-193`).
+- ZeRO-3 purge: appears clean — no deepspeed/zero3 code remains (only a docstring mention at `:931`).
+
+**New defects (introduced/exposed by this batch)**
+1. **BLOCKER — non-rank0 load drops `attn_implementation`.** `load_kwargs["attn_implementation"]="flash_attention_2"` is applied only on the `from_pretrained` (rank0) branch; the meta-init branch calls `from_config(_cfg)` with no attention override (`:1908-1925`). Rank0 runs FA2 varlen (doc-boundary masked); ranks 1..N-1 silently run default SDPA over the packed stream. Under packing (bf16 default) this either errors at the gate or, worse, computes different losses per rank → gradients all-reduced from inconsistent attention → silent cross-document leakage on non-rank0 and corrupted training. Fix: pass `attn_implementation` (and `dtype`) into the `from_config` path.
+2. **In-training frozen-suite harness diverges from the authoritative scorer.** The callback scores via `eval_runtime.score_exact_components`, which prompts with raw item text — time_holdout gets no structured-output instruction (should use `scoring.time_holdout_model_prompt`) and GSM8K gets no `#### <number>` hint (`eval/eval_runtime.py:140-177`). The authoritative `eval/run_eval.py:117,140-143` does both. Result: logged `suite_time_holdout_*` ≈ 0 regardless of capability, and the >2% GSM8K "general guard" hard-stop is measured on a mis-prompted signal → noisy/inert. (27B's optional callback shares this.)
+3. **Full-FT no-cooldown delivery keeps AC wrapper prefixes.** `trainable_state_dict` returns `named_parameters()` keys unchanged (`:373-386`), used when a full_ft run reaches the ceiling without early stop (`:2497`). Under `apply_ac_wrappers`, keys are `...layers.N._checkpoint_wrapped_module.self_attn...` → the delivered `trainable_weights.pt` is not directly mergeable into base. The cooldown/soup path strips correctly; this path doesn't.
+4. **Z4 preflight undercounts the real broadcast peak.** Non-rank0 charges `PLE_RECEIVE_GIB*WORLD` (=160 GiB on 4 ranks) per rank (`:226-242`), but the true simultaneous host peak ≈ rank0 sender pieces + (N−1) receivers + rank0's own permanent PLE ≈ 190 GiB on a 192 GiB L40S host. The check can pass while the broadcast OOMs. Only bites the 4×L40S FSDP path.
+5. **Z3 momentum persistence is rank0-shard-only and reshard math is fragile.** `inner_state.pt` saves `opt.inner.state_dict()` on rank0 only (`:1127-1133`), so multi-rank AdamW momentum is rank0's DTensor shards loaded into every rank on resume; and `restore_masters` reshard uses `full[rank*n:(rank+1)*n]` (`:1154-1157`), wrong for padded/uneven dim-0 shards. Resume-only (default is FRESH), so not a launch blocker.
+6. **35B LoRA soup keeps peft prefix; 27B strips it.** 35B saves `soup_delta_w.pt` with `base_model.model.`-prefixed keys (`:2480-2485`); 27B explicitly strips it (`lora_train_27b_v100.py:487`). The 35B merge step must hand-strip — inconsistent, minor.
+
+**Code defects vs declared live-verify (kept separate)**
+- Declared gate-time live-verify (not counted as defects): `fsdp2_load_full_state_dict` None/signature on non-rank0, gloo subgroup init, fla backend selection, `ExportableState` 2-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline. Also still live-only: TRL fused-head patch on a non-PEFT full_ft model, `Qwen4MoeTextExperts` `top_k_index` tensor name, `init_lora_weights="nora"` presence in peft 0.22, and DTensor semantics of `Fp32MasterOptimizer` under FSDP2.
+- Genuine code defects: #1–#6 above (only #1 is launch-blocking for the packed FSDP path).
+
+**Remaining launch blockers, ranked (35B)**
+1. #1 attn_implementation mismatch on non-rank0 (must fix before any packed 4-rank run).
+2. #2 weak/inert frozen-suite + GSM8K guard (fix before relying on the "general guard" to stop a run).
+3. #4 host-RAM peak undercount on 4×L40S (OOM risk at PLE broadcast).
+4. #3 full_ft no-cooldown unmergeable artifact (fix before delivering a ceiling-completing full_ft run).
+5. #5/#6 resume/delivery hygiene (not blocking a fresh run).
+
+Bottom line: 35B does **not** close clean — #1 alone defeats a packed FSDP launch, and #2 means the advertised general guard isn't measuring what it claims. The 27B pluto smoke is not in this scope's blocker set, but confirm its launch passes `--replay-corpus` or `--no-replay` (default `replay_fraction=0.2` hard-aborts at `lora_train_27b_v100.py:315-317`) and don't rely on its frozen-suite callback until #2 is fixed.

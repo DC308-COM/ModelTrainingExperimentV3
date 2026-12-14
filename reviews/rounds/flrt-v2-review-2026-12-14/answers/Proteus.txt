@@ -1,0 +1,81 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=359
+
+I read the actual working-tree files (the on-disk `qlora_train_qwen4.py` is 1599 lines and has diverged ~232 insertions from the copy pasted in the prompt — it now has `TrainableOnlySave`, `CadenceCallback`, `TMaxTrainer`, `RouterLoadHook`, a `pre-cutoff` filter, and a `min(max_steps,1000)` clamp that are **not** in the pasted text). All citations below are to the on-disk files I opened.
+
+---
+
+# FLRT verified-closure — findings
+
+## HIGH
+
+### H1 — SageMaker entry forces `--lr 2e-4`, overriding the full-FT 2e-5 → Run A trains full-FT ~10× hot on AWS. **CORRECT**
+- `sagemaker_entry_qwen4.py:110` passes `"--lr", str(hp.get("lr","2e-4"))` **unconditionally**.
+- `qlora_train_qwen4.py:1080-1081`: `param_path = args.param_path or ("full_ft" if multi else "lora")`; `lr = args.lr if args.lr is not None else (2e-5 if full_ft else 2e-4)`.
+- Failure scenario: 4×L40S (`SM_NUM_GPUS=4`, no `param_path` hp) → `param_path="full_ft"` with `args.lr=2e-4` (not `None`), so the 2e-5 branch is never reached. Full-FT of ~1.326B params at 2e-4 cosine → loss explosion/NaN or catastrophic forgetting within the first few hundred steps. The entry's own docstring and the plan (lines 393, 419) both say "full-FT LR 2e-5" — the code contradicts its own header. Fix: in the entry, omit `--lr` when `param_path=="full_ft"` and `hp` has no explicit lr.
+
+### H2 — full-FT ceiling clamped to 1000 but every report/manifest uses `args.max_steps` (4000). **CORRECT**
+- `qlora_train_qwen4.py:1083` `eff_max_steps = min(args.max_steps,1000) if full_ft else …`; used for the real config at `:1290 max_steps=eff_max_steps`.
+- But `:1486` `intended_exposure = tokens_per_step * args.max_steps`, `:1497 "max_steps": args.max_steps`, `:1558 "intended_exposure_tokens": tokens_per_step*args.max_steps`, `:1129/:1347` print `ceiling=args.max_steps`, and `:1583 "early_stopped": global_step < args.max_steps`.
+- Failure scenario: a full-FT run trains to 1000 (the clamp), manifest reports `max_steps:4000`, `intended_exposure_tokens:32.77M` (actual ≤8.19M — 4× over), and `early_stopped:true` **always** (1000<4000 is true even when it ran to the cap). The "ceiling raised to 4000 (~33M tokens)" roundtable decision is silently a no-op on the default Run A path, and every downstream budget/exposure reconciliation built off this manifest is wrong by 4×. Fix: report/log/early-stop off `eff_max_steps`.
+
+### H3 — final full-FT delivery uses the rank-local view and is written unguarded on every rank → corrupt `trainable_weights.pt` on multi-rank. **CORRECT**
+- `qlora_train_qwen4.py:1466-1467`: `sd = trainable_state_dict(trainer.model); torch.save(sd, …/trainable_weights.pt)`.
+- `trainable_state_dict` (`:315-322`) is `p.detach().cpu()` per-rank — under FSDP2 those are DTensor **shards**, not full tensors — and the call is **not** wrapped in an `is_main_process` guard (contrast the correct `TrainableOnlySave.on_save` at `:863-871`, which does `get_model_state_dict(full_state_dict=True, broadcast_from_rank0=True)` and returns on non-main).
+- Failure scenario: 4×L40S run completes; all 4 ranks `torch.save` to the same `/opt/ml/model/trainable_weights.pt` concurrently → torn file, and the tensors are DTensor local views keyed to shards. The intermediate checkpoints are fine (callback handles them), but the artifact that Stage 3 "merge adapter into BF16 base" consumes is unusable. Note `:1461-1465` still says "TODO codex … final delivery is trainable-only; codex confirms" — the per-checkpoint gather was built but the final path was left on the local-view scaffold.
+
+---
+
+## MEDIUM
+
+### M1 — "general_512" forgetting guard is actually the head of the same-distribution val. **CORRECT (drift)**
+- `qlora_train_qwen4.py:1420 general_512 = val_ds.select(range(min(args.val_eval_samples,len(val_ds))))` — first 512 of the D10 same-dist val. Used as `metric_for_best_model="eval_general_512_ppl"` (`:1321`) and the >2% hard stop (`:937-941 regress = ppl/best-1; if regress>0.02: should_training_stop`).
+- The plan (D4/D10) wants forgetting measured on a **general/OOD** control (GSM8K, etc.), not domain val. As written the "general regression" hard stop fires on domain-fit PPL wobble — it conflates "still learning security" with "forgetting generality," and `best_general` tracking (monotone min) means any >2% upward blip in same-dist val PPL halts the run early. Mis-named and mis-purposed. Fix: point `general_512` at a general-replay/eval slice, not `val_ds[:512]`.
+
+### M2 — 90-day pre-cutoff window excluded from **main only**; replay unfiltered and keyed on a tag replay doesn't use. **CORRECT**
+- `qlora_train_qwen4.py:1215-1217` runs `filter_pre_cutoff_ids` on `ds` (main) only. The replay branch (`:1245-1249`) filters holdout but never the window.
+- `filter_pre_cutoff_ids` (`:534-537`) keeps any row where `source != "nvd"`. The plan states canonical `combined_corpus.jsonl` uses **category** tags (+142k None), never "nvd".
+- Failure scenario: if the replay corpus carries recent (2026-09..11) CVE text under a category tag, those rows are both (a) not passed to the filter and (b) invisible to the `source=="nvd"` predicate → window CVEs land in training → the "90-day pre-cutoff holdout" is contaminated and the generalization claim tied to it is void. Fix: apply `filter_pre_cutoff_ids` to `rds` and key on CVE-id presence in text regardless of tag.
+
+### M3 — full 2000 (per-domain dict) eval runs every `eval_steps`, defeating "full 2000 only at saves." **CORRECT**
+- `qlora_train_qwen4.py:1274 eval_dataset = build_val_by_domain(val_ds)` (dict of the full 2000), `:1318-1319 eval_strategy="steps", eval_steps=args.eval_steps`. Independently, `CadenceCallback.on_step_end` (`:930,942`) runs a 512-slice eval every `eval_steps` and a full eval every `full_every=250`.
+- Failure scenario: the Trainer's own eval (the full dict, 2000 rows × per-domain passes) fires every 100 steps regardless — so the 512-subset "cheap frequent eval" optimization is not realized; you pay the full 2000 dict cost every 100 steps **plus** the 512 pass. The `TIME_STEP_DONE` note "add ~10-15% for eval" (`:1407-1408`) underestimates this. Plan cadence (eval 100 on 512, full 2000 at saves) is not what the code does.
+
+### M4 — pluto 3×V100 smoke cannot hit the 8192 tokens/step invariant. **CORRECT**
+- `qlora_train_qwen4.py:1103 grad_accum = max(1, round(target_tokens/(seq_len*batch_size*WORLD)))`; `:1104 tokens_per_step = seq_len*batch_size*grad_accum*WORLD`.
+- fp16 → `seq_len=1024` (`:1097`), `batch_size=1` (`:1098`), WORLD=3 → `round(8192/3072)=3` → `tokens_per_step=9216` (12.5% over the "v2-equivalent 8192" Decision-A invariant). The invariant holds only for rank counts that divide 8192 (1,2,4); WORLD=3/5/6 miss it. The exact smoke the roundtable proposes (pluto 3×V100) is off-target, so its measured tokens/step and any exposure/budget arithmetic won't match the v2 baseline. Fix: solve accum to nearest reachable, or pick seq to divide.
+
+### M5 — `apply_full_ft_mask` hard-aborts if any targeted projection has a bias. **JUDGMENT (settle at smoke)**
+- `qlora_train_qwen4.py:285-291`: `total` sums `p.numel()` over `parameters(recurse=False)` (weight **+ bias**); `dim_total = sum(in_features*out_features …)` (weight only). `:302 if total==0 or total!=dim_total: raise`.
+- Failure scenario: Qwen lineages have toggled `attention_bias`; if any `self_attn.{q,k,v}_proj` (or a gated-delta `in_proj_*`) carries a bias, `total > dim_total` and the entire full-FT path aborts at load with "full_ft trainable mismatch" — a correct run killed by the gate. The LoRA path sidesteps this via `bias="none"` (`:…`, LoraConfig) but full-FT trains biases yet excludes them from the check. Whether it fires is architecture-dependent; the smoke's `FULL_FT_MASK trainable=… dim_check=…` print settles it. Fix: compare `total` to `sum(in*out)` **plus** bias numels, or count only weights in `cnt`.
+
+### M6 — cosine schedule sized to `t_max=2000` but the run stops at the 1000 clamp. **CORRECT (interacts with H1/H2)**
+- `qlora_train_qwen4.py:964 TMaxTrainer.t_max = 2000`; `:966-967 create_scheduler → super().create_scheduler(self.t_max, …)`.
+- Failure scenario: full-FT runs at `eff_max_steps=1000` (H2) while the cosine is built for 2000 steps → at the stop the LR is at ~½ of peak, never annealed to the `min_lr_rate` floor. Combined with H1 (lr forced to 2e-4) you end training at ~1e-4 on a 1.326B full-FT — the worst end-state (high LR, no anneal) for forgetting. The `t_max` should track `eff_max_steps`, not a fixed 2000.
+
+---
+
+## LOW
+- **L1 (drift, not a crash):** `filter_holdout`/`filter_pre_cutoff_ids` docstrings claim "Arrow-efficient (unique + batched filter, no full-column Python)" (`:500`) but call `ds.filter(lambda …)` with **no `batched=True`** (`:515,539`) → one Python call per row over ~8.6 GB / millions of rows. Result is correct; the cost/claim is not.
+- **L2 (footgun):** `g6e.4xlarge` = 1×L40S. Non-PLE base ≈67.7 GiB > 48 GB, and a single rank has no FSDP shard; the entry's 1-GPU path runs `python script` with `use_fsdp=True`+`multi=False`, so the manual wrap (`:1138`) is skipped **and** the single-card `device_map` dict (`:1154`) only applies under `--no-fsdp`. Forgetting `--no-fsdp` on a 1-GPU host → `device_map=None`, no wrap, `activation_checkpointing=False` → full CPU load then OOM. The plan lists this instance as a requested quota (L-945D83D8) though it cannot hold the base.
+
+## Refuted (the pasted/assumed claims I checked and rejected)
+- **WRONG:** "`--val-eval-samples` is a dead flag; every eval uses the full 2000." — It **is** used at `:1420`. (The real issue is M1/M3, not a dead flag.)
+- **WRONG:** "full-FT ≈132M trainable, optimizer ~1 GB, keeps 1×A100 feasible." — The code's own constant is `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` with comment "1.326B, NOT ~132M (coordinator corrected)" (`:835-837`); the docstrings/plan still say 132M. At 1.326B the fp32 AdamW states alone are ~10.6 GB, so "optimizer ~1 GB / 1×A100 feasible" is false — which is exactly why the code forces single-card→`lora` (`:1080`) and single-card full-FT→`adamw_bnb_8bit`/NO-GO (`:1086-1089`). This is a substantive plan error, not just a stale comment.
+- **WRONG:** "13-gram decontam index should cover the full corpus, not the selected 40k." — Indexing `train_ds` (the selected + replay text, `:1271`-region) is the correct scope: an eval gram is only a leak if it is in text the model will actually train on.
+
+---
+
+# What the free 27B Lamarck-v3 smoke on 3×V100 must MEASURE
+(free, ~27B so it fits 3×32 GB fp16, settles the unresolved knobs without burning credits)
+
+Run it with `torchrun --nproc_per_node=3 --dtype fp16 --ple-on-cpu --param-path full_ft` and force it through `--setup-only` → `--time-step` → a 100–200-step real segment. Concretely capture:
+
+1. **Kernel/layout (settles M5, root-wrap):** the `FULL_FT_MASK trainable=… dim_check=… per_family=…` line — does `total==dim_total`? If it fires, which family adds the delta → confirms attention/linear_attn bias presence → tells you to change the assert before any 35B run. Also confirm the `Qwen4MoeTextNGramEmbedding` PLE table actually stays on CPU through `fsdp2_wrap` (watch `FSDP2 ignored_params objects=` and GPU mem after root `fully_shard(model)` at `:447`): if the 38 GB table migrates to GPU → OOM on a 32 GB card → the multi-rank FSDP2 recipe (H3/FSDP) is unproven and Run A is not runnable on pluto at all.
+2. **Kernel support (settles L2/FA2):** `flash_attention_2` load on V100 fp16 — it must **fail** (no FA2 on Volta), confirming the D3 rule "fp16→packing off." Measure whether `flash-linear-attention==0.6.0` / gated-delta kernels actually run on sm70; if the linear_attn path has no V100 kernel, the "27B Lamarck smoke" is testing the wrong attention stack and its step-time won't extrapolate to L40S.
+3. **Throughput + the invariant (settles M4):** the printed `TOKENS_PER_STEP` (expect 9216, not 8192) and `tok/s≈` from `--time-step`; then correct accum/seq so a real 3-rank run hits 8192 exactly, and re-measure. This is the only honest number to price the 35B step against.
+4. **Factual injection — the decisive axis (settles D2 + full-FT-vs-LoRA):** on the same 27B and same ~8M tokens, run three arms and report the frozen **factual probe (CVE/Ghidra/phrack)** deltas with Wilson CIs: (a) full-FT attn+shared @2e-5, (b) full-FT @2e-4 (does H1's hot LR actually diverge, or just forget?), (c) LoRA r64 @2e-4. The literature in the plan (Biderman; LoRA-Without-Regret) predicts none of them move *parametric* recall much because routed experts stay frozen — the smoke should confirm the gain is mostly *retrieval/routing*, not fact storage, which is the argument for gating Run B (ESFT top-K) rather than debating r=64 vs full-FT.
+5. **Forgetting, measured correctly (settles M1 + replay 20/5%):** track GSM8K + an MMLU-sec/MATH control (a real *general* set) per checkpoint, separate from same-dist val PPL. Then compare replay 20% vs 5% **and** replay-as-head-of-file (current `:1245` `range(n_replay)`) vs replay shuffled — so you learn whether the knob that controls forgetting is the fraction or the selection bias. If head-of-file and shuffled give different general-control curves, the 20-vs-5 debate is secondary to fixing the replay sampler.
+6. **Re-warm vs linear (settles the kept-against-dissent knob + M6):** with a truncated (T_max=2000 on a 1000-step) schedule vs a correctly-sized one, plot the same-dist val curve — does the 3% re-warm produce the expected dip-then-recover, and does failing to anneal (M6) look like a "plateau" that would falsely trip the >2% hard stop (M1)? This distinguishes a real stop signal from a schedule artifact.
+7. **Checkpoint/resume reality (settles H3):** actually stop at step ~150, resume from the latest checkpoint, and confirm (a) the `trainable_only` artifact loads with `strict=False`, (b) optimizer/scheduler state restores, (c) `trainable_weights.pt` final delivery is full (not DTensor-shard) — this is the cleanest way to expose the multi-rank delivery race on cheap hardware before it corrupts a paid 35B run.
+
+A single 27B/3×V100 pass that logs items 1-3 and runs arms 4-5 settles every contested knob with numbers instead of citation-counting. Items 1, 3, and 7 in particular are cheap correctness checks that should gate any AWS spend.

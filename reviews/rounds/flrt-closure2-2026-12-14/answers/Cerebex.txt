@@ -1,0 +1,104 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1145
+
+# THE AUDITOR'S REPORT — FLRT closure round 2, tree @65ef79c
+
+**Overall Grade: C+ — "Mechanically competent fix batch, evidentiary discipline failing."**
+The code-level fixes are mostly real, and several are genuinely well-done (I verified before/after against `reviews/brief-closure.md`, which preserves the round-1 tree). But the batch's *crown jewel* — the frozen generalization suite — **fails its own integrity manifest in the committed tree**, the primary launch path cannot reach two of the headline fixes, and the residual defects cluster exactly where nobody bothered to look: the delivery path, the entry script, and the new 27B trainer. One caution before the ledger: the round-1 *finding texts* are not in this repo (`REVIEWS.md:17-21` records the round as in-flight), so I audited each item against the delivered code and the fix batch's own claims — where an item name was ambiguous, I state what the code now does and let the evidence speak.
+
+---
+
+## 1. ITEM VERDICTS
+
+### FIXED — verified with fixing lines
+
+| Item | Evidence |
+|---|---|
+| **F1** entry overrides | `code/sagemaker_entry_qwen4.py:129-138` — `max_steps`/`lr`/`eval_steps`/`save_steps` now conditional on hp; round-1 passed them unconditionally (`reviews/brief-closure.md:1459-1463`). Recipe auto-resolution no longer masked. |
+| **F4** save/eval alignment | `code/qlora_train_qwen4.py:1309-1312` — hard abort unless `save_steps % eval_steps == 0`; defaults 100/100 (`:1227,1231`). |
+| **F10** abort policy | `code/qlora_train_qwen4.py:879-885` — `raise` on NO-GO for **all** paths; round-1 raised only `if single_card` (`reviews/brief-closure.md:775-777`). |
+| **F11** pre-cutoff replay leak | Applied to main (`:1447-1450`) **and** replay (`:1484-1486`); text-scan independent of source *values* (`:583-586`). Residual edge below. |
+| **F16** bias assert | Bias-aware dim check `:291-298`, double assert vs mask sum and the audited 1,326,126,720 constant `:309-314`, recurrent-param freeze assert `:315-320`. |
+| **F17** fp32 master | `:1301-1306` — full_ft forces `compute_dtype=torch.float32` at load; FSDP2 policy does bf16 compute off fp32 shards. LoRA path untouched. |
+| **F18** PLE flag | `:1277-1280` — fixed-True; `--no-ple-on-cpu` gone; entry consistent (`sagemaker_entry_qwen4.py:139,166-167`). |
+| **F21** peft/wrap order | `get_peft_model` before `fsdp2_wrap` (`:1541-1545`); `peft_config` omitted for the pre-wrapped multi-rank path (`:1612`); FULL_STATE_DICT env for the pruned path (`:1376-1378`). |
+| **F22** fla gate on train path | `fla_kernel_gate` defined `:888-908`, invoked at the gate (`:1652`) **and** before `trainer.train` (`:1736`). |
+| **N6/N7** subset streaming | `scripts/v3_subset.py:37-55` Algorithm R (O(k)); MERGE gate `:25-28`; holdout + pre-cutoff filters `:30-35`; val handoff `:62-64`; replay dedup `:67-76`. |
+| **N16** prep exit code | `scripts/v3-prep.sh:27-30` — `sys.exit(1)` propagates; shell captures rc and aborts. Nit: smoke covers only `CUDA_VISIBLE_DEVICES=2` (line 12) of 3 cards. |
+| **NEW-A** patience dedupe | `:1012-1029` — ticks only when `eval_general_512_ppl` is present, deduped per step. Sound under *both* possible TRL dict-branch behaviors (per-domain fan-out or merged-once). |
+| **NEW-B** PeftModel prefix | `:471-476` — `(?:^|\.)model\.language_model\.layers\.\d+$` matches `base_model.model.…` prefixes; per-layer param-object collection `:485`. |
+| **NEW-E** WSD sizing | Decay = `max(1, int(0.15*eff_max_steps))` (`:1570-1571`), `wsd_steps = eff_max_steps` (`:1604-1605`); same in the 27B trainer (`code/lora_train_27b_v100.py:138-139,147-148`). |
+| **N1** (mechanics) | Dedicated dense trainer exists; tokens math 1024×1×3×3 = 9216 verified (`lora_train_27b_v100.py:101`); NoRA α=r vs vanilla 2r switch (`:119,122`). But see NEW defect 6. |
+| **N4** NF4-fp16 DDP | Viable *by construction*: plain DDP, not the FSDP/ZeRO hybrid that bnb#2162 breaks — `lora_train_27b_v100.py:110-114`, docstring `:7-9`. Kernel support is a gate-time matter (`v3-prep.sh` smoke). |
+
+### FIXED as scaffold, inherently gate-time (runtime/library contracts I cannot verify offline — do not assert them from this audit)
+
+| Item | Evidence + what the gate must settle |
+|---|---|
+| **F5** checkpoint prune | `TrainableOnlySave` `:927-970`; `get_model_state_dict(..., ignore_frozen_params=True)` `:944-947`; collective call happens on all ranks before the rank0 return `:948`. Gate: `StateDictOptions` field set in the pinned torch build; that DCP `optimizer_0/` survives the prune loop (it does — `:961` skips `optimizer_*`). Nit: the stale TODO at `:1754-1760` ("needs a save callback…") contradicts the callback now wired at `:1720-1723` — dead comment, delete it. |
+| **F6** multi-rank delivery | `trainable_state_dict` with `full_tensor()` `:326-339`; all ranks call, rank0 saves, barrier `:1763-1769`. Gate: `full_tensor` signature/semantics. |
+| **F8** WSD | `WSDTrainer` mixin `:1102-1131`; `create_scheduler` override passes `wsd_steps` `:1115-1116`. Gate: whether transformers 5.27.1's `warmup_stable_decay` accepts the kwargs `num_decay_steps`/`min_lr_ratio`/`decay_type` (`:1570-1571`). Note the setup gate **never constructs the scheduler** (`:1646-1700` calls `training_step`, not `train()`) — a TypeError here surfaces only after GPU commitment. Extend the gate. |
+| **F9/NEW-C** resume state | `ExportableState` import `:113`; `state/from_state/load_state_dict` `:1052-1067`; resume is opt-in `:1234-1236,1725-1734`. Gate: does `ExportableState` exist and is it actually persisted/restored by Trainer in the pinned version? Import failure would be loud; silent non-persistence would not — test a 2-step resume. |
+| **F15** multi-rank load | Env handoff `:1372-1379`; `FSDP_SYNC_MODULE_STATES` removed with rationale `:1380-1382`; rank0-full/meta-others `:1550-1553`; broadcast + PLE re-hook `:1619-1627`; single-card dict device_map from weight names `:1387-1396`, `:385-406`. Gate: `fsdp2_load_full_state_dict` signature; PLE device after broadcast. |
+| **F3** frozen suite evaluated | Scaffold present (`:1134-1178`) and wired `:1717-1719`, but `_gsm8k_accuracy` returns `None` (`:1157-1160`) and every cheap component is TODO (`:1173-1174`). This is the declared live harness — fine — but then the code currently **evaluates nothing** at saves. |
+| **F22/N16** backend/kernel | fla backend attribute `:893-894` declared live; sm_70 smoke is the runtime decider. |
+| **N10** re-baseline | Recorded as a task (`lora_train_27b_v100.py:25`, plan roundtable section). Live work, not code. |
+
+### STILL-CORRECT / PARTIAL — defect survives, with citations
+
+| Item | Evidence |
+|---|---|
+| **N8** replay-is-security | The manifest itself labels the old mixture "8k **SECURITY** replay … SUPERSEDED by weighted sampler + **Wikipedia** replay" (`eval/manifest.json:341,437`). Yet the trainer still instructs `--replay-corpus` = "Original combined_corpus.jsonl. REQUIRED when fraction>0" (`qlora_train_qwen4.py:1240-1241`) and the runtime error repeats it (`:1452-1456`); the entry's JOB-SIDE REQUIREMENTS still mandate combined_corpus.jsonl in the channel (`sagemaker_entry_qwen4.py:32-35,140-142`). Only `v3_subset.py:5,11` switched to Wikipedia. The primary launch path still mixes security data as "general replay." |
+| **N9** subset curriculum | `scripts/v3_subset.py:58` reservoir-samples **uniformly** — no shelf weights — while the superseding mixture is defined as *weighted-sampler* (`manifest.json:341`) and the trainer weights via `weighted_sample` (`:603-623`). Worse, the commit message sells the subset's hash as "canonical … for audit binding": `v3_subset.py:94-99` hashes **40k train + 8k replay = 48k texts**, while the trainer hashes **32k weighted main + 8k replay = 40k texts from the full corpus** (`:1496`). The two bindings are structurally incompatible; that hash can never serve as audit_v2. |
+| **NEW-D** dead flags | `--fsdp-layer-cls`: defined `:1275`, read **nowhere** (repo grep: single occurrence), yet passed by the entry (`sagemaker_entry_qwen4.py:170-171`) — a silent no-op "override." Also `--hourly-rate` in the 27B trainer: parsed (`lora_train_27b_v100.py:95`), never used — TIME_STEP prints bare hours (`:179-180`). |
+| **N3** ZeRO-3 docs | `docs/QWEN4-35B-TRAINING-PLAN.md:29` still offers "pluto 3×V100-32GB fp16+ZeRO-3" for the 35B base. No ZeRO-3 path exists in any file, and the *fp16* multi-rank path that docstring elsewhere advertises (`sagemaker_entry_qwen4.py:53-54`) is broken by construction — see NEW defect 4. |
+| **F2** general guard | Fixed *in the trainer* (`:1202-1204,1520-1527`, loud fallback warning `:1526-1527`) but **unreachable from the primary entry** — see NEW defect 3. On the documented launch path the round-1 defect (security val masquerading as the general guard) is still what executes. |
+| **F13** long-context | Resolved by *withdrawal*, not fix — no 8–32k claims remain in the trainer (seq caps 1024/2048, `:1323-1326`), docs record the drop (`docs:397-398`). Acceptable resolution; stage-2 cap enforcement doesn't exist yet (stage-2 prep is future work — the docs admit it). |
+| **F19** short items | Implemented as `too_short` drop with `_words` logged (`:679-681`). The plan's alternative ("items <13 words dropped **or token-gram scored**", docs D10-iv) is not implemented — doc-vs-code drift. |
+
+### WRONG-original (premise refuted, in part, by the team's own committed audit)
+
+D10-(i)'s framing of "public OOD" as clean generalization evidence is **refuted by `eval/manifest.json:198-306`**: secqa_v2 100/100 hard-dropped, cybermetric 191/500, mmlu_security_studies 111/245, mmlu_computer_security 50/100, math_subset 72/500. The manifest honestly demotes these to MEMORIZATION_CONFOUNDED (`:300-306`) — correct — but the trainer's F2 fallback and the plan text still speak of "public OOD" as a block. Only GSM8K (1319/1319 clean, `:203-207`) survives as clean public OOD. The claim hierarchy (`:292-306`) is the honest artifact; the rest of the tree still carries the pre-audit framing.
+
+---
+
+## 2. NEW DEFECTS (8, ranked by severity)
+
+**ND-1 — The frozen suite is not frozen.** `eval/manifest.json:20-24` pins `time_holdout_pre.jsonl` = `e35eb58f…`; the **committed** file hashes `b39ccebc…` and the **working tree** `af6a5483…` (three distinct values — I computed all three). `time_holdout_post.jsonl` hashes `71d37b50…` against pin `7d92cd35…` *in the committed tree*. Only `novel_reasoning.jsonl` matches its pin (`bdf108b4…`, manifest `:11`). So the freeze discipline fails on exactly the two components whose immutability carries the "genuinely unseen" claim, and the working tree is mid-edit (uncommitted CWE-enrichment, 94 lines). Either the sha gate aborts at launch (gate working) or the manifest is decoration. Additionally the *content* is defective: I counted **20 rejected-CVE records** in `time_holdout_pre.jsonl` and 1 in `time_holdout_post.jsonl` ("Rejected reason: duplicate…" — no vulnerability content, unscorable), and **44 + 3 garbage `expected.product` ground-truth values** (`"versions"`, `"version"`, "Bower decompress-zip through version", "the EWS FindItem handler of Zimbra…") — artifacts of `parse_cve_expected`'s regex matching "fixed **in versions** 1.107.5" (`eval/scoring.py:54-60`). Exact-match recall against the literal string "version" as *product* is not a metric; it is noise wearing a lab coat.
+
+**ND-2 — The cutoff gate is dead code on the actual data.** `load_frozen_eval` gates items whose `suite` tag is in `("time_holdout", "time-holdout", "temporal")` (`qlora_train_qwen4.py:783-790`). The committed files are tagged `time_holdout_pre`/`time_holdout_post` (Grep: 200/200 in the post file). Neither matches; the D10-iii "ENFORCED on load" claim (`:170`) never fires on any committed item. This predates the batch (identical code in `reviews/brief-closure.md:656-690`) but it survived the round unflagged.
+
+**ND-3 — The entry script cannot reach F2/F3.** Grep of `sagemaker_entry_qwen4.py` for `general_val_corpus|gsm8k_val|frozen_suite_dir|val_corpus|shelf_weights` returns **nothing** (only the `fsdp_layer_cls` docstring/passthrough lines hit). The primary SageMaker path therefore always takes the fallback at `:1524-1527` (security val as "general") and never attaches `FrozenSuiteEvalCallback` (`:1717-1719` requires the flags). Fixes that cannot be invoked from the only documented launch path are, launch-path-wise, not fixes.
+
+**ND-4 — fp16 multi-rank FSDP is broken by a hardcoded policy.** `fsdp2_wrap` hardcodes `MixedPrecisionPolicy(param_dtype=torch.bfloat16, …)` (`:469`) regardless of `args.dtype`. The entry docstring still advertises `torchrun --nproc_per_node=3 qlora_train_qwen4.py --dtype fp16` on V100s (`sagemaker_entry_qwen4.py:53-54`). On sm_70 (no bf16) this aborts or mis-computes at the first forward. Derive `param_dtype` from the dtype flag or delete the advertised path.
+
+**ND-5 — Delivery races survive on the lora path.** The full_ft weights delivery got the collectives (`:1763-1769`), but the final **checkpoint-cleanup rmtree loop runs on every rank** (`:1746-1748`) and the `best_checkpoint` **copytree runs on every rank** where the path exists (`:1774-1777`, no rank guard). Concurrent `copytree` of the same tree into `final_dir/best_checkpoint` is how you get a silently corrupt tarball scored by no one. N13 is half-fixed.
+
+**ND-6 — The 27B trainer has zero D10 wiring.** `lora_train_27b_v100.py:128-136` raw-selects the corpus: no MERGE gate, no holdout filter, no pre-cutoff exclusion, no decontamination, no frozen suite. If this arm's results are ever cited next to the 35B run's generalization claims, it trains on satellite/2600 and the pre-cutoff window with nothing noticing. It also has no `--setup-only` gate, and `--hourly-rate` is dead (NEW-D).
+
+**ND-7 — `--fsdp-layer-cls` is a dead flag** (defined `:1275`, never read; passed by the entry `sagemaker_entry_qwen4.py:170-171`). An operator "overriding the wrap class" changes nothing and is told nothing. Wire it into the `EXPECTED_WRAP_CLS` print/abort or delete it from both files.
+
+**ND-8 — The RAM preflight does not model the F17 load peak.** F17's fix forces fp32 load for full_ft (`:1305-1306`); rank0 therefore materializes ~227 GB during `from_pretrained` (113.7 GB bf16 → fp32), while `RAM_PREFLIGHT_GIB = 76.3` (`:146`) only models the PLE-concat peak and is checked at `:1347`. On a host with, say, 200 GB free the gate passes and the load OOMs. The preflight constant must be path-dependent.
+
+---
+
+## 3. LAUNCH BLOCKERS (ranked)
+
+1. **ND-1** — re-manifest both time-holdout files (and justify the mutation in the manifest, per the batch's own immutability caveat) or the "frozen before training" claim is void. Cheap to fix, fatal to credibility.
+2. **audit_v2 binding + N8** — no audited selection hash exists for the *actual* pipeline (`manifest.json:449` says PENDING), and the default replay instruction is still the security corpus. The selection gate will (correctly) refuse to bind; until the Wikipedia replay is wired into the entry/trainer defaults and audit_v2 is computed on the real selection, there is nothing to bind.
+3. **Fused-head false-abort risk on multi-rank full_ft** — the static checks (`:837-840`) were derived for the single-card peft path; whether trl patches the FSDP2-wrapped root's forward is an explicitly unresolved handoff (`:1533-1537`). Self-surfacing at construction (good), but it blocks the primary run until confirmed. The setup gate exercises it — that is the right place.
+4. **ND-3 + ND-4** — entry wiring and the fp16 path: the advertised compute paths must at least be reachable and coherent.
+5. **Gate-time signature sweep** — one `--setup-only` run settles: `ExportableState` import, `fsdp2_load_full_state_dict` signature, `get_model_state_dict` options, WSD kwargs contract (after the gate is extended to build the scheduler — see F8 note), fused-head statics, PLE device after broadcast.
+
+## 4. INHERENTLY GATE-TIME vs CODE-FIXABLE NOW
+
+**Gate-time/live-verify (not code defects):** torch FSDP2 `fully_shard(ignored_params=…)` semantics; `fsdp2_load_full_state_dict` signature; `get_model_state_dict`/`StateDictOptions` fields; `ExportableState` existence + callback-state persistence; transformers `warmup_stable_decay` kwargs; TRL dict-eval fan-out and whether injected `eval_general_512_ppl` reaches `determine_best_metric`; trl fused-head activation under FSDP2; fla 0.6.0 backend attribute on sm_70; NVD build-date cutoff inference; N10 re-baseline; F3 generation/judge harness; audit_v2 decontam/paraphrase re-run.
+
+**Code-fixable now (before the gate):** ND-1 through ND-8, N8 trainer/entry replay default, N9 subset weights + hash contract, F19 token-gram scoring (or fix the doc), F5 stale TODO, F14's window label (the reset comment says "this eval window" while the hooks also accumulate training forwards since last reset — `:993-1008`), the `filter_pre_cutoff_ids` column-presence early return (`:578-579`) that silently skips the filter for a source-less corpus (inconsistent with `filter_holdout`'s hard abort at `:551-552`), and the `weighted_sample` silent weight-1.0 fallback for unknown sources (`:612`).
+
+## 5. CITATION AUDIT
+
+Claims I could **not** verify and refuse to endorse: every library-API assertion (see gate-time list); "satellite→source=satellite / digest2600→2600" alias verification (`:152-155` — asserted, corpus not in repo); the 1.326B trainable constant (`:916-918` — asserted from an external dim audit); the 76.3 GiB concat peak and the bnb/transformers/peft issue numbers (external, unverifiable here). Claims verified *in-repo*: every line cited above, plus the sha arithmetic and Grep counts.
+
+**Mandatory revisions before this tree can be called "all code-fixable items fixed":** (1) re-hash and re-commit the frozen suite with a mutation justification in `eval/manifest.json`; (2) purge rejected-CVE records and the auto-extracted garbage `expected` fields from both time-holdout files (fix `parse_cve_expected`, don't hand-patch); (3) wire `general_val_corpus`/`gsm8k_val`/`frozen_suite_dir` (and a non-security replay default) into the entry, or state plainly that the entry cannot run the audited recipe; (4) derive the FSDP mp policy from `--dtype`; (5) rank-guard the delivery; (6) either wire or delete `--fsdp-layer-cls`; (7) make the preflight constant path-dependent; (8) decide whether `v3_subset.py` is the canonical selection pipeline — if yes, add the shelf weights and align its hash definition; if no, stop advertising its hash as "canonical."
+
+The fix batch deserves credit: F1/F4/F10/F11/F16/F18/F21/N16/NEW-A/NEW-B/NEW-E are closed with before/after evidence, and the self-aborting gate design is genuinely good. But a batch whose marquee artifact contradicts its own sha manifest has not earned the word "closure." Resubmit with the revisions above.

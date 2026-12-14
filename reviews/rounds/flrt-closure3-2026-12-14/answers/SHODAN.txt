@@ -1,0 +1,47 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=473
+
+Lane: `deepseek-v4.1-flash` via Alibaba Model Studio Token Plan, Codex CLI (read-only).
+Note: OMI MCP calls were cancelled by the harness; this review is from the repo snapshot only.
+
+**Verdict**
+NOT CLEAN. Two save-path regressions block launch, and the committed 27B path will crash at its first checkpoint save. The `--time-step`/`--setup-only` gates return before `trainer.train()` (code/qlora_train_qwen4.py:1863, code/lora_train_27b_v100.py:289), so they cannot catch either blocker.
+
+**Claimed Fixes**
+- FIXED — fp32 trainable-only upcast: only matched modules are unfrozen/upcast; frozen base stays bf16 (code/qlora_train_qwen4.py:294).
+- FIXED — rank0-only load: non-rank0 `from_config` under `init_empty_weights` (code/qlora_train_qwen4.py:1569).
+- FIXED — uniform val carve: shuffle then head, weighted sample on remainder (code/qlora_train_qwen4.py:1649).
+- FIXED — ZeRO-3 purge: no deepspeed/zero config remains; only a docstring mention (code/qlora_train_qwen4.py:862).
+- FIXED — router single-attach: Experts only, once (code/qlora_train_qwen4.py:1058).
+- FIXED — entry `--resume` forwarding (code/sagemaker_entry_qwen4.py:160).
+- FIXED — manifest null handling: `field_recall` returns None and is skipped (eval/manifest.json:457, eval/eval_runtime.py:92).
+- FIXED — DeltaW soup, and soup runs before cleanup (code/qlora_train_qwen4.py:353, code/qlora_train_qwen4.py:2003).
+- PARTIAL — 27B D10 gates exist (code/lora_train_27b_v100.py:224, :229, :233, :248), but see D1/D4 below.
+- PARTIAL — prune non-empty guard exists and now false-fires (D2).
+- PARTIAL — decontaminated frozen-suite scoring exists (code/qlora_train_qwen4.py:1235), but see D7.
+- PARTIAL — cooldown continuation exists (code/qlora_train_qwen4.py:1963), but see D6.
+- PARTIAL — trainer flags wired; SageMaker entry still drops `wsd_steps`/`wsd_decay_steps` (code/sagemaker_entry_qwen4.py:153 area).
+
+**New Defects**
+- D1 (blocker, new regression): 27B general-guard key is stale. `KEY = "eval_general_512_loss"` (code/lora_train_27b_v100.py:68), but the eval dataset key is `val_general_512` (code/lora_train_27b_v100.py:257), so the actual metric is `eval_val_general_512_loss` as the 35B side uses (code/qlora_train_qwen4.py:1112). The guard never fires and `eval_general_512_ppl` is never injected; `metric_for_best_model="eval_general_512_ppl"` (code/lora_train_27b_v100.py:276) then raises KeyError at the first `_save_checkpoint` (step 50). The staged file was self-consistent (`eval_ds = {"val": ..., "general_512": ...}`, `NEON-UPDATED-FILES/code/lora_train_27b_v100.py:266`); the committed rename introduced this.
+- D2 (blocker, new regression): full-FT prune filter no longer strips the AC wrapper prefix. `TrainableOnlySave` filters with anchored `LORA_TARGETS` (code/qlora_train_qwen4.py:1008, registration :1940), while the same file documents that state-dict FQNs carry `._checkpoint_wrapped_module.` (code/qlora_train_qwen4.py:505). Every key fails the regex, `keep` is empty, and the F5 guard aborts at the first save (code/qlora_train_qwen4.py:1011). The staged fix stripped that prefix (`NEON-UPDATED-FILES/code/qlora_train_qwen4.py:955-959`); it was dropped. The final delivery path has the same problem: `trainable_state_dict` saves `named_parameters()` names verbatim (code/qlora_train_qwen4.py:343), and the full-FT delivery uses it (code/qlora_train_qwen4.py:2014), so `trainable_weights.pt` is not mergeable by clean base names. Caveat for the fix: stripping names for the saved file will break `_load_from_checkpoint`, which uses `set_model_state_dict(..., strict=False)` (code/qlora_train_qwen4.py:1192); normalize per consumer, not in place.
+- D3: 27B replay is silently skipped by default. `replay_fraction` defaults to 0.2 but `replay_corpus` defaults to None; the `else` branch runs with no error (code/lora_train_27b_v100.py:240-244). Unlike the 35B trainer, which hard-aborts (code/qlora_train_qwen4.py:1631), the 27B run proceeds at 0% replay, losing the D1 forgetting guard. Replay is also never passed through `filter_holdout`/`filter_pre_cutoff_ids`.
+- D4: 27B `--gsm8k-val` and `--frozen-suite-dir` are dead flags. They are declared (code/lora_train_27b_v100.py:164-165) but only two callbacks are added (code/lora_train_27b_v100.py:285-286); `FrozenSuiteEvalCallback` is never attached. So the 27B smoke has no frozen-suite or GSM8K scoring despite the D10 claim.
+- D5: `scripts/v3-prep.sh` FP16 smoke targets the wrong model. It loads `Qwen3_5ForConditionalGeneration` (scripts/v3-prep.sh:54, :62) and targets `.*language_model\.layers...` (scripts/v3-prep.sh:67), while the committed trainer and manifest say the base is text-only `Qwen3_5ForCausalLM` / `model.layers.N` (eval/manifest.json:501, :505). On the text-only base that regex matches zero modules and PEFT fails, so the mandatory prep gate either false-fails or tests the wrong class.
+- D6: cooldown does not anneal from peak. It sets `wsd_steps = num_decay` and `max_steps = peak + num_decay` (code/qlora_train_qwen4.py:1975-1981), but resumes from `best` (an earlier step). WSD progress is `global_step / num_decay`, so at resume it is already ≥1 and clamps to `min_lr`; the intended gradual 12% decay is not realized.
+- D7: frozen-suite dir loader is non-recursive. It reads only top-level `*.jsonl` (code/qlora_train_qwen4.py:1221-1224), while manifest components live under `public_ood/` (eval/manifest.json components), so public OOD and `gsm8k_test` are never loaded or scored; the sha check also looks for basenames at top level and silently skips (code/qlora_train_qwen4.py:1248). Additionally, `_decontam_suite` reads `self.trainer.train_dataset["text"]` outside the try/except (code/qlora_train_qwen4.py:1255); on the SFT-preprocessed/packed dataset that column is typically removed, so save can raise uncaught.
+- D8: pre-cutoff exclusion is opt-in. `--pre-cutoff-ids` defaults to None (code/qlora_train_qwen4.py:1412) and filtering only runs if supplied (code/qlora_train_qwen4.py:1622). A run that omits it trains on the 2026-09-01..11-19 window and silently invalidates `time_holdout_pre` (200 items). The supplied-but-missing hard abort is fixed (:1624), but the default leak remains.
+
+**Launch Blockers, Ranked**
+- D1 — pluto 27B smoke crashes at first save; this is the immediate compute pick.
+- D2 — full-FT 35B Run A (multi-rank default) crashes at first save; delivery keys unmergeable.
+- D5 — prep gate is inconsistent with the text-only base; mandatory smoke cannot pass as written.
+- `audit_v2` still PENDING (eval/manifest.json:455), so `selection_hash == audit_v2` is unsatisfiable.
+- D8 — `time_holdout_pre` is only valid if `--pre-cutoff-ids` is actually supplied.
+- D6/D7 — cooldown and frozen-suite eval are quality/correctness defects, not crashes.
+- D3/D4 — 27B science validity: no replay and no frozen-suite eval unless fixed.
+- N10 Heretic re-baseline and the paired NoRA-vs-vanilla pilot remain gate-time work.
+
+**Code vs Gate-Time**
+Code defects: D1-D8. Declared gate-time live-verify (not counted as code defects): `fsdp2_load_full_state_dict` signature/PLE device (code/qlora_train_qwen4.py:1811), fla backend attribute, ExportableState two-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline. Note the manifest claims sm70 and FP16 smoke CLOSED (eval/manifest.json:495-501), but D5 shows the committed prep script does not match the recorded smoke.
+
+Bottom line: the batch fixed most trainer-side wiring, but the two save paths that matter — 27B first checkpoint and 35B full-FT prune/delivery — are both broken, and the gates that would catch them run before training. Round 3 does not close clean.

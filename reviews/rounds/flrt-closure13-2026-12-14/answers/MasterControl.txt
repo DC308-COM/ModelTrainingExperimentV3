@@ -1,0 +1,22 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=501
+
+I worked alone; no other agent's output was read. Read-only verification against the committed tree `@d0596ac`.
+
+## 1. Claimed fixes — FIXED (category clean)
+fp32-trainable-only upcast `code/qlora_train_qwen4.py:317-328`; rank0-only load `code/qlora_train_qwen4.py:1953-1971,2184-2205,2280`; uniform val carve `code/qlora_train_qwen4.py:2069-2072`, `code/lora_train_27b_v100.py:312-316`; D10 gates in 27B `code/lora_train_27b_v100.py:237-242,293,303-310,345-351`; prune non-empty guard `code/qlora_train_qwen4.py:1085-1087`; dead flags wired `code/sagemaker_entry_qwen4.py:135-209` (incl `--resume` `:170`, `--time-warmup/--time-reps` `:205-209`); pre-cutoff hard abort `code/qlora_train_qwen4.py:2042-2048`, `code/lora_train_27b_v100.py:307-310`, `scripts/v3_subset.py:27-30`; ZeRO-3 purge — no DeepSpeed/ZeRO-3 config in `code/qlora_train_qwen4.py:1922-1932` / `code/sagemaker_entry_qwen4.py:102-115`; router single-attach `code/qlora_train_qwen4.py:1242-1248`; decontaminated frozen-suite scoring `code/qlora_train_qwen4.py:1541-1612` (all 11 manifest shas match on disk); manifest regen + null handling `eval/manifest.json:472,486`, `eval/eval_runtime.py:101-110,190-204`; cooldown `code/qlora_train_qwen4.py:2485-2534`, `code/lora_train_27b_v100.py:471-509`; DeltaW soups `code/qlora_train_qwen4.py:428-450`. C1 `code/qlora_train_qwen4.py:2379-2386` / `code/lora_train_27b_v100.py:434-441`, C2 `code/qlora_train_qwen4.py:2252` / `code/lora_train_27b_v100.py:396`, C3 `code/qlora_train_qwen4.py:390` verified.
+
+## 2. NEW / surviving defects (severe first)
+1. **BLOCKER (C7/ops)**: `scripts/pluto-pilot.sh:50-52` pins `--seq-len 1024`, no `--lora-r` → defaults r64 (`code/lora_train_27b_v100.py:188,192`), but `eval/manifest.json:742-750` mandates r32/seq768 and records r64/seq1024 OOM (29.44GiB). Full smoke from the prepared script OOMs. Evidence contradicts itself: `eval/manifest.json:723-740` PASS at r64/seq1024.
+2. **C4 silent delivery corruption**: `scripts/merge_lora_27b.py:30-40,53-56` checks only `missing`, never `merged==0`; `code/qlora_train_qwen4.py:440-450` yields `{}` without lora_A → `scripts/merge_lora_27b.py:58-60` saves an unmerged base as "MERGE_LORA_27B_DONE".
+3. **C5 volume undercount**: `code/sagemaker_entry_qwen4.py:211-218` budgets 24GB/ckpt; ckpt actually writes 3 pruned copies (`code/qlora_train_qwen4.py:1088-1093`) + optimizer.bin/masters.pt/inner_state.pt (`1100-1104,1398-1401,1157-1158`) → ENOSPC at paid rotation.
+4. **Rank0-load budget**: `SENDER_PICKLE_GIB` defined `code/qlora_train_qwen4.py:153`, unused in `need0` `:248`, while `:2288-2290` pickles ~38GiB on rank0 → preflight passes, OOM at PLE broadcast.
+5. **C6 too late**: re-attach AFTER cooldown `trainer.train()` (`code/qlora_train_qwen4.py:2510-2518`, `code/lora_train_27b_v100.py:488-496`); `state()` restores trainer=None (`code/qlora_train_qwen4.py:1308-1319`, `code/lora_train_27b_v100.py:91-101`) → cooldown guard logging/router CV skipped (`code/qlora_train_qwen4.py:1335-1353`, `code/lora_train_27b_v100.py:113-114`).
+6. **C7 residues (nits)**: `eval/manifest.json:468` gate_list 76.3GiB vs `:248` 233GiB@W4; `eval/manifest.json:492` "closure round 3"; stale metric doc `code/qlora_train_qwen4.py:1272`.
+
+## 3. Launch blockers ranked
+(1) `#1` config drift blocks 27B full smoke; (2) `#3/#4` on the paid 35B path (quota still PENDING `docs/QWEN4-35B-TRAINING-PLAN.md:18-26`); (3) `#2` post-training delivery. **Round 13 does NOT close CLEAN** (`#1` blocks launch).
+
+## 4. Code defects vs declared gate-time live-verify
+Code defects = `#1-#6`. Live-verify (not code defects): FSDP2 signatures `code/qlora_train_qwen4.py:2275-2280`, gloo subgroup `:2284-2285`; fla backend `code/qlora_train_qwen4.py:1020-1040` (only import/module checked; `:1025-1026` TODO); ExportableState 2-step resume `code/qlora_train_qwen4.py:1306-1319,2244`. Already CLOSED: NF4 sm70 `eval/manifest.json:510-513`, fp16 overflow `:518-519`, Heretic re-baseline `:711-721`.
+
+**Posting failed**: three `buzz` invocations (`buzz --help`, `buzz messages send --help`, `buzz messages send flrt-closure-13 ...`) were each blocked with "This command requires approval"; no channel message was sent.

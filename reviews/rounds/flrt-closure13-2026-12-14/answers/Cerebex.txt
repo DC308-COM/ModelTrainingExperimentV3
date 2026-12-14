@@ -1,0 +1,84 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=993
+
+# FLRT Round 13 — Closure Audit of Batch 15 (committed tree @d0596ac)
+
+**Overall Grade: B− (Substantially Conforming, Fatally Sloppy at the Edges).** The team's headline claim — "ALL code-fixable items fixed" — is *mostly* true, and for once the code mostly matches the rhetoric. But "mostly" is not a grade I give out with pride: the batch's own *new* eval plumbing contains an unbounded-batch defect that will kill any suite-enabled run at its first save point, the checkpoint-volume arithmetic is off by ~75%, and the fp32-master resume path can silently corrupt masters on uneven shards. The round does **not** close unconditionally clean. It closes clean *only* for the pluto 27B smoke with the suite flags omitted.
+
+---
+
+## 1. Claimed-fix verification (all 14)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:327` — upcast confined to trainable module params inside `apply_full_ft_mask` (`:300`); frozen base untouched |
+| rank0-only load + A1 parity | **FIXED** | `qlora_train_qwen4.py:2202` (`model.to(meta)` rank0), non-rank0 `from_config` meta-init with matching attn/dtype |
+| uniform val carve | **FIXED** | shuffle-then-head carve before weighted train sampling, both trainers + `scripts/v3_subset.py` |
+| D10 gates in 27B trainer | **FIXED** | `lora_train_27b_v100.py` imports shared module (`qwen4_shared`), calls `assert_merge_complete` / `filter_holdout` / `filter_pre_cutoff_ids` / `assert_selection_hash` |
+| prune non-empty guard (F5) | **FIXED** | `qlora_train_qwen4.py:1086` — raises *before* save/delete; keep_names `:1100` correctly re-includes the A4 standard names |
+| dead flags wired (NEON d) | **FIXED** | `sagemaker_entry_qwen4.py:164-170` (eval/val/resume forwarding), `:205-207` (C7 time-warmup/reps) |
+| pre-cutoff hard abort (NEW-3) | **FIXED** | `qlora_train_qwen4.py:2045`; mirrored in `v3_subset.py` (R8) |
+| ZeRO-3 purge | **FIXED (by absence)** | grep over all three code files: no ZeRO/DeepSpeed config remains (only a prose mention at `qlora_train_qwen4.py:936`) |
+| router single-attach (NEW-6) | **FIXED** | `qlora_train_qwen4.py:2431` attaches to `Qwen4MoeTextExperts` only; TopKRouter not hooked |
+| decontaminated frozen-suite scoring | **FIXED mechanically, see NEW-1** | `_decontam_suite` at `qlora_train_qwen4.py:1585` scores kept+flagged-quarantine, sha-verifies recursively, manifest-absent fails closed |
+| entry forwarding incl `--resume` | **FIXED** | `sagemaker_entry_qwen4.py:170` |
+| manifest regen + null handling | **FIXED** | `eval/manifest.json` carries `audit_v2` (n_train 39992) + `null_expected_counts`/`scoring_null_handling`; `score_exact_components` excludes `None` recalls |
+| cooldown continuation | **FIXED** | both trainers; scheduler rebuild with `last_epoch=0`, soup-before-cleanup ordering (`qlora_train_qwen4.py:2553`) |
+| DeltaW soups | **FIXED** | `soup_delta_w` at `:394` — `(alpha/r)*B@A` per R7, prefix stripping S4/W7, full_ft linear branch wired |
+| 27B sm70 hard-stop (batch 14) | **FIXED** | `lora_train_27b_v100.py:144` non-paged `bnb.optim.AdamW8bit` |
+| gate-gap optimizer.step ×2 (batch 14) | **FIXED** | `lora_train_27b_v100.py:425` + `qlora_train_qwen4.py:2351` — `current_gradient_accumulation_steps` set at the gate |
+
+No claimed fix is STILL-CORRECT. That is the first batch in this series of which I can say so without grinding my teeth. Do not celebrate; see §2.
+
+---
+
+## 2. NEW defects introduced by this batch (8, evidenced)
+
+1. **Unbounded generation batch in the frozen-suite runtime — run-fatal when enabled.** `eval/eval_runtime.py:123` tokenizes the *entire component* (up to 1319 GSM8K, 928 MATH, 500 items) into one padded generate call (`:188` passes the whole list). KV-cache arithmetic: 512 seqs × ~2048 ctx through a 27B fp16 model is tens of GB — guaranteed CUDA OOM on a 32 GB V100 and unaffordable even on L40S. `FrozenSuiteEvalCallback.on_save` (`qlora_train_qwen4.py:1621-1637`) feeds full components in, and Y2 fail-closed then *raises* — so any run with `--gsm8k-val`/`--frozen-suite-dir` dies at the first save point (~step 100). "Cheap exact-match components" is a claim with no arithmetic behind it. Smoke is unaffected only because the flags default to `None`.
+
+2. **Checkpoint volume math is wrong by ~18 GiB/ckpt.** `sagemaker_entry_qwen4.py:214` prices a full_ft checkpoint at 24 GB. Actual per-ckpt contents: `trainable_only.safetensors` (fp32, ~5.3) + `pytorch_model_fsdp.bin` (~5.3) + `model.safetensors` (~5.3, A4 duplicate) + `masters.pt` (5.3) + `inner_state.pt` (10.6) + `optimizer.bin` (~10.6) ≈ **42 GB**. At limit 6 the true need is ~272 GB; the printed figure (`:216-218`) says 164. Late-run disk exhaustion on a paid job is precisely the failure class C5 was supposed to close.
+
+3. **`restore_masters` uneven-shard corruption — silent.** `qlora_train_qwen4.py:1182` (and `:1203` for inner momentum) reconstructs rank offsets as `rank * n` where `n = local.shape[0]`. FSDP2 shards each parameter independently; any trainable param whose numel isn't divisible by world size yields a smaller last-rank shard, so the last rank slices from the wrong offset — shape matches, data doesn't. No error, corrupted masters/momentum on resume of the full_ft multi-rank path. FSDP2's own reshard API was available and not used.
+
+4. **Frozen-suite eval runs on all ranks under FSDP2.** `TrainerCallback.on_save` fires per rank; `score_exact_components` therefore executes the full suite generation four times, each passing through FSDP2 collectives. Same data keeps the collectives aligned (no deadlock), but it is 4× the eval cost of a run whose own `TIME_STEP_DONE` banner admits it already excluded eval overhead from pricing.
+
+5. **27B `val_gsm8k` raw schema into TRL eval.** `lora_train_27b_v100.py:372` injects the gsm8k JSONL directly into `eval_dataset`. The 35B path normalizes `question→text` (V7); the 27B path does not. `dataset_text_field="text"` preprocessing will crash at train start when the file lacks a `text` column. Fail-closed, but a crash the 35B side already fixed — re-introducing a fixed bug class in a sibling file is a special kind of carelessness.
+
+6. **Judged novel-reasoning is unobtainable in the cloud.** `qlora_train_qwen4.py:1676` fetches the judge key via `pass show tencent/api-key`; `eval_runtime.judge_novel` falls back to `TENCENT_API_KEY` (`eval_runtime.py:215-217`), which the SageMaker entry never sets. In a job container both are absent → caught as non-fatal → the PRIMARY generalization component silently scores nothing on every paid run while the manifest advertises it. The catch-all makes this *worse*, not better: it launders the absence.
+
+7. **`SHELF_WEIGHTS_D1` silently no-ops on unknown source tags.** `qlora_train_qwen4.py:742` uses `weights.get(s, 1.0)`. A typo'd or renamed shelf tag degrades the curriculum to uniform sampling with zero diagnostic — the exact "silent failure" class the holdout filter aborts on (`filter_holdout` zero-match abort). The selection-hash gate then dutifully *binds the wrong curriculum*, converting an error into an audit artifact.
+
+8. **`SENDER_PICKLE_GIB` is documented but never used in arithmetic.** `qlora_train_qwen4.py:153` declares a 40 GiB rank0-side pickle buffer; the rank0 preflight at `:248` computes `113 + (W−1)·40` without it. The (W−1) receiver term happens to over-cover the rank0 transient, so no overflow is predicted — but a memory-safety constant that exists only to be read is documentation cosplay, not engineering.
+
+Nits (not defects): exact-equality assert against `FULL_FT_TRAINABLE_EXPECTED` (`:352`) is brittle-but-fail-closed; `set -euo pipefail` in `v3-prep.sh` makes the `smoke_rc`/`nf4_rc` handlers dead code (the abort happens before they're reached — same outcome, dead ceremony); the entry docstring still says `lora_target_parameters` is "auto: ON world>1" (`sagemaker_entry_qwen4.py:49-50`) contradicting Run-A default OFF (`qlora_train_qwen4.py:1893`); `phase.json` written unguarded from all ranks.
+
+---
+
+## 3. Remaining launch blockers, ranked
+
+1. **NEW-1 (unbounded eval batch)** — blocks every suite-enabled run; the D10 eval architecture is the round's central scientific claim, so this blocks the *point* of the 35B run, though not the pluto smoke.
+2. **NEW-2 (volume math)** — blocks any SageMaker full_ft run past ~ckpt 3; late failure = paid loss, the category the launch rules most despise.
+3. **NEW-3 (masters reshard)** — blocks full_ft multi-rank *resume* (incl. cooldown-from-best when best is a multi-rank full_ft ckpt); silent corruption = science invalidation.
+4. **NEW-6 (judge unreachable in cloud)** — blocks the primary generalization claim in production; non-fatal so it slips through gates, which is why it ranks here and not lower.
+5. NEW-4 (4× eval cost) — budget distortion; NEW-5 (27B gsm8k schema), NEW-7 (silent weights), NEW-8 (unused constant) — hygiene.
+
+---
+
+## 4. Code defects vs declared gate-time live-verify items
+
+**Code defects (this audit, §2):** the eight above. Fixed in code, verifiable by reading.
+
+**Correctly classified gate-time live-verify (do not re-litigate here):** `fsdp2_load_full_state_dict` signature + PLE device post-broadcast (`:2276-2280`), fla backend attribute, ExportableState 2-step resume contract (W4 `state()`/`from_state` — and note `CadenceCallback` defines `state`/`from_state` + `load_state_dict` but no `state_dict`, while `GeneralGuardCallback` defines both pairs; only live-verify can adjudicate which contract 5.27.1 honors), NF4 sm70 and fp16 overflow (both *closed with evidence* per manifest `sm70_kernel_finding`/`fp16_overflow_smoke`), Heretic N10 re-baseline (recorded: val 8.2358 / general 6.5797 / gsm8k 0.0).
+
+**One addition to the live-verify list the team did NOT declare:** the fused-head gate's static assumptions (B1-B7) were codex-verified for the **peft/LoRA** path. Run A is `full_ft` — no PeftModel, so `get_base_model()` is bypassed and whether trl patches `_fused_forward` on a plain model is unverified. If it doesn't, `fused_head_gate` aborts everything at the gate (fail-closed, so it's a gate-time item — but an *undeclared* one; the team's live-verify list is incomplete, which for this team is practically a tradition).
+
+---
+
+## 5. Citation audit
+
+Uncited-or-unverifiable claims still standing in the corpus: `parse_cve_expected()` is praised in `eval/scoring.py`'s header ("2. Tightened parse_cve_expected() regexes") yet defined nowhere in any provided file — the docstring cites a function that isn't there. `requirements-qwen4.txt:29` does pin `triton==3.5.0` as claimed. The committed sentinels exist (`eval/MERGE_QWEN4_DONE`, `pre_cutoff_window_ids.json`, `general_val.jsonl` all present in the snapshot), which retires the U2/V10 container-path concern. The `$197.60` credits figure and the N10 baseline remain single-source (coordinator transcript) — acceptable, but they are *transcript* evidence, not measurement I can reproduce from this tree.
+
+## 6. Mandatory revisions & verdict
+
+Before the 35B paid run or any suite-enabled run: (1) chunk `batch_generate` (max_seqs/batch, padded-length bucketing) and re-price eval overhead; (2) recompute `_pruned_gb` from the actual artifact list — the code enumerates those files itself, so the entry point has no excuse; (3) replace the `rank*n` reshard with FSDP2's distributed-shard-aware copy; (4) either ship `TENCENT_API_KEY` through the entry or stop advertising judged-novel as a cloud-run deliverable. Smoke-path hygiene (NEW-5, NEW-7, NEW-8) may ride to batch 16.
+
+**Verdict: the round does NOT close unconditionally clean.** It closes clean for the pluto 27B smoke *only if* `--gsm8k-val`/`--frozen-suite-dir` are omitted, no `full_ft` multi-rank resume is attempted, and the undeclared fused-head-on-full_ft live-verify item is added to the gate checklist. Anything beyond the smoke waits on §3 items 1-3. Fix the arithmetic, gentlemen; the machinery is nearly sound, and it deserves better than a 24 GB estimate for a 42 GB checkpoint.

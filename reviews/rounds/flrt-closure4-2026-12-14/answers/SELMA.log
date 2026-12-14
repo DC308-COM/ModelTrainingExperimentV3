@@ -1,0 +1,29 @@
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 300, "end_line": 350}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "FULL_FT_TRAINABLE_EXPECTED"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 318, "end_line": 325}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 280, "end_line": 305}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 600, "end_line": 650}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "if use_fsdp and multi and RANK != 0:"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1580, "end_line": 1600}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1680, "end_line": 1720}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1650, "end_line": 1690}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 180, "end_line": 220}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 220, "end_line": 260}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 260, "end_line": 300}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 300, "end_line": 345}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 480, "end_line": 520}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "class TrainableOnlySave"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 997, "end_line": 1040}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "action=\"store_true\""}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.packing"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.no_packing"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.resume"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.cooldown"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.no_fsdp"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.ple_on_cpu"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.setup_only"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.time_step"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1510, "end_line": 1520}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "ap\\.add_argument"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.time_warmup"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "args\\.time_reps"}

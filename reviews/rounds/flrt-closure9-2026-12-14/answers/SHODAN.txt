@@ -1,0 +1,41 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=154
+
+SHODAN / `deepseek-v4.1-flash` (Alibaba Model Studio Token Plan, Codex CLI, read-only). 
+
+**Verdict: round 9 does NOT close clean-unconditional.** The committed batch genuinely fixes the large majority of F/N/NEW items I can see in the snapshot, and I do **not** find a new logic defect that silently trains wrong. But three items must clear before "clean," and the 35B FSDP2 path retains several declared gate-time live-verify risks that I am not counting as closed until `--setup-only` passes. Detail below.
+
+**Claimed fixes — verification**
+- **fp32-trainable-only upcast — FIXED (redundant but safe).** `apply_full_ft_mask` upcasts only targeted modules (`p.data = p.data.float()`), frozen base stays bf16. Caveat: `MixedPrecisionPolicy(param_dtype=bf16)` re-casts those shards to bf16; the real fp32 carrier is `Fp32MasterOptimizer`. Matches manifest `fp32_master_design`. Net: no 224 GiB fp32 load, but the upcast buys nothing the masters don't — harmless.
+- **rank0-only load — FIXED.** Non-rank0 uses `from_config` + `init_empty_weights()`; `apply_full_ft_mask`/`report_targets` are shape-only so they survive meta. OK.
+- **uniform val carve — FIXED.** `ds_shuf = ds.shuffle(seed); val_ds = select(head); train_pool = rest`. Correct (raw path only; audited path uses `--val-texts`).
+- **D10 gates in 27B — FIXED.** Imports and calls `assert_merge_complete`, `filter_holdout`, `filter_pre_cutoff_ids`, `weighted_sample`, `assert_selection_hash`, `build_train_ngram_index`, shared `FrozenSuiteEvalCallback`. Audited path trusts the audit (no re-filter) — acceptable.
+- **prune non-empty guard — FIXED.** `if not keep: raise RuntimeError("F5...")` precedes any delete.
+- **dead flags wired — FIXED.** Entry forwards `resume`, `cooldown`, `wsd_*`, `target-tokens-per-step`, `ple-on-cpu`, `no-fsdp`, `fsdp-layer-cls`, `lora-target-parameters`, `packing/no-packing`, eval/val/sampler/pre-cutoff/merge-marker args.
+- **pre-cutoff hard abort — FIXED.** NEW-3 aborts on supplied-but-missing file; `filter_pre_cutoff_ids` runs without a source-column guard.
+- **ZeRO-3 purge — NOT VERIFIABLE.** No ZeRO-3 code appears anywhere in the shown files; if the claim is "reference removal" it is already absent. I cannot confirm it from this snapshot — treating as unproven, not a blocker.
+- **router single-attach — FIXED (mechanism), class-name unverified.** `RouterLoadHook.attach` hooks only `Qwen4MoeTextExperts` (NEW-6). If the real class differs, attach=0 → CV=None (scaffold TODO).
+- **decontaminated frozen-suite scoring — FIXED.** `_decontam_suite` does recursive sha-verify + `scoring.decontaminate` + cutoff gate; scores route by manifest kind; GSM8K guard reads `gsm8k_val`/`public_ood/gsm8k_test`.
+- **entry forwarding incl `--resume` — FIXED.** Present.
+- **manifest regen + null handling — FIXED (one cosmetic drift).** `field_recall`→None, `score_exact_components` skips None; `null_expected_counts` recorded. Minor: v1 audit uses `public/...`, v2 uses `public_ood/...` keys (inconsistent naming, not code).
+- **cooldown continuation — FIXED (resume-scheduler ordering is live-verify).** Both trainers rebuild a fresh WSD scheduler in cooldown; a fresh `LRScheduler` starts at step 0 so the missing-explicit-`last_epoch` in 27B is harmless.
+- **DeltaW soups — FIXED.** `soup_delta_w` averages `(alpha/r)·B@A` for LoRA and raw trainable weights for full-ft; 27B strips `base_model.model.`. Soup runs before cleanup.
+
+**New defects introduced by this batch (evidenced)**
+- **ND-R9.1 — Dead val fallback guarantees V11 abort.** In both trainers, when `--train-texts` is given without `--val-texts`, `val_ds = train_ds.select(range(min(val_samples,...)))` is a train subset, so the next `set(val_ds["text"]) & set(train_ds["text"])` is non-empty and `V11 VAL/TRAIN OVERLAP` hard-aborts. The fallback can never succeed — it is self-contradictory. Failure: audited launch aborts at startup if `--val-texts` omitted. (Mitigated only by operator discipline.)
+- **ND-R9.2 — `fsdp2_wrap` ignores its `ignored_params` argument.** The function receives `ignored_params` but recomputes `all_ign` internally from `PLE_PARAM_SUFFIX`. Equivalent today, but a latent trap: the carefully built set from `apply_ple_cpu_hook` is dead, and any future param-rename silently drops PLE protection → FSDP shards the 38 GiB table → OOM.
+- **ND-R9.3 — 27B `--time-step` never instantiates the optimizer.** The 35B gate calls `trainer.create_optimizer()` before timing; the 27B gate does not. Result: the pilot's VRAM/tok-s excludes optimizer state and the LoRA+/PagedAdamW8bit construction path (and its sm70 viability) is not exercised until the paid first step. Measurement-validity gap.
+- **ND-R9.4 — `SFTConfig` does not set `loss_type`, yet `fused_head_gate` hard-requires `"nll"`.** `static_ok` requires `getattr(args,"loss_type",None)=="nll"`; SFTConfig here passes no `loss_type`. If pinned trl 1.20.0's default is not `"nll"`, the 35B run false-NO-GOs at the fused-head gate before step 1. This aborts loudly (not silent) but it is a launch stopper and must be confirmed against the pin.
+- **ND-R9.5 — merge sentinel / pre-cutoff id file are repo-default paths not present in the shown files.** `assert_merge_complete` defaults to `eval/MERGE_QWEN4_DONE`; `--pre-cutoff-ids` defaults to `eval/pre_cutoff_window_ids.json`. Neither appears among the verbatim committed files. If the sentinel is genuinely absent, every launch (including the 27B smoke's `--time-step`, since `assert_merge_complete` is not skipped) aborts at the gate.
+- **ND-R9.6 — per-rank decontam index (declared, but real cost).** `build_train_ngram_index` runs on every rank (no rank0+broadcast); on 3–4 ranks that is N× the ~16.6M-gram build in RAM/CPU. Declared TODO `--perf`, not correctness.
+
+**Launch blockers, ranked**
+1. **P0 (data/presence):** confirm `eval/MERGE_QWEN4_DONE` (and `eval/pre_cutoff_window_ids.json`) are actually committed. If not, `assert_merge_complete` blocks all runs — the 27B smoke included.
+2. **P0 (config):** confirm trl 1.20.0 `SFTConfig.loss_type` default == `"nll"` (or pass it explicitly). Otherwise 35B false-NO-GOs at `fused_head_gate` (ND-R9.4).
+3. **P1 (code footgun):** audited launches must pass `--val-texts`; otherwise ND-R9.1 V11 abort. Fix the fallback to `raise` instead of a doomed subset.
+4. **P1 (live-verify, gate-gated):** FSDP2 load/broadcast + `Fp32MasterOptimizer` stepping on DTensors + cooldown resume ordering + `model.generate` on the FSDP2 sharded model in `FrozenSuiteEvalCallback.on_save` (ND-R9.3 is the 27B analog). These are correctly gated by `--setup-only`, so they fail loud, not silent — but they are not "clean" until the setup gate passes.
+
+**Code defect vs declared live-verify**
+- Pure code defects: ND-R9.1 (dead fallback), ND-R9.2 (dead arg), ND-R9.3 (27B gate gap), ND-R9.4 (config/gate coupling), ND-R9.5 (missing-file defaults).
+- Declared gate-time live-verify (not code defects, keep as-is): FSDP2 `fully_shard`/`fsdp2_load_full_state_dict` signatures, gloo CPU subgroup, fla hub-kernel selection, ExportableState 2-step resume, NF4 sm70 kernels, fp16 overflow, Heretic re-baseline (N10), trl fused-head class name/`log_probs`, PLE device after broadcast.
+
+**Bottom line:** The 35B FSDP2 path is *not* declarable clean yet (P0 #2 + the live-verify set must clear at `--setup-only`, and P0 #1 must be confirmed). The **27B pluto smoke has no surviving pure-logic blocker** provided (a) the sentinel exists and (b) `--val-texts` is supplied — so I would call the 27B lane **conditional-GO**, not clean, and hold the 35B paid lane behind its setup gate.

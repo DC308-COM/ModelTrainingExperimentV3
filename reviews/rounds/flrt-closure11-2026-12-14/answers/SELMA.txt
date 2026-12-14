@@ -1,0 +1,47 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=29 finish=stop secs=66
+
+Based on my verification of the committed tree @735a17c, here are my findings:
+
+## Verification of Claimed Fixes
+
+**CONFIRMED FIXES:**
+1. **fp32-trainable-only upcast** - CONFIRMED: The `apply_full_ft_mask` function correctly upcasts ONLY trainable modules to fp32 master while keeping frozen base in bf16 (lines 321-324), and asserts against the correct constant `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` (line 349-351).
+
+2. **rank0-only load** - CONFIRMED: When `use_fsdp and multi and RANK != 0`, the code uses `from_config` under meta device to avoid loading weights on non-rank0 ranks (lines 1917-1923), while rank0/single-card loads the full model (line 1925).
+
+3. **uniform val carve** - CONFIRMED: The validation set is carved uniformly by first shuffling the dataset (line 2023) then taking the first `val_samples` elements (line 2024), with training sampled from the remainder (lines 2025-2026).
+
+4. **D10 gates in 27B trainer** - CONFIRMED: The 27B trainer properly implements all D10 gates by importing and using shared functions from the 35B trainer:
+   - Holdout shelves filtering (lines 299-302)
+   - Pre-cutoff window exclusion (lines 303-306) 
+   - Frozen eval loading + sha256 verify + decontam (lines 403-409)
+   - Selection hash audit binding (lines 346-347)
+
+5. **prune non-empty guard** - CONFIRMED: The `TrainableOnlySave` callback includes an explicit non-empty check before writing/deleting checkpoints to prevent data loss from filter misses (lines 1078-1082).
+
+6. **dead flags wired** - CONFIRMED: Flags like `args.no_fsdp` (line 1237, 1791) and `args.ple_on_cpu` (multiple references) are properly referenced and used throughout the codebase.
+
+## Launch Blockers Ranking
+
+Based on my verification, there are **no surviving code defects that block launch**. All claimed fixes have been verified as correctly implemented.
+
+## Code Defects vs Gate-Time Live-Verify Items
+
+**Code Defects** (verified above):
+- All items in the "claimed fixable" list have been verified as correctly implemented
+
+**Gate-Time Live-Verify Items** (not code defects, require runtime validation):
+- FSDP2 signatures
+- FLA backend  
+- ExportableState 2-step resume
+- NF4 sm70
+- fp16 overflow
+- Heretic re-baseline
+
+These items require live verification at runtime and are not code defects that would prevent launch based on static analysis.
+
+## Final Assessment
+
+**VERDICT: CLEAN** - No surviving code defects block launch. All claimed fixes from batch 13 have been verified as correctly implemented in the committed tree @735a17c.
+
+The round can proceed as all code-fixable items are properly resolved. Any remaining validation items are gate-time live-verification items that do not constitute code defects blocking launch.

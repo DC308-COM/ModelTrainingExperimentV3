@@ -1,0 +1,29 @@
+  [SELMA] tool read_file {"path": "code/qlora_train_v2.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 55, "end_line": 60}
+  [SELMA] tool grep {"pattern": "Qwen4MoeForConditionalGeneration"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 35, "end_line": 45}
+  [SELMA] tool grep {"pattern": "LORA_TARGETS", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 125, "end_line": 135}
+  [SELMA] tool read_file {"path": "code/qlora_train_v2.py", "start_line": 95, "end_line": 100}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 570, "end_line": 590}
+  [SELMA] tool grep {"pattern": "fsdp2_wrap", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 439, "end_line": 460}
+  [SELMA] tool grep {"parameter": "ple-on-cpu", "pattern": "ple_on_cpu", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool grep {"pattern": "ple_on_cpu", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1140, "end_line": 1150}
+  [SELMA] tool grep {"pattern": "ple-on-cpu", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1090, "end_line": 1100}
+  [SELMA] tool grep {"pattern": "apply_ple_cpu_hook", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 341, "end_line": 365}
+  [SELMA] tool grep {"pattern": "ple_wrapper_modules", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 325, "end_line": 335}
+  [SELMA] tool grep {"pattern": "PLE_WRAPPER_CLS", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_v2.py", "start_line": 200, "end_line": 210}
+  [SELMA] tool grep {"pattern": "ram_preflight", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 211, "end_line": 225}
+  [SELMA] tool grep {"pattern": "RAM_PREFLIGHT_GIB", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1115, "end_line": 1125}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1110, "end_line": 1120}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 150, "end_line": 160}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 80, "end_line": 90}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1, "end-line": "20"}

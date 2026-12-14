@@ -1,0 +1,276 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=29 finish=stop secs=249
+
+# FLRT Round 6 — Verification Report @4e8484a
+
+## SYSTEMATIC VERIFICATION OF ALL CLAIMED FIXES
+
+---
+
+### ✅ F1 — fp32-trainable-only upcast (NEON a)
+
+**STATUS: FIXED** (lines 306–309)
+```python
+if p.dtype != torch.float32:
+    p.data = p.data.float()
+```
+In `apply_full_ft_mask()` — only trainable modules' weights upcasted to fp32; frozen base stays bf16. T7 gate (lines 1964-1970) verifies shard dtype post-broadcast on rank0 for full_ft path.
+
+---
+
+### ✅ F2 — rank0-only load (NEON b)
+
+**STATUS: FIXED** (lines 1636–1647)
+```python
+if use_fsdp and multi and RANK != 0:
+    model = Qwen4MoeForConditionalGeneration.from_config(_cfg)  # meta-init
+else:
+    model = Qwen4MoeForConditionalGeneration.from_pretrained(...)  # rank0 only
+```
+Non-rank0 ranks use `AutoConfig` + `init_empty_weights()` → no disk I/O, no host RAM for 113 GB model.
+
+---
+
+### ✅ F3 — uniform val carve (NEON c)
+
+**STATUS: FIXED** (lines 1742–1746)
+```python
+ds_shuf = ds.shuffle(seed=args.seed)
+val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
+```
+Uniform shuffle, head-N = validation, weighted-sample remainder for training. NOT the old "tail of weighted sorted" approach.
+
+---
+
+### ✅ F4 — D10 gates in 27B trainer (ND-6)
+
+**STATUS: FIXED** (lora_train_27b_v100.py:258, 267–294)
+- `_shared.assert_merge_complete()` (line 258)
+- `_shared.filter_holdout()` (line 269–270)
+- `_shared.filter_pre_cutoff_ids()` (lines 271–274)
+- `_shared.assert_selection_hash()` (lines 293–294)
+All D10 gates imported and wired from the 35B trainer via `importlib`.
+
+---
+
+### ✅ F5 — prune non-empty guard (F5)
+
+**STATUS: FIXED** (lines 1051–1055)
+```python
+if not keep:
+    raise RuntimeError("F5: trainable-only prune matched 0 tensors ... refusing to delete full artifacts")
+```
+Hard abort BEFORE writing/deleting if the trainable-name filter matched zero tensors. Data-loss-proof.
+
+---
+
+### ✅ F6 — dead flags wired
+
+**STATUS: FIXED** (lines 1611–1615)
+- `FSDP_SYNC_MODULE_STATES` **REMOVED** (obsolete in FSDP2; accelerate warns)
+- `FSDP_STATE_DICT_TYPE` set to `"FULL_STATE_DICT"` (not SHARDED — needed for trainable-only partial loads)
+- `FSDP_CPU_RAM_EFFICIENT_LOADING` set to `"true"`
+- SageMaker entry forwards previously-missing `--resume`, `--train-texts`, `--val-texts`, `--replay-texts`, `--corpus-prefiltered` (lines 135–172 in sagemaker_entry_qwen4.py)
+
+---
+
+### ✅ F7 — pre-cutoff hard abort (NEW-3)
+
+**STATUS: FIXED** (lines 1717–1720, also 271–273 in 27B)
+```python
+if not os.path.exists(args.pre_cutoff_ids):
+    raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing ... hard abort")
+```
+No silent `set()` skip when file is missing. Both trainers.
+
+---
+
+### ✅ F8 — ZeRO-3 purge → FULL_STATE_DICT
+
+**STATUS: FIXED** (lines 1609–1611)
+```python
+os.environ.setdefault("FSDP_STATE_DICT_TYPE", "FULL_STATE_DICT")
+```
+SHARDED_STATE_DICT cannot load partial (trainable-only) state. FULL_STATE_DICT enables `ignore_frozen_params=True` in `get_model_state_dict`.
+
+---
+
+### ✅ F9 — Router single-attach (NEW-6)
+
+**STATUS: FIXED** (lines 1101–1106)
+```python
+for n, m in model.named_modules():
+    if type(m).__name__ == "Qwen4MoeTextExperts":
+        self._handles.append(m.register_forward_hook(mk(n)))
+```
+Attaches to **Expert modules ONLY** (top_k_index). NOT to TopKRouter. Single attachment. Comment explicitly says "router NOT hooked."
+
+---
+
+### ✅ F10 — Decontaminated frozen-suite scoring (F3)
+
+**STATUS: FIXED** (FrozenSuiteEvalCallback lines 1290–1318)
+- SHA256-verifies each component against `manifest.json`
+- Builds train ngram index from `self.trainer.train_dataset["text"]`
+- Runs `scoring.decontaminate()` on each component
+- Scores only decontaminated "kept" items
+- `score_exact_components` routes by prefix: `time_holdout*` → field_recall, `gsm8k*` → GSM8K numeric, etc.
+
+---
+
+### ✅ F11 — Entry forwarding incl --resume (NEON d)
+
+**STATUS: FIXED** (sagemaker_entry_qwen4.py:164–172)
+```python
+if str(hp.get("resume", "false")).lower() == "true":
+    cmd.append("--resume")
+```
+All previously-missing args (`train_texts`, `val_texts`, `replay_texts`, `corpus_prefiltered`, `resume`, `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`) forwarded.
+
+---
+
+### ✅ F12 — Manifest regen + null handling
+
+**STATUS: FIXED** (manifest.json + scoring.py)
+- `null_expected_counts` in manifest: `time_holdout_post: 31/200 all-null-expected`, `time_holdout_pre: 20/200`
+- `scoring_null_handling`: "field_recall returns None for all-null-expected items; score_exact_components skips None"
+- `score_time_holdout_recall()`: skips fields where expected value is None; returns `None` recall for total=0
+
+---
+
+### ✅ F13 — Cooldown continuation (NEON #1)
+
+**STATUS: FIXED** (qlora_train_qwen4.py:2085–2132, lora_train_27b_v100.py:364–397)
+Both trainers implement:
+- On early stop: resume best checkpoint
+- Run short WSD decay (12% horizon) to `min_lr`
+- `warmup_ratio=0.0` (immediate decay)
+- Phase-tag checkpoints as `stable|cooldown`
+- Soup only cooldown-phase checkpoints
+
+---
+
+### ✅ F14 — DeltaW soups (NEON #2)
+
+**STATUS: FIXED** (lines 397–420, `soup_delta_w` function)
+```python
+A, B = sd[ak].float(), sd[bk].float()
+dw = scaling * (B @ A)  # R7: (alpha/r)*B@A
+delta_sum[base] = delta_sum.get(base, 0) + dw
+```
+Never averages lora_A/lora_B separately. Full-FT path averages trainable weights directly (linear, no bilinear issue). Soup-before-cleanup ordering (line 2147–2155).
+
+---
+
+## 🚨 NEW DEFECTS INTRODUCED BY THIS BATCH
+
+### Defect A — T7_DTYPE_GATE blocks full-FT + bf16 + FSDP2 path (CRITICAL)
+
+**File:** `code/qlora_train_qwen4.py`, lines 1954–1970
+
+**Observation:** The T7 gate fires when `param_path == "full_ft"` on the bf16 path. The code passes `param_dtype=compute_dtype` (both `torch.bfloat16` for bf16 path) to `fsdp2_wrap()` at line 1854. After FSDP2 wrapping with `param_dtype=bf16`, the trainable shard dtype IS bf16 (FSDP2 flattened params stored at param_dtype). The gate correctly detects: `"bfloat16" in _dt` → `True` → `raise RuntimeError`.
+
+**Root cause:** The fp32-master fix (`apply_full_ft_mask` upcasts to fp32 at line 309) is voided because FSDP2's `MixedPrecisionPolicy(param_dtype=torch.bfloat16)` stores the flattened params in bf16. The comment at lines 1954–1957 acknowledges the fix ("must use param_dtype=fp32 + bf16 autocast instead") but the code never implements it.
+
+**Failure scenario:** Any `--param-path full_ft` launch with `--dtype bf16` and `--no-fsdp false` on multiple ranks (i.e., the **primary training path**, since `param_path` defaults to `full_ft` when `multi` at line 1557). The trainer aborts with `T7_DTYPE_GATE FAIL` before any training step.
+
+**Severity:** LAUNCH BLOCKER for full-FT FSDP2 bf16 path. LoRA path is unaffected (T7 gate only activates at line 1958 `if param_path == "full_ft"`).
+
+---
+
+### Defect B — 27B replay path lacks SHA1 dedup
+
+**File:** `code/lora_train_27b_v100.py`, lines 281–288
+
+**Observation:** The 27B trainer concatenates replay without SHA1 dedup:
+```python
+train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
+```
+
+Compare to the 35B trainer (lines 1762–1777), which builds `_seen` from `train_main["text"]` and `val_ds["text"]`, then iterates replay rows skipping any SHA1 hash already present. The `v3_subset.py` script also deduplicates (tracking `dropped_dup`).
+
+**Failure scenario:** If train_main contains text also present in the replay corpus, the 27B trainer includes it twice in `train_ds`. This changes the `selection_hash` (computed over ALL texts including duplicates). If the audit (audit_v2) was computed with dedup (as v3_subset does), `assert_selection_hash` fires and aborts. If audit did NOT dedup, the duplicated row still changes training distribution.
+
+**Severity:** Could cause `assert_selection_hash` mismatch on the 27B path, or silently distort training distribution. The 35B trainer handles this correctly.
+
+---
+
+### Defect C — FrozenSuiteEvalCallback `_decontam_suite` unconditionally rebuilds train ngram index
+
+**File:** `code/qlora_train_qwen4.py`, lines 1290–1318
+
+**Observation:** `_decontam_suite` calls `sc.build_train_ngram_index(texts, sc.DECONTAM_NGRAM)` where `texts = self.trainer.train_dataset["text"]`. But the main training code ALREADY built the train ngram index at lines 1796–1800 and ran the decontamination there. The FrozenSuiteEvalCallback rebuilds a second time during `on_save`, potentially on a different `train_dataset` (if dataset was modified between save callbacks — unlikely but possible).
+
+**Impact:** Minor — duplicate computation (O(n) hash index build) at each save point. Not a correctness issue because `_decontamed` flag prevents re-runs within the same callback instance. But the flag doesn't persist across `from_state()` (it's a plain attribute, not serialized). On resume, the index is rebuilt again.
+
+**Severity:** LOW — performance issue on long runs, no correctness impact.
+
+---
+
+### Defect D — `assert_selection_hash` in 27B trainer passes `allow_missing=args.time_step` but not `allow_missing=args.setup_only`
+
+**File:** `code/lora_train_27b_v100.py`, line 294
+
+**Observation:** The 35B trainer passes `allow_missing=(args.setup_only or args.time_step)` at line 1786. The 27B trainer passes only `allow_missing=args.time_step` at line 294, omitting `args.setup_only`:
+```python
+_shared.assert_selection_hash(train_ds["text"], args.audited_selection_hash,
+                              allow_missing=args.time_step)
+```
+
+**Failure scenario:** Running the 27B trainer with `--setup-only` (without `--time-step` and without `--audited-selection-hash`) will hard-abort because `allow_missing` is False. The 35B trainer correctly allows `--setup-only` to skip the hash gate.
+
+**Severity:** LOW — can be worked around by passing `--time-step` instead. But inconsistency with 35B trainer logic.
+
+---
+
+## 🚦 RANK REMAINING LAUNCH BLOCKERS
+
+| Blocker | Path | Severity | Resolution |
+|---------|------|----------|------------|
+| **Defect A** (T7 gate fires) | full-FT + bf16 + FSDP2 | **CRITICAL** | Use `param_dtype=torch.float32` + autocast for compute, OR run LoRA path instead |
+| Plugin AC off + manual checkpoint_wrapper not validated | FSDP2 multi-rank | GATE (live-verify) | Codex snippet TBD; scaffolding present but untested on actual 4×L40S |
+| `fsdp2_load_full_state_dict` signature untested | FSDP2 multi-rank | GATE (live-verify) | `TODO(live-verify)` at line 1920 |
+| fla kernel backend attr not confirmed | packed-path | GATE (live-verify) | `TODO(live-verify)` at lines 995–996 |
+| cooldown endpoint not unit-tested | both paths | GATE (live-verify) | `TODO(live-verify)` at line 2103 |
+| judge endpoint wiring not live-tested | frozen eval | GATE (live-verify) | `TODO(live-verify)` at line 1262 |
+
+**Workaround for Defect A:** Launch with LoRA path (`--param-path lora`) on multi-rank FSDP2. The T7 gate only fires for `full_ft`. LoRA path on bf16 FSDP2 is correct.
+
+---
+
+## CODE DEFECTS vs DECLARED GATE-TIME LIVE-VERIFY ITEMS
+
+### Code defects (these are bugs in the source, not runtime checks):
+
+| Tag | Description | File:Line |
+|-----|-------------|-----------|
+| T7 | `param_dtype=bf16` voids fp32-master; gate fires blocking full-FT | qlora:1958-1970 |
+| R5 | 27B replay no SHA1 dedup | lora_27b:281-288 |
+| — | FrozenSuiteEvalCallback rebuilds ngram index unnecessarily | qlora:1290-1318 |
+| — | `allow_missing` incomplete in 27B `assert_selection_hash` | lora_27b:294 |
+
+### Declared gate-time live-verify items (NOT code defects — require hardware):
+
+| Tag | Description | Marked at |
+|-----|-------------|-----------|
+| FSDP2 sig | `fsdp2_load_full_state_dict` signature + PLE device | qlora:1920 |
+| fla backend | fla 0.6.0 CUDA hub kernel (not pure-torch fallback) | qlora:995-996 |
+| ExportableState 2-step | CadenceCallback state()/from_state() + load_state_dict() | qlora:1147-1162 |
+| NF4 sm70 | bnb 4-bit linear + fp16 compute fwd/bwd on V100 | v3-prep.sh:147-175 |
+| fp16 overflow | 27B NF4+fp16 fwd+bwd finite loss+grads | v3-prep.sh:178-221 |
+| Heretic re-baseline | N10: compare huihui variant vs text-only base | lora_27b docstring |
+| cooldown endpoint | gradual vs clamped decay assertion | qlora:2103 |
+| judge wiring | Tencent hy4 endpoint + response parsing | qlora:1262 |
+
+---
+
+## VERDICT
+
+**Round 6 does NOT close CLEAN.** One CRITICAL code defect (Defect A — T7 gate blocks full-FT + bf16 + FSDP2) and one MODERATE defect (Defect B — 27B replay no dedup) survive. The remaining claimed fixes (F1–F14) are correctly implemented in the source code and verified line-by-line.
+
+**To close clean, the team must:**
+1. **Fix Defect A:** Change `param_dtype` to `torch.float32` in `fsdp2_wrap()` for the full-FT path, relying on autocast for bf16 compute. OR add an env-flag to skip the T7 gate when intentionally running param_dtype=fp32.
+2. **Fix Defect B:** Add SHA1 dedup to the 27B trainer's replay concatenation (mirror the 35B logic at lines 1762–1777).
+3. **Fix Defect C:** Add `args.setup_only` to the `allow_missing` call in 27B `assert_selection_hash`.
+4. **Resolve the 4 live-verify TODOs** (FSDP2 sig, fla backend, cooldown endpoint, judge wiring) during the hardware gate.

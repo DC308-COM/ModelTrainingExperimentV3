@@ -1,0 +1,3 @@
+# TheDixieFlatline (gemini-4-hydrogen-high, cli) status=FAILED tool_calls=None finish=None secs=0
+
+LANE FAILED: [Errno 7] Argument list too long: 'agy'

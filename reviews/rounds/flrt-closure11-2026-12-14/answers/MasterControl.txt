@@ -1,0 +1,22 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=549
+
+Bus post blocked: `buzz messages send` requires approval that was denied on three attempts (`code/sagemaker_entry_qwen4.py` etc. read-only calls succeeded). Review below is not posted to a channel.
+
+**FLRT r11 @735a17c — source-only; no other agent's output read**
+
+**NEW DEFECTS (ranked)**
+1. `--fsdp-layer-cls` can never validate on the multi-rank path: `apply_ac_wrappers` replaces each `model.language_model.layers.N` with `checkpoint_wrapper` (`code/qlora_train_qwen4.py:583-590`), `fsdp2_wrap` matches the identical regex (`:602-606`) and aborts on class mismatch (`:610-612`); the entry forwards the documented class (`code/sagemaker_entry_qwen4.py:197-198`). Failure: 4-rank `--setup-only` with `fsdp_layer_cls` hp hard-aborts; without it `:617,621` shard the wrapper, not `Qwen4MoeTextDecoderLayer`.
+2. Rank-unsafe frozen-suite generation: no rank guard in `on_save/on_train_end` (`code/qlora_train_qwen4.py:1582-1646`); `on_train_end` runs `pass show` (`:1637`), 500 HTTP calls (`eval/eval_runtime.py:208-224`), writes `novel_judged.json` (`:1643-1644`) on every rank; `batch_generate` uses `StopStringCriteria` (`eval/eval_runtime.py:127-132`). With `--frozen-suite-dir` forwarded (`code/sagemaker_entry_qwen4.py:164-169`), N-rank FSDP2 can desync/hang, 4× judge spend, concurrent writes. Only the harness is declared TODO (`code/qlora_train_qwen4.py:1459-1460`).
+3. `phase.json` written concurrently by all ranks (`code/qlora_train_qwen4.py:2457-2461`; `code/lora_train_27b_v100.py:476-480`) → truncation race.
+4. Delivery/merge FQN mismatch: `trainable_state_dict` stores raw FQNs (`code/qlora_train_qwen4.py:378-386`), `merge_full_ft.py` strips only `_checkpoint_wrapped_module.` (`scripts/merge_full_ft.py:45-50`), soup strips both (`code/qlora_train_qwen4.py:401-406`); no-cooldown full_ft → `missing_in_base` abort (`scripts/merge_full_ft.py:58-60`).
+5. `train_meta` wrong: `"warmup_ratio":0.03` (`code/qlora_train_qwen4.py:2557`) vs `warmup_steps` (`:2177`); `soup_method` DeltaW (`:2633`) vs full_ft weight averaging (`:2497`).
+6. Dead flags remain: `--time-warmup/--time-reps` (`:1787-1788`) never forwarded (`code/sagemaker_entry_qwen4.py:163-204`).
+7. Stale gate record: `audit_v2=PENDING`, `host-RAM>=76.3GiB` (`eval/manifest.json:468,472`) vs real hash (`:550-551`), pilot PASS (`:724`), 113+40 GiB preflight (`code/qlora_train_qwen4.py:149,153,245`).
+
+**CLAIMED FIXES: category CLEAN — all FIXED, no STILL-CORRECT.** fp32-trainable-only upcast (`:319-325`); rank0-only load (`:1917-1925`); uniform carve (`:2023-2026`; `code/lora_train_27b_v100.py:308-312`); 27B D10 gates (`code/lora_train_27b_v100.py:199-227,289,299-306,342-347,351-364`); prune non-empty guard (`code/qlora_train_qwen4.py:1080-1082`); dead flags incl `--resume` (`code/sagemaker_entry_qwen4.py:163-171`); pre-cutoff abort (`code/qlora_train_qwen4.py:1996-2002`; `code/lora_train_27b_v100.py:303-306`; `scripts/v3_subset.py:27-32`); ZeRO-3 purge: FSDP2-only env, no ZeRO-3 backend (`code/qlora_train_qwen4.py:1883-1895`); single-attach (`:1203-1209`); decontaminated scoring (`:1502-1573,1582-1623`; `eval/eval_runtime.py:140-195`); manifest regen + null handling (`scripts/v3_subset.py:92-110`; `eval/manifest.json:474-486,549-551`; `eval/eval_runtime.py:101-110,184-185`); cooldown (`code/qlora_train_qwen4.py:2416-2465`; `code/lora_train_27b_v100.py:448-482`); DeltaW soups (`code/qlora_train_qwen4.py:389-445,2483-2488`; `code/lora_train_27b_v100.py:486-495`). Batch-13 fix: `code/lora_train_27b_v100.py:413-417`, `code/qlora_train_qwen4.py:2298-2301`, `eval/manifest.json:723-740`.
+
+**LAUNCH BLOCKERS (ranked):** (1) none on the declared launch, pluto 27B smoke (`eval/manifest.json:487-492`), since `COMMON` carries neither `--frozen-suite-dir` nor `--fsdp-layer-cls` (`scripts/pluto-pilot.sh:50-52`); (2) D1/D2 gate the paid 35B setup path (`code/qlora_train_qwen4.py:2295-2359`); (3) checklist (`eval/manifest.json:492`).
+
+**LIVE-VERIFY, not code defects:** FSDP2 signatures/gloo (`code/qlora_train_qwen4.py:2225-2226,2234`), fla backend (`:1020-1021`), ExportableState 2-step resume (`:1267-1280`; `docs/QWEN4-35B-TRAINING-PLAN.md:467`), NF4 sm70 (`scripts/v3-prep.sh:32-50`), fp16 overflow (`:51-77`), Heretic re-baseline (`eval/manifest.json:492`; `scripts/pluto-pilot.sh:54-55`).
+
+**VERDICT:** CLEAN for the declared launch; 35B paid spend holds on D1/D2 plus live-verify.

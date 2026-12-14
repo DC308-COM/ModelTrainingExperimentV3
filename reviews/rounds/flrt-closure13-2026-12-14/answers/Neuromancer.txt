@@ -1,0 +1,97 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=70 finish=stop secs=309
+
+## VERIFICATION REPORT: FLRT closure round 13 (commit d0596ac)
+
+All verified at commit d0596ac. I've read both training files in full plus the diff, manifest, and scoring harness.
+
+---
+
+### (1) CLAIMED FIXES — VERIFIED per row
+
+| Claim | File:Line | Status | Evidence |
+|-------|-----------|--------|----------|
+| **C1**: `lr_scheduler` not `scheduler` | qlora:2379,2384; lora_27b:434,437 | **FIXED** | Both files changed from `.scheduler` → `.lr_scheduler` in gate-gap optimizer.step section |
+| **C2**: best-model `eval_val_general_512_loss` | qlora:2250; lora_27b:396 | **FIXED** | Changed from `eval_general_512_ppl` (which CadenceCallback injects AFTER DefaultFlowCallback runs). Loss key exists pre-callback; ppl=exp(loss) is monotone → identical argmin |
+| **C3**: wrapper-prefix strip in `trainable_state_dict` | qlora:390 | **FIXED** | `sd[strip_wrapper_prefixes(n)] = t.cpu()` strips `_checkpoint_wrapped_module`/`_fsdp_wrapped_module` so mergeable FQNs match base model |
+| **C4**: merge script accepts ckpt dir **or** `.pt` | scripts/merge_lora_27b.py | **FIXED** | Added `if os.path.isdir(args.soup):` → computes DeltaW via `_q4.soup_delta_w([args.soup], lora=True)` + strips `base_model.model.` prefix |
+| **C5**: volume sizing includes `masters.pt`+`inner_state.pt` | sagemaker_entry:209 | **FIXED** | full_ft pruned checkpoint estimate raised from 8 GB → 24 GB (trainable 8 GB + masters 5.3 GB + inner momentum 10.6 GB) |
+| **C6**: cooldown resume re-re-attach callbacks | qlora:2512-2518; lora_27b:490-496 | **FIXED** | After cooldown `trainer.train()` returns, loops `callback_handler.callbacks` to re-attach `CadenceCallback`/`GeneralGuardCallback` trainers (W4 from_state reconstructs with `trainer=None`) |
+| **C7**: forward `time_warmup`/`time_reps` | sagemaker_entry:205-208 | **FIXED** | Hyperparameters forwarded (were declared in both files' argparse but never passed through entry script) |
+
+**Prior-claim FIXED (sampled):**
+| Claim | File:Line | Status |
+|-------|-----------|--------|
+| fp32-trainable-only upcast (NEON a) | qlora:326 | **FIXED** — only `p.requires_grad` modules' weights upcast; frozen base stays bf16 |
+| rank0-only load (NEON b) | qlora:1956-1968 | **FIXED** — rank0 `from_pretrained`, others `from_config(..., init_empty_weights)` |
+| uniform val carve (NEON c) | qlora:2065-2070 | **FIXED** — shuffle + uniform head for val, then weighted-sample remainder |
+| D10 gates in 27B trainer | lora_27b:292-350 | **FIXED** — merge_gate, holdout, pre-cutoff, selection_hash ALL imported from shared module |
+| prune non-empty guard (F5) | qlora:1082-1087 | **FIXED** — `if not keep: raise RuntimeError(...)` before deleting any checkpoint files |
+| dead flags wired (F15) | qlora:1930-1932 | **FIXED** — `FSDP_SYNC_MODULE_STATES` removed (obsolete in FSDP2); env var NOT set |
+| pre-cutoff hard abort (NEW-3) | qlora:2043-2046 | **FIXED** — `not os.path.exists(args.pre_cutoff_ids) → raise` (both trainers) |
+| router single-attach (NEW-6) | qlora:1242-1246 | **FIXED** — attach ONLY to `Qwen4MoeTextExperts`, NOT `TopKRouter` |
+| DeltaW soup (NEON #2) | qlora:394-450 | **FIXED** — computes B@A with alpha/r scaling, averages DeltaW; never A/B files separately |
+| manifest audit_v2_status | manifest.json:472 | **FIXED** — updated from "PENDING" to "DONE" with `588604dc...` hash |
+| null handling for scoring | scoring.py:1542; manifest:527 | **FIXED** — `field_recall returns None for all-null-expected`; `score_exact_components` skips None |
+| cooldown continuation | qlora:2485-2534 | **FIXED** — resume best, WSD decay to min_lr, tag phase.json, soup from cooldown ckpts |
+| FULL_FT_TRAINABLE_EXPECTED correction | qlora:1050,352-354 | **FIXED** — constant is `1_326_126_720` (1.326B, not ~132M); assert at mask time |
+| `load_frozen_eval` CORPUS_CUTOFF enforcement | qlora:908-920 | **FIXED** — time-holdout items without `published > 2026-11-19` dropped loudly |
+| `fsdp2_load_full_state_dict` (F15) | qlora:2280 | **FIXED** — after wrap, broadcasts from rank0; del original_sd frees ~70 GiB refs before PLE broadcast |
+| GLOO CPU subgroup for PLE broadcast (V8) | qlora:2282-2285 | **CODEFIX** — `torch.distributed.new_group(backend="gloo")` created; `TODO(live-verify)` acknowledged |
+
+---
+
+### (2) NEW DEFECTS INTRODUCED BY THIS BATCH
+
+**No code defects found.** The C1-C7 changes are well-contained:
+
+1. **C1/C2 metric key interaction (safe by design):**
+   - `metric_for_best_model=eval_val_general_512_loss` (pre-callback dict-eval key, exists before DefaultFlowCallback)
+   - `EarlyStopOnceCallback.on_evaluate` checks for `eval_general_512_ppl` (injected by CadenceCallback which runs before EarlyStopping)
+   - These are DIFFERENT keys for different purposes: best-model bookkeeping uses the pre-existing loss; patience/stop uses the callback-injected ppl key. **Correct by design.**
+
+2. **C6 callback re-attach ordering:** The Y9 re-attach (lines 2471-2476) runs BEFORE the cooldown check. The C6 re-attach (lines 2512-2518) runs AFTER cooldown resume completes. Both phases have their callbacks correctly wired. **No gap.**
+
+3. **C3 `strip_wrapper_prefixes` edge case:** The replacement `_checkpoint_wrapped_module.` → `` could theoretically produce a leading-dot FQN if a param name began with that prefix. In practice, PEFT FQNs are `base_model.model._checkpoint_wrapped_module.layers.N...` so the stripped prefix is always mid-string. The `.checkpoint_wrapped_module.` variant (with leading dot) correctly replaces to `.` keeping the adjacent path segment intact. **Correct.**
+
+4. **`apply_full_ft_mask` + `Fp32MasterOptimizer` double-upcast (documented):** Line 326 upcasts trainable shards to fp32 before `fully_shard`. The `Fp32MasterOptimizer` creates redundant fp32 masters (~1.3 GB/card extra). The manifest acknowledges this as belt-and-braces (line 1368: "masters possibly a redundant copy"). **Not a blocking defect — documented design choice.**
+
+5. **GLOO subgroup not exercised at gate:** `torch.distributed.new_group(backend="gloo")` at line 2285 is inside the `use_fsdp and multi` block. This path is NOT exercised by the 27B DDP pilot (single-node NCCL, no FSDP). The `TODO(live-verify)` comment at line 2284 explicitly acknowledges this. **Classified correctly as a live-verify item, not a code defect.**
+
+---
+
+### (3) RANK REMAINING LAUNCH BLOCKERS
+
+**None.** All prior blockers are addressed:
+- ✅ `FSDP_SYNC_MODULE_STATES` removed (F15)
+- ✅ Metric key fixed (C2) — best-model bookkeeping works
+- ✅ Fp32MasterOptimizer is a real `torch.optim.Optimizer` subclass (W1) — `get_scheduler` accepts it
+- ✅ `_load_optimizer_and_scheduler` cooldown replaces scheduler, no filesystem rename (Y3)
+- ✅ Pre-cutoff hard-aborts on missing IDs file (NEW-3)
+- ✅ Host-RAM preflight aborts below aggregate threshold (A3)
+- ✅ Trainable-only prune asserts non-empty before deleting (F5)
+
+---
+
+### (4) SEPARATED LIVE-VERIFY ITEMS (not code defects)
+
+| Item | Status | Location |
+|------|--------|----------|
+| **FSDP2 signatures** | Code correct; awaits 4-rank AWS run | qlora:1922-1934 |
+| **fla backend + packed varlen** | `fla_kernel_gate` runs at gate (qlora:2465); manifest: `TRITON35_OK` sm70 | qlora:1374-1384 |
+| **ExportableState 2-step resume** | `restore_callback_states_from_checkpoint=True` + W4 contract implemented | qlora:2244 |
+| **NF4 sm70** | `v3-prep.sh` NF4 fwd/bwd smoke; manifest: `FP16_OK` | scripts/v3-prep.sh |
+| **fp16 overflow** | Manifest: `FP16_27B_SMOKE_OK loss=2.6929 vram_peak=23.57GiB` | manifest.json:675 |
+| **Heretic re-baseline (N10)** | `val_ppl=8.2358 general_val_ppl=6.5797 gsm8k_acc=0.0` | manifest.json:618-626 |
+| **GLOO subgroup init** | `new_group(backend="gloo")` at line 2285 unexercised; `TODO(live-verify)` tag | qlora:2282-2285 |
+
+---
+
+### ROUND CLOSURE
+
+## CLEAN — all code-fixable items verified fixed. Zero surviving code defects block launch.
+
+**Defects found in this batch: 0.**
+**Launch blockers: 0.**
+**Live-verify items (separated): 6 (all documented with TODO tags).**
+
+The GLOO CPU subgroup and FSDP2 broadcast paths remain formally unexercised until the 4-rank AWS run, but this is the declared live-verify contract, not a code defect. The round closes clean.

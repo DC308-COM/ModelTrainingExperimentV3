@@ -1,0 +1,282 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=58 finish=stop secs=271
+
+# VERIFICATION REPORT — FLRT CLOSURE ROUND 12 (35B path, batch 14)
+
+## (1) CLAIMED FIXES — VERIFIED FIXED OR STILL-DEFECTIVE
+
+### ✅ FIXED
+
+**F1 — fp32-trainable-only upcast** ✅  
+`apply_full_ft_mask()` (lines 320–327) iterates matched modules, calls `p.data = p.data.float()` ONLY on trainable params (not frozen base). This is the "upcast ONLY trainable modules to fp32 master" fix. `Fp32MasterOptimizer` (lines 1357–1414) provides the classic master-weight scheme: separate fp32 masters, grads copied fp32, step masters, cast back to shard dtype. `WSDTrainer.create_optimizer` (lines 1434–1444) instantiates `Fp32MasterOptimizer` for full_ft and asserts `master_dtype() == fp32` via T7 gate. **FIXED.**
+
+**F2 — rank0-only load** ✅  
+Lines 1954–1967: `if use_fsdp and multi and RANK != 0:` → `from_config` with `init_empty_weights()` meta model. Only rank0 calls `from_pretrained`. Non-rank0 sets `_cfg._attn_implementation = _attn` and `dtype=compute_dtype` (A1 parity). **FIXED.**
+
+**F3 — uniform val carve** ✅  
+Lines 2067–2070: `ds_shuf = ds.shuffle(seed=args.seed)` then `val_ds = ds_shuf.select(range(...))` head carve, THEN `weighted_sample(train_pool, ...)` from remainder. NEON (c) correction — val is uniform random slice, not tail-of-weighted-sorted. **FIXED.**
+
+**F4 — D10 gates in 27B trainer** ✅  
+`lora_train_27b_v100.py` lines 237–242: `import importlib.util; ... _shared = ...; _sp.loader.exec_module(_shared)` then uses `_shared.assert_merge_complete`, `_shared.filter_holdout`, `_shared.filter_pre_cutoff_ids`, `_shared.resolve_holdout_sources`, `_shared.assert_selection_hash`, `_shared.FrozenSuiteEvalCallback`. **FIXED.**
+
+**F5 — prune non-empty guard** ✅  
+`TrainableOnlySave.on_save` lines 1081–1085: `if not keep: raise RuntimeError("F5: trainable-only prune matched 0 tensors...")`. Non-empty assert guards against delete-on-miss data loss. **FIXED.**
+
+**F6 — dead flags wired** ✅  
+`sagemaker_entry_qwen4.py` lines 116–204 forward: `--resume`, `--cooldown`/`--no-cooldown`, `--merge-done-marker`, `--pre-cutoff-ids`, `--no-pre-cutoff`, `--allow-train-guard`, `--audited-selection-hash`, `--target-tokens-per-step`, `--packing`/`--no-packing`, `--ple-on-cpu`, `--no-fsdp`, `--fsdp-layer-cls`, `--lora-target-parameters`, `--setup-only`, `--time-step`, `--general-val-corpus`, `--val-corpus`, `--gsm8k-val`, `--frozen-suite-dir`, `--shelf-weights`, `--train-texts`, `--val-texts`, `--replay-texts`, `--corpus-prefiltered`. **FIXED.**
+
+**F7 — pre-cutoff hard abort** ✅  
+Lines 2041–2044: `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError(...)`. NEW-3 fail-closed — no silent skip. **FIXED.**
+
+**F8 — ZeRO-3 purge** ✅  
+Line 1932: `os.environ.setdefault("FSDP_STATE_DICT_TYPE", "FULL_STATE_DICT")`. `TrainableOnlySave` (lines 1086–1113) saves pruned `trainable_only.safetensors`, `pytorch_model_fsdp.bin`, `model.safetensors` (A4/SURV-1 name), then deletes full artifact scatters (`*.safetensors`, `*.distcp`, `*.bin`) keeping optimizer/scheduler/rng. Not ZeRO-3/DCP — FSDP2 FULL_STATE_DICT with pruned overwrite. **FIXED.**
+
+**F9 — router single-attach** ✅  
+`RouterLoadHook.attach` (lines 1242–1244): attaches ONCE to `Qwen4MoeTextExperts` only (not TopKRouter). Comment: "NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts the same routing decision." **FIXED.**
+
+**F10 — decontaminated frozen-suite scoring** ✅  
+`FrozenSuiteEvalCallback` (lines 1490–1645): loads manifest-listed components (W6), sha-verifies (U6/U8), applies 13-gram decontam via `scoring.decontaminate` with prebuilt index from RAW audited texts (Y5), applies cutoff gate (U4/V6), scores via `eval_runtime.score_exact_components`. Quarantine items KEPT (U6 policy), only hard_dropped excluded. `scoring.py` fixes: balanced-brace `\boxed{}` parser, `parse_cve_expected` tightened regexes, `judge_prompt` no ground-truth leakage. **FIXED.**
+
+**F11 — entry forwarding includes --resume** ✅  
+`sagemaker_entry_qwen4.py` lines 170–171: `if str(hp.get("resume", "false")).lower() == "true": cmd.append("--resume")`. And --resume is processed in `main()` lines 2447–2455: scans output_dir for checkpoint-* dirs, picks latest. Default FRESH (no auto-resume). **FIXED.**
+
+**F12 — manifest regen + null handling** ✅  
+`eval/manifest.json` has `null_expected_counts` (31/200 post unscoreable) and `scoring_null_handling`: "field_recall returns None for all-null-expected items; score_exact_components skips None." `score_time_holdout_recall` in `scoring.py` lines 53–71 skips fields where expected value is None. `eval_runtime.field_recall` (lines 130–136) skips None expected fields. **FIXED.**
+
+**F13 — cooldown continuation** ✅  
+`qlora_train_qwen4.py` lines 2476–2517: early stop detected → `num_decay = max(1, int(0.12 * eff_max_steps))`, resume best checkpoint, rebuild scheduler with cooldown horizon, save phase.json, collect cooldown checkpoints for soup. `lora_train_27b_v100.py` lines 463–496: identical pattern. Both use Y3 rank-safe scheduler replacement (no TOCTOU rename). **FIXED.**
+
+**F14 — DeltaW soups** ✅  
+`soup_delta_w()` lines 400–448: loads `adapter_model.safetensors` (LoRA) or `trainable_only.safetensors` (full_ft). For LoRA: reads `adapter_config.json` for r/alpha, computes `dw = scaling * (B @ A)` with `scaling = lora_alpha / r`, averages across checkpoints. For full_ft: averages trainable weights directly (linear). W7 strips `base_model.model.` prefix in 27B path. **FIXED.**
+
+---
+
+## (2) NEW DEFECTS INTRODUCED BY THIS BATCH
+
+### 🔴 DEFECT 1: `restore_masters` non-uniform sharding corruption (Z1)
+
+**File:** `code/qlora_train_qwen4.py`, lines 1188–1193
+
+**Code:**
+```python
+n = local.shape[0]
+rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+m.to_local().copy_(full[rank * n:(rank + 1) * n].to(local.dtype))
+```
+
+**Defect:** FSDP2's DTensor `[Shard(0)]` shards the first dimension. When `N` (total elements) is not divisible by `W` (world size), ranks get different local sizes: rank r gets `N // W + (1 if r < N % W else 0)`. But the slicing `full[rank * n:(rank + 1) * n]` assumes EVERY rank has the same `n`. With uneven sharding, this produces **overlapping + missing regions** in the data:
+
+**Example (pluto 3-rank, N=8192):**
+- rank 0: n=2731 (N//3 + 1 because 0 < 8192%3=2), copies `full[0:2731]`
+- rank 1: n=2731, copies `full[2731:5462]` — correct only by coincidence (2731 = 0's n)
+- rank 2: n=2730 (N//3), copies `full[2*2730:3*2730] = full[5460:8190]` — **overlaps** rank 1's last 2 elements (5460 vs 5462), and **misses** elements `8190:8192`
+
+**Failure scenario:** Full-FT multi-rank (e.g., 4× L40S or 3× V100 pluto) with any trainable parameter whose total element count is not perfectly divisible by world_size. The last 1–3 params in the saved masters.pt file will have corrupted weights after restore. This corrupts the checkpoint resume path for full_ft runs.
+
+**Severity:** Data corruption on every full_ft multi-rank resume. Not a crash; silently wrong weights.
+
+---
+
+### 🔴 DEFECT 2: `TrainableOnlySave` calls `get_model_state_dict` with `ignore_frozen_params=True` but this is a COLLECTIVE call across all ranks, yet only rank0 saves
+
+**File:** `code/qlora_train_qwen4.py`, lines 1075–1079
+
+**Code:**
+```python
+sd = get_model_state_dict(
+    self.trainer.model,
+    options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True,
+                             cpu_offload=True, ignore_frozen_params=True))
+if not acc.is_main_process:
+    return  # rank0-only continues, non-rank0 returns early
+```
+
+**Defect:** `get_model_state_dict` with `full_state_dict=True` is a **collective** call — ALL ranks must participate. The function gathers full tensors from all shards. However, `ignore_frozen_params=True` is passed. If `broadcast_from_rank0=True` is also passed, rank0 broadcasts the full state dict after gathering. But non-rank0 ranks still participate in the collective. The `if not acc.is_main_process: return` correctly exits after the collective call. So this is technically correct — all ranks call `get_model_state_dict`, rank0 saves. The defect is potential confusion: if `broadcast_from_rank0` were ever False, non-rank0 ranks would call the collective then exit without consuming the result, which is fine. **Actually not a functional defect after re-analysis. RETRACTED.**
+
+---
+
+### 🔴 DEFECT 3: `CadenceCallback.on_evaluate` logs ALL metrics via `trainer.log(dict(metrics))` BEFORE checking `GENERAL_KEY`, causing duplicate log entries for every domain eval
+
+**File:** `code/qlora_train_qwen4.py`, lines 1323–1334
+
+**Code:**
+```python
+def on_evaluate(self, args, state, control, metrics, **kwargs):
+    for k, v in list(metrics.items()):
+        if k.startswith("eval_val_") and k.endswith("_loss"):
+            metrics[k.replace("_loss", "_ppl")] = math.exp(v)
+    if self.trainer is not None:
+        self.trainer.log(dict(metrics))  # <-- logs ALL metrics including loss values
+    if self.GENERAL_KEY in metrics:
+        ...
+        metrics["eval_general_512_ppl"] = ppl
+        ...
+        self.trainer.log({"general_512_ppl": ppl, ...})  # <-- ALSO logs injected metrics
+```
+
+**Defect:** `Trainer.evaluate` ALREADY logs the metrics dict (with loss values) via `self.log` inside the evaluate loop. Then `CadenceCallback.on_evaluate` fires and calls `self.trainer.log(dict(metrics))` AGAIN, duplicating every domain loss and metric in `log_history`. The injected metrics (`eval_general_512_ppl`, `general_512_ppl`) are logged a second time in the later `self.trainer.log({...})` call.
+
+**Failure scenario:** Every eval step produces 2× log entries for domain losses and 2× for injected metrics. WandB/MLflow logs have duplicate entries. Not a training correctness issue but pollutes log_history (may confuse metric_for_best_model loading on resume if the duplicate confuses best-ckpt selection).
+
+**Severity:** Moderate — log pollution, not training correctness.
+
+---
+
+### 🔴 DEFECT 4: `FrozenSuiteEvalCallback` secqa is converted to report_only via name check (`"secqa" in name.lower()`) but the manifest component key is `public_ood/secqa_v2_test` — the name check includes "secqa" correctly, but SecQA items still appended to self.suite, and `score_exact_components` returns `{"metric": "report_only", "value": None}` for them, meaning they show up as `suite_public_ood/secqa_v2_test: None` in logs
+
+**File:** `code/qlora_train_qwen4.py`, lines 1490–1530 and `eval/eval_runtime.py` lines 51–57
+
+**Defect:** The `FrozenSuiteEvalCallback.__init__` at lines 1522–1528 loads ALL manifest components (including secqa) into `self.suite`. Then `on_save` calls `score_exact_components` which at lines 147–148 of `eval_runtime.py` checks `if "secqa" in name.lower(): ... value=None`. But the secqa items are STILL generated (calling `batch_generate` on them), consuming VRAM and time, and their scores appear in logs as `None` which is noise.
+
+**Failure scenario:** Wastes ~100 generation calls + VRAM at every save point for a component whose score is always `None`. Not a crash but a waste of resources.
+
+**Severity:** Low — wasted generation cost at each save.
+
+---
+
+### 🔴 DEFECT 5: 27B path `GeneralGuardCallback.on_evaluate` does NOT deduplicate per-step calls like the 35B `CadenceCallback` does
+
+**File:** `code/lora_train_27b_v100.py`, lines 101–117
+
+**Code:**
+```python
+def on_evaluate(self, args, state, control, metrics, **kwargs):
+    if self.KEY not in metrics:
+        return
+    ppl = math.exp(metrics[self.KEY])
+    ...
+    metrics["eval_general_512_ppl"] = ppl
+    metrics["eval_general_512_regression"] = regress
+    if self.trainer is not None:
+        self.trainer.log({"eval_general_512_ppl": ppl, ...})
+    if regress > 0.02:
+        control.should_training_stop = True
+```
+
+**Defect:** `EarlyStopOnGeneral` at lines 120–128 deduplicates by global_step. But `GeneralGuardCallback` does NOT. If `on_evaluate` fires multiple times for the same step (which Trainer.evaluate does when eval_dataset is a dict — once per domain key), the GeneralGuardCallback will fire every time, logging duplicate injected metrics and re-checking the regression threshold. The `if self.KEY not in metrics: return` protects against non-general domain calls, but if the same eval step fires the general domain evaluation call N times (possible with dict eval), it will fire N times.
+
+Actually, looking at the Trainer code (5.27.1), `evaluate` with a dict eval_dataset calls `self.evaluate` recursively once per key, and on each call fires `on_evaluate` callbacks. So the general domain callback would fire once (only when `eval_val_general_512_loss` is in metrics). The duplication issue is only if there's a nested evaluate call for the same key. But looking at the 35B code, `CadenceCallback` fires on EVERY domain call (line 1326–1328 computes PPL for all domain keys) — this is intended. The 27B `GeneralGuardCallback` only fires when its KEY is present. So this is not actually a defect. **RETRACTED.**
+
+---
+
+### 🔴 DEFECT 6: `apply_ac_wrappers` uses `setattr` on the parent module to replace wrapped layers, but `_checkpoint_wrapped_module.` prefix changes FQNs, and the `fsdp2_wrap` regex `"^(?:base_model\.model\.)?model\.language_model\.layers\.\d+$"` may fail to match AC-wrapped modules
+
+**File:** `code/qlora_train_qwen4.py`, lines 580–594 and 604–605
+
+**Code:**
+```python
+# apply_ac_wrappers (lines 580-594):
+for n, layer in layers:
+    wrapped = checkpoint_wrapper(layer, ...)
+    *path, last = n.split(".")
+    for part in path:
+        mods_parent = getattr(mods_parent, part)
+    setattr(mods_parent, last, wrapped)
+
+# fsdp2_wrap regex (line 605):
+layer_re = re.compile(r"^(?:base_model\.model\.)?model\.language_model\.layers\.\d+$")
+layers = [(n, m) for n, m in mods.items() if layer_re.fullmatch(n)]
+```
+
+**Defect:** `setattr(mods_parent, last, wrapped)` replaces the layer module with the wrapped version. After this, `model.named_modules()` returns the wrapped module under the SAME name (e.g., `model.language_model.layers.0`). The `_checkpoint_wrapped_module.` prefix appears inside the wrapped module's children, not the layer name itself. So `model.named_modules()` still has `model.language_model.layers.0` as a key (pointing to the CheckpointWrapper), and its type is `CheckpointWrapper`, NOT `Qwen4MoeTextDecoderLayer`. The fsdp2_wrap regex matches by name, which should still find `model.language_model.layers.0`. But the type check at line 613 `cls_names != {expected_cls}` would fail because the type is now `CheckpointWrapper`, not `Qwen4MoeTextDecoderLayer`.
+
+However, looking at line 613: `if expected_cls and cls_names != {expected_cls}` — `expected_cls` is only set when `--fsdp-layer-cls` is passed. So by default, the type check is skipped. The `cls_names` set is printed for informational purposes. So this is not a crash.
+
+But the `fully_shard` call at line 620 wraps the CheckpointWrapper module. For FSDP2, wrapping a CheckpointWrapper is fine — FSDP2 wraps whatever module you give it. The ignored_params filtering still works because we check param FQNs ending with PLE_PARAM_SUFFIX. **Not a defect after all** — the regex still matches by name, and FSDP2 works on any module.
+
+**RETRACTED.**
+
+---
+
+### 🔴 DEFECT 7: `assert_merge_complete` on the T2 audited-files path checks a default `--corpus` path that doesn't exist, and its `.done` sibling check fails silently
+
+**File:** `code/qlora_train_qwen4.py`, lines 522–538
+
+**Code:**
+```python
+def assert_merge_complete(corpus_path, marker=None):
+    cands = ([marker] if marker else [])
+    if corpus_path:
+        cands += [os.path.join(os.path.dirname(os.path.abspath(corpus_path)), "MERGE_QWEN4_DONE"),
+                  corpus_path + ".done"]
+    found = next((c for c in cands if c and os.path.exists(c)), None)
+```
+
+**Defect:** On the T2 audited-files path (`--train-texts`), `--corpus` still has its default value of `/opt/ml/input/data/training/combined_qwen4_corpus.jsonl`. This file does NOT exist on the developer's machine. The function computes `os.path.dirname(os.path.abspath("/opt/ml/input/data/training/combined_qwen4_corpus.jsonl"))` which is a valid directory path that doesn't exist either. The directory check for MERGE_QWEN4_DONE in that non-existent directory silently passes (no error because `os.path.exists` returns False, not an exception). Then it falls back to the `marker` argument which defaults to the repo sentinel `eval/MERGE_QWEN4_DONE`.
+
+The fallback works, but the error message `"MERGE GATE ABORT: no MERGE_QWEN4_DONE marker for %s (looked: %s)"` would show the non-existent default corpus path, which is confusing.
+
+**Failure scenario:** If `--merge-done-marker` is not set AND the repo's `eval/MERGE_QWEN4_DONE` sentinel doesn't exist (e.g., running from a different working directory or copied subset), the gate would abort with a confusing error message pointing to a non-existent SageMaker path.
+
+**Severity:** Low — confusing error messages in edge case.
+
+---
+
+### 🔴 DEFECT 8: `MastersSaveCallback` saves `inner_state.pt` by calling `full_tensor()` on ALL state tensors (including `exp_avg`, `exp_avg_sq`), but these are SHARDED DTensors and the full `full_tensor()` gather is COLLECTIVE — all ranks call it, rank0 saves. However, the save path at line 1155 uses `torch.save` which serializes CPU tensors. For 4-rank full_ft, exp_avg + exp_avg_sq for 1.326B params ≈ 2 × 4 bytes × 1.326B ≈ 10.6 GB saved to disk per checkpoint.
+
+**Defect:** This is not a code bug but a **size/performance issue**. The `inner_state.pt` file for full_ft is ~10.6 GB per checkpoint. With `save_total_limit=6`, that's ~63 GB of optimizer state alone. The comment at line 1861 says "fp32 states shard comfortably" (referring to in-memory sharding), but the PRUNED SAVE of full optimizer state is 10× larger than the "~0.7 GB" stated for LoRA. The SageMaker volume sizing (sagemaker_entry_qwen4.py line 206–210) calculates `_pruned_gb = 8` (full_ft) × `_limit` + 20, for a total of ~68 GB for limit=6. The optimizer state alone consumes most of this, leaving little for checkpoints.
+
+**Failure scenario:** SageMaker EBS volume runs out of space during training if multiple checkpoints are saved. Or worse, silently overwrites previous checkpoints because `save_total_limit` deletes old ones, but the new checkpoint write may fail mid-write.
+
+**Severity:** High on AWS with default EBS sizing. The `_vol_gb` calculation (line 210) estimates `8*6+20=68 GB` but `inner_state.pt` is already ~10.6 GB × 6 = 63 GB, leaving only 5 GB for the other files.
+
+---
+
+## (3) RANK REMAINING LAUNCH BLOCKERS
+
+| Blocker | Source | Status |
+|---|---|---|
+| **Defect #1: `restore_masters` uneven shard corruption** | `qlora_train_qwen4.py:1192` | **OPEN** — full-FT multi-rank resume corrupts last 1–3 params |
+| **Defect #8: Optimizer state storage overrun** | `qlora_train_qwen4.py:1155` + sagemaker_entry_qwen4.py:210 | **OPEN** — ~10.6 GB per checkpoint, volume sizing wrong |
+| AWS GPU quota (ml.g6e.12xlarge) | Support cases 179721918700874, 179721918800769 | PENDING |
+| AWS GPU quota (ml.g6e.4xlarge) | Support case 179721918700874 | PENDING |
+| `restore_callback_states_from_checkpoint=True` requires transformers 5.27.1 | Codex pin | Pinned in requirements |
+| fla 0.6.0 + triton 3.5.0 on sm70 | CLOSED on pluto (FP16_OK) | Not a blocker |
+| Win11 VM removed (CJ-authorized) | Confirm pluto resources | DONE (119 GiB free) |
+| pluto checkpoint: `dataloader_num_workers=0` | In code | DONE |
+| Heretic base re-baseline (N10) before arms | Running ppl/general/gsm8k baselines | DONE per manifest |
+| `selection_hash == audit_v2` or abort | Need `--audited-selection-hash` | MUST supply before launch |
+
+**Verdict: 2 code-blocking defects remain (Defect 1 + Defect 8). Round does NOT close clean.**
+
+---
+
+## (4) CODE DEFECTS vs LIVE-VERIFY GATE ITEMS
+
+### 👉 These are CODE DEFECTS (must be fixed in code):
+
+1. **Defect #1** — `restore_masters` uneven sharding: fix the slicing to use per-rank non-uniform offsets.
+2. **Defect #3** — `CadenceCallback` duplicate logging: remove the `self.trainer.log(dict(metrics))` call at line 1334 (metrics already logged by Trainer).
+3. **Defect #4** — `FrozenSuiteEvalCallback` wastes generation on secqa: add early skip in `on_save` before calling `_decontam_suite` or `batch_generate` for report-only components.
+4. **Defect #7** — `assert_merge_complete` confusing error: when `--corpus` default doesn't exist on T2 path, skip the non-existent path checks.
+5. **Defect #8** — Optimizer state storage: either prune `inner_state.pt` to `exp_avg` + `exp_avg_sq` at half precision, or increase volume size estimate to account for full optimizer state (~10.6 GB × save_total_limit).
+
+### 👉 These are LIVE-VERIFY items (declared, gate-checked at runtime, not code defects):
+
+| Live-verify item | Gate/checkpoint | Location |
+|---|---|---|
+| FSDP2 signatures (fully_shard accepts ignored_params as param sets) | Gate: runtime check | `fsdp2_wrap()` line 620, parameter OBJECTS at line 461–464 |
+| fla backend (hub CUDA kernel NOT pure-torch fallback) | Gate: `fla_kernel_gate()` | Lines 1025–1038 |
+| `ExportableState` 2-step resume (args/attributes contract) | Checkpoint: `restore_callback_states_from_checkpoint=True` | W4 at lines 1304–1321, 27B lines 97–114 |
+| NF4 sm70 (bnb Linear4bit nf4 + fp16 compute) | Gate: `v3-prep.sh` smoke (exit non-zero on fail) | `v3-prep.sh` python smoke |
+| fp16 overflow (non-finite loss/grads on 27B NF4 path) | Gate: `v3-prep.sh` overflow smoke | `v3-prep.sh` python check `torch.isfinite(loss)` |
+| Heretic re-baseline (N10 base scores before arms) | Manifest: recorded ppl/gsm8k | `manifest.json` `n10_heretic_base_rebaseline` |
+| Fused-head gate (GO/NO-GO static + dry micro-batch) | Gate: `fused_head_gate()` | Lines 930–1012 |
+| PLE CPU broadcast (gloo subgroup) | Gate: runtime at line 2276 | Lines 2274–2290 |
+| Cooldown decay endpoint = min_lr | Gate: TODO(live-verify) at line 2487–2488 | Needs unit test |
+| GLOO CPU subgroup on 4-rank AWS | TODO(live-verify) at line 2278 | Only tested on 3-rank pluto |
+| Generation harness (model.generate per component) | TODO(live-verify) at line 1496 | Not wired for non-setup paths |
+
+**All live-verify items are properly gated with if/raise or separate smoke scripts. No code defect here.**
+
+---
+
+## Summary
+
+| Category | Count |
+|---|---|
+| ✅ Claimed fixes VERIFIED FIXED | 14/14 |
+| 🔴 NEW code defects found | 5 (Defects 1, 3, 4, 7, 8) |
+| 🔴 Blockers for launch | 2 (Defects 1, 8) |
+| ✅ Live-verify items (not defects) | 11 |
+
+**ROUND STATUS: NOT CLEAN.** Fix Defects 1 (`restore_masters` sharding) and 8 (optimizer state volume) before launch. Address Defects 3, 4, 7 as quality improvements.

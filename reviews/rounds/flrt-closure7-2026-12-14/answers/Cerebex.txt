@@ -1,0 +1,85 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1273
+
+# FLRT CLOSURE ROUND 7 — AUDIT VERDICT (@713dc1d)
+
+**Overall Grade: B− — "Fourteen fixes, one of them aimed at the wrong organ."**
+The batch is competent line-level work: 13 of 14 claimed fixes are genuinely in the tree. But the round **does not close clean**: the R2 "fix" swaps a CUDA broadcast for a CPU broadcast on a NCCL process group (hard crash on the 4-rank path), and U3 wires the *generalization guard to training data* — the exact failure class this entire D10 architecture exists to prevent. Silent, no abort, and it corrupts early-stop, best-model selection, and the forgetting guard in one stroke.
+
+---
+
+## Part 1 — Claimed-fix verdicts
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED (with a false-rationale annotation)** | Upcast confined to trainable params: `code/qlora_train_qwen4.py:311`; frozen base untouched (`:306-309`). Caveat: see defect **D7-6** — the U7 comment misstates FSDP2 `MixedPrecisionPolicy` semantics, so the memory math and the double-master scheme rest on a wrong premise. |
+| 2 | rank0-only load | **FIXED** | `code/qlora_train_qwen4.py:1744-1748` (non-rank0 `init_empty_weights` + `from_config`), rank0 `from_pretrained` (`:1750`); PLE meta-skip at `:569` (R1). |
+| 3 | uniform val carve | **FIXED (raw branch only)** | `code/qlora_train_qwen4.py:1848-1853` (shuffle→head carve→weighted train from remainder); 27B mirror `code/lora_train_27b_v100.py:284-288`. The audited branch has **no carve** — see **D7-5**. |
+| 4 | D10 gates in 27B trainer | **FIXED** | Shared-helper import + gates: `code/lora_train_27b_v100.py:263-302` (merge gate 265, holdout 275-278, pre-cutoff 281-282, selection hash 301-302, U3 guard 307-317 — the guard itself is defective, see D7-1). |
+| 5 | prune non-empty guard | **FIXED** | `code/qlora_train_qwen4.py:1057-1059`: `if not keep: raise` **before** `save_file`/delete — data-loss path closed. |
+| 6 | dead flags wired | **FIXED** | `code/sagemaker_entry_qwen4.py:165-166` forwards `general_val_corpus/val_corpus/gsm8k_val/frozen_suite_dir/shelf_weights`; `--resume` at `:172`. |
+| 7 | pre-cutoff hard abort | **FIXED** | `code/qlora_train_qwen4.py:1823-1826`, `code/lora_train_27b_v100.py:280-281`, `scripts/v3_subset.py:28-30` — supplied-but-missing raises in all three. |
+| 8 | ZeRO-3 purge | **FIXED** | Grep of `code/` for ZeRO/DeepSpeed/zero_3: only stale doc/comment text survives (`docs/QWEN4-35B-TRAINING-PLAN.md:50`, `code/qlora_train_qwen4.py:908`); zero config references. Env pins FSDP2 (`:1714-1717`). |
+| 9 | router single-attach | **FIXED** | `code/qlora_train_qwen4.py:1108` hooks `Qwen4MoeTextExperts` only (TopKRouter dropped; NEW-6 comment `:1104-1107`). The NEON-UPDATED-FILES copy at `:1002` still double-hooks — that tree is not the committed one; do not cite it as current. |
+| 10 | decontaminated frozen-suite scoring | **FIXED as wired, with a crash hazard** | `code/qlora_train_qwen4.py:1363-1425`: recursive sha-verify (U8), fail-closed mismatch (U6), decontam-vs-selected-texts, quarantine-kept+flagged, U4 cutoff gate. Crash hazard at `:1390` — see **D7-3**. |
+| 11 | entry forwarding incl --resume | **FIXED** | `code/sagemaker_entry_qwen4.py:172` + audited-file forwarding `:154-156`. |
+| 12 | manifest regen + null handling | **FIXED** | `eval/manifest.json:532/534/635` — audit_v2 `selection_hash` binds the real selection and matches the top-level hash; `null_expected_counts` + `scoring_null_handling` present. Stale internal strings — see **D7-8**. |
+| 13 | cooldown continuation | **FIXED (two edges)** | Both trainers: `code/qlora_train_qwen4.py:2203-2238`, `code/lora_train_27b_v100.py:386-412`; scheduler rebuild `_cooldown_mode` `:1315-1325` / `:146-148`. Edges: **D7-7**. |
+| 14 | DeltaW soups | **FIXED** | `code/qlora_train_qwen4.py:419` (`scaling * (B @ A)`, config-derived scaling), wrapper-prefix strip `:381-386`, full_ft soup via `trainable_only.safetensors` `:401-404` wired `:2269-2271`; soup-before-cleanup ordering `:2254-2261`. |
+
+---
+
+## Part 2 — NEW defects introduced/surviving in this batch (max 8)
+
+**D7-1 (HIGH, silent) — The general guard is training data.** `code/qlora_train_qwen4.py:1913-1924` and `code/lora_train_27b_v100.py:307-317`: when `--general-val-corpus` is absent, `general_512` is carved from `--replay-texts` — the audited Wikipedia replay. But the audited `train_texts.jsonl` is "main+replay **merged**, 39992 rows" (`eval/manifest.json:633`) — every replay row is trained on (`code/qlora_train_qwen4.py:1795-1801` merges it into `train_ds`). So `val_general_512 ⊂ train`. **Failure scenario:** metric_for_best_model (`eval_general_512_ppl`, `:1548`-area config), EarlyStopping, CadenceCallback's >2% regression hard-stop, and the GSM8K-adjacent forgetting guard all evaluate *training fit*; early stop never fires, best checkpoint = most-overfit step, and the manifest's `val_role` discipline is silently voided. **Trigger is the default launch config:** v3_subset emits only train/val/replay (`scripts/v3_subset.py:98`) — no general-val artifact exists anywhere in the audit, so the operator is *forced* into the contaminated branch or must invent a file outside the frozen audit. Both trainers affected.
+
+**D7-2 (HIGH, hard crash) — NCCL cannot broadcast CPU tensors.** `code/qlora_train_qwen4.py:2041` and `:2051`: `broadcast_object_list(..., device=torch.device('cpu'))` on the default process group. Under `PartialState()` with 4 GPUs the backend is NCCL; NCCL rejects CPU tensors — the R2 change ("CPU not CUDA (38GiB)") converts a VRAM concern into a guaranteed `RuntimeError` at the first 4-rank FSDP2 launch, right after `fsdp2_load_full_state_dict`. Secondary: even on a gloo group, pickling a 38 GiB tensor into `object_list` adds ~38 GiB transient host RAM on rank0 *on top of* the 113 GiB preflight budget — `PLE_RECEIVE_GIB=40` budgets the receiver only. Correct fix: dedicated gloo subgroup (or partitioned scatter), and count the sender-side pickle spike in the preflight.
+
+**D7-3 (MEDIUM-HIGH, crash when suite wired) — `_decontam_suite` reads a column TRL packing likely deletes.** `code/qlora_train_qwen4.py:1390`: `self.trainer.train_dataset["text"]`. Under trl 1.20 with `packing=True/bfd`, `train_dataset` is the tokenized dataset (input_ids + seq lengths); the `text` column is not guaranteed to survive → `KeyError` at the **first save point (step 100)**. The call sits *outside* the `try` in `on_save` (`:1429-1434`) — unlike the scoring call, it is not non-fatal; the run dies mid-training. Also unguarded: the 13-gram index build runs on **every rank** at first save (the `TODO(perf)` at `:1897-1899` admits it) — 4× the ~1-2 GB index and 4× the CPU burn, on a 113 GiB-tight host.
+
+**D7-4 (MEDIUM, conditional crash) — 27B `val_gsm8k` wired without schema normalization.** `code/lora_train_27b_v100.py:320` inserts the gsm8k file into `eval_dataset` for loss-based eval with `dataset_text_field="text"`. The frozen gsm8k artifacts use `question`/`answer` (the runtime's own accessor `it.get("text") or it.get("question")` at `eval/eval_runtime.py` proves it) → `KeyError` in SFT dataset prep at first eval (step 50) whenever `--gsm8k-val` is passed. The 35B trainer correctly does *not* do this; the 27B imitated the dict-eval pattern without the text-field guard.
+
+**D7-5 (MEDIUM, silent) — Audited-branch val fallback overlaps train.** `code/qlora_train_qwen4.py:1793` (and 27B `:270-272`): if `--val-texts` is omitted, `val_ds = train_ds.select(range(...))` — val is a *subset of train*, not a carve. No warning, no abort. Same failure class as D7-1: early-stop signal = training loss. The manifest documents `--val-texts` as the intended path, but "intended" is not "enforced" — this batch's whole thesis was fail-closed gates, and this branch fails open.
+
+**D7-6 (LOW-MED) — The fp32-master scheme is built on a false premise and is redundant.** `code/qlora_train_qwen4.py:1218-1224` and `:2066-2075` assert FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` "casts trainable FSDP shards to bf16." It does not — `param_dtype` casts the *unsharded compute copy*; sharded params keep their pre-wrap dtype, which here is fp32 because of `:311`. Consequences: (a) fp32-master already exists natively; `Fp32MasterOptimizer` (`:1282-1298`) adds a second 1.33 GB/card fp32 DTensor copy + a per-step copy-back — pure overhead; (b) `T7_SHARD_EVIDENCE` (`:2075`) prints "bf16 expected" while the shard will print `float32` — the gate's own evidence line contradicts its expectation, proof the mechanism was never run; (c) `optim="adamw_bnb_8bit"` (`:1652`, `:2000`) is dead code for full_ft — `create_optimizer` overrides it unconditionally. Moot for single-card (105.9 GiB base cannot load on 80 GB anyway), but it means the "8-bit opt keeps 1×A100 feasible" narrative in the config was never the executed path.
+
+**D7-7 (LOW-MED) — Cooldown is not anneal-guaranteed.** (a) `EarlyStoppingCallback` state (patience counter, `_last_step`) survives from the stable phase into cooldown (`code/qlora_train_qwen4.py:1129-1146`, 27B `:111-124`); after resume-from-best, the first cooldown eval ties best → counter increments → cooldown can early-stop before LR reaches min_lr, defeating the NEON #1 "mandatory anneal to min_lr" invariant this block was written to enforce. (b) T3 phase tagging `:2232` / 27B `:408` writes `phase.json` from **all ranks** unguarded — identical-content concurrent writes on a shared FS; benign in content, still an unguarded multi-writer in a file the soup phase-classification depends on.
+
+**D7-8 (LOW, hygiene) — The manifest contradicts itself.** `eval/manifest.json:451` still gates on "host-RAM>=76.3GiB" (code: 113.0, `:147`); `:455` says audit_v2 "PENDING" while `:534` records it complete; `current_pin` (`:491`) says triton 3.4.0 pending while `:498` says pinned 3.5.0. A frozen manifest that simultaneously asserts pending and done is not a frozen record — whichever claim a future auditor reads first, the artifact supports both.
+
+---
+
+## Part 3 — Ranked launch blockers
+
+1. **D7-2** — binary crash; the 4-rank FSDP2 path cannot pass checkpoint construction. Nothing downstream runs until this is fixed.
+2. **D7-1** — does not stop the job; stops it from *meaning anything*. Early stop, best-model selection, and the forgetting guard are computed against training data under the default launch configuration. This is a launch blocker for run **validity**, not liveness.
+3. **D7-3** — mid-run crash at step 100 whenever `--frozen-suite-dir`/`--gsm8k-val` is wired, which the plan mandates. Uncaught exception → job death ~2 hours in.
+4. **D7-4** — conditional (27B + `--gsm8k-val`) crash at step 50.
+5. **D7-5** — silent validity defect in the fallback branch.
+6. **D7-7** — invariant erosion (cooldown anneal, phase-tag race).
+7. **D7-6** — cost/consistency, not correctness of training math.
+8. **D7-8** — provenance hygiene.
+
+## Part 4 — Code defects vs gate-time live-verify
+
+**Code defects (this round):** D7-1 through D7-8 above.
+
+**Declared gate-time live-verify (correctly deferred, still open):** FSDP2 signatures (`fsdp2_load_full_state_dict` arity incl. `original_sd=None` on non-rank0, `:2035-2037`); fla backend attribute (`:992-1010`); ExportableState 2-step resume (`CadenceCallback.state/from_state`, `:1155-1195`); NF4 sm70 (**CLOSED** — manifest `NF4_SM70: FP16_OK`); fp16 overflow (**CLOSED** — `FP16_27B_SMOKE_OK loss=2.6929, 23.57GiB`); Heretic re-baseline (**OPEN**, N10 — non-code, must precede any arm comparison).
+
+**Live-verify items the round did NOT declare but must add:**
+- TRL 1.20 dict-eval: per-domain `on_evaluate` ordering and whether the injected `eval_general_512_ppl` actually reaches `state.best_metric` for `load_best_model_at_end` — if not, best-model loading degrades *silently*.
+- `Fp32MasterOptimizer.step` on DTensor masters + shard copy-back — **never exercised by the gates**: `create_optimizer` runs only at `train()`, so `--setup-only`/`--time-step` test fwd/bwd and skip the entire optimizer path, including the T7 assertion it claims to enforce. First contact is step 1 of a paid run.
+- Fused-head `co_name` check against the FSDP2-wrapped root (trl patch vs `fully_shard` ordering, `:901-941`).
+- `FSDP_CPU_RAM_EFFICIENT_LOADING=true` coexisting with the manual rank0-only load (`:1716`).
+
+---
+
+**Citation audit.** Unverifiable from this snapshot and still load-bearing: `trainer.py:2899-2908` per-domain evaluate, `optimization.py:331-334/505` WSD clamping, peft#4161/#4247/#3942, bnb#1849/#2162, transformers#51981, arXiv:2407.01906/2405.09673/2608.31036. These are in-universe codex citations; they remain assertions until the gates print their evidence.
+
+**Mandatory revision requirements before this round can close clean:**
+1. Fix D7-1: emit a held-out `general_val.jsonl` (512 Wikipedia chunks excluded from the audited selection, bound into audit_v2's selection_hash) and make `--general-val-corpus` **required** on real runs; delete the replay_texts fallback or reduce it to a loud `--allow-train-guard` escape hatch.
+2. Fix D7-2: gloo subgroup for both broadcasts, and add sender-side pickle RAM to the preflight budget.
+3. Fix D7-3/D7-4: capture train texts pre-TRL-patching (or build the index in `main()` before trainer construction, rank0+broadcast), and normalize the gsm8k val file to a `text` column or exclude it from loss-eval.
+4. Fix D7-5: hard-abort (or loud warn + explicit override) on the val⊆train fallback.
+5. Make the setup gate actually instantiate the optimizer so T7/D7-6 claims are gate-checked, and reconcile the manifest's self-contradictions (D7-8).
+
+Round 7 verdict: **NOT CLEAN** — two blockers survive (one liveness, one validity). The NEON-UPDATED-FILES/ tree contains stale pre-fix copies (e.g. double router hook at `NEON-UPDATED-FILES/code/qlora_train_qwen4.py:1002`); anyone diffing against the wrong tree will "re-find" fixed defects and miss the live ones. Read the committed tree only.

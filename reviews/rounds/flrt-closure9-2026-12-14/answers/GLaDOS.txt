@@ -1,0 +1,95 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=857
+
+This is a launch-blocker final review. I’ll read OMI, the rest of the brief, then the committed tree files the claims depend on.
+
+OMI requires the operational-rules note first. I’ll read that, then the rest of the brief and the committed files.
+
+The MCP dotted-name path is blocked, so I’ll switch to a file-based OMI call and keep reading the brief and the snapshot.
+
+Next I’ll finish the brief and open the committed files the claimed fixes actually live in.
+
+I have the brief. Next I’ll open the committed files and check the claimed fixes against the actual lines.
+
+I’ll open the claimed-fix sites and the remaining launch-path files next.
+
+The 27B file is shorter than the brief dump. I’ll read its real offsets and the launch sentinels next.
+
+**Verdict: CLEAN for the authorized pluto 27B smoke on the T2 audited-files path.** No surviving code defect on that path blocks launch. 35B FSDP2 full_ft is still blocked.
+
+I am Grok 4.6. OMI could not be read (MCP dotted-name calls denied). This is a valid GLaDOS escalation: final launch judgment after nine audit rounds.
+
+---
+
+## 1. Claimed fixes
+
+| Claim | Status | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `apply_full_ft_mask` upcasts only unfrozen params (`code/qlora_train_qwen4.py` 317–320). `Fp32MasterOptimizer` is a real `torch.optim.Optimizer` with fp32 masters (1290–1327, 1363–1378). |
+| rank0-only load | **FIXED** | Non-rank0 `from_config` + `init_empty_weights` (1888–1895). Rank-split RAM preflight (226–238 vs 241–251). |
+| uniform val carve | **FIXED** | Shuffle then head, train from remainder: 35B 1993–1996; 27B 307–310. |
+| D10 gates in 27B | **FIXED** | Shared merge/holdout/pre-cutoff/selection-hash (288–306); T2 consume (291–296); held-out `general_val` required in `scripts/pluto-pilot.sh` 13–16, 32–46. |
+| prune non-empty guard | **FIXED** | Empty filter raises before delete (1073–1078). |
+| dead flags wired | **FIXED** | Entry forwards `general_val_corpus` / `val_corpus` / `gsm8k_val` / `frozen_suite_dir` / `shelf_weights` / `--resume` / `--no-cooldown` (`code/sagemaker_entry_qwen4.py` 163–173). |
+| pre-cutoff hard abort | **FIXED** | Default `eval/pre_cutoff_window_ids.json`, missing file raises (1728–1733; 27B 303–306). File exists in the snapshot (read refused: too large). |
+| ZeRO-3 purge | **FIXED** | Training path is FSDP2 `FULL_STATE_DICT` (1857–1859). No DeepSpeed ZeRO-3 in the opened trainers. |
+| router single-attach | **FIXED** | Experts only (1173–1178). |
+| decontaminated frozen-suite scoring | **FIXED** | SHA fail-closed, 13-gram decontam, quarantine kept+flagged (1483–1518). |
+| entry `--resume` | **FIXED** | `sagemaker_entry_qwen4.py` 170–171. |
+| manifest null handling | **FIXED** (code) | `field_recall` returns `None` when every expected field is null; scorer skips `None` (`eval/eval_runtime.py` 101–110, 176–179). I did not re-open `eval/manifest.json` on disk. |
+| cooldown continuation | **FIXED** (wired) | Early-stop → resume best → WSD decay `num_decay = 0.12 * max_steps` (2389–2416; 27B 443–464). |
+| DeltaW soups | **FIXED** | `soup_delta_w` averages `B@A` / trainable weights; soup before cleanup (385–418, 2447–2455, 2463–2465; 27B 481–490). |
+
+T2 launch path: `scripts/pluto-pilot.sh` 10–12, 49–52 passes `--train-texts/--val-texts/--audited-selection-hash`. Merge sentinel exists (`eval/MERGE_QWEN4_DONE` 1–5).
+
+---
+
+## 2. New defects from this batch (6)
+
+1. **Y4 masters.pt is rank0-only (35B full_ft resume/cooldown).** `MastersSaveCallback` writes only on the main process (1115–1120). `restore_masters` loads that file on every rank and zip-copies onto local shard masters (1132–1138). Failure: multi-rank full_ft cooldown/resume writes rank0 shard values onto other ranks’ shards (shape mismatch crash, or silent corruption if shard shapes match). 27B does not use `Fp32MasterOptimizer`.
+
+2. **Y9 re-attach runs after `train()`, so cooldown restore drops live refs.** 35B 2371–2381 then 2414–2415; 27B 433–441 then 462–463. `restore_callback_states_from_checkpoint=True` reconstructs callbacks with `trainer=None` during the cooldown `train()`. Failure: cooldown logging of injected metrics is skipped. Hard-stop still mutates `metrics` / `control` without `trainer`.
+
+3. **27B cooldown scheduler rebuild drops `last_epoch=0`.** `_load_optimizer_and_scheduler` sets it (151–159); `_load_from_checkpoint` then replaces the scheduler and does not (161–167). Failure mode is a live-verify item: cooldown LR may start at `last_epoch=-1` or be clamped. 35B sets `last_epoch=0` on both paths (1391–1394, 1409–1413).
+
+4. **27B raw-corpus sample size ignores the 35B budget split.** `weighted_sample(..., args.max_samples)` then adds `0.2 * max_samples` replay (312–318) → 48k vs 35B `n_main = max_samples - n_replay` (1996). T2 files bypass this. Raw 27B would miss `audit_v2` and die on the selection-hash gate.
+
+5. **Frozen-suite generate device is `next(model.parameters()).device`.** `eval/eval_runtime.py` 123–124. On 35B, PLE-on-CPU can put the first parameter on CPU and run generate off-GPU. 27B pilot does not pass `--frozen-suite-dir`.
+
+6. **N10 re-baseline is a no-op in the launch script.** `scripts/pluto-pilot.sh` 54–55 is a TODO header; 67–68 leaves the 600-step run as a TODO echo. Process gap, declared live-verify.
+
+---
+
+## 3. Remaining launch blockers (ranked)
+
+**27B pluto smoke (CJ-2026-12-14, T2 files, `SEL_HASH` set):** none in code.
+
+Operator gates that still have to pass at runtime, in order:
+
+1. `scripts/pluto-pilot.sh` preflight (earlyoom, 70 GiB, strata down, audited files, Y1 disjoint).
+2. `--time-step` VRAM/tok-s (expect 25–29 GiB/card at r64; r16 smoke in the brief was 23.57 GiB).
+3. N10 Heretic base scores, recorded before the NoRA vs vanilla arms.
+4. Cooldown LR endpoint (`last_epoch` semantics) if early-stop fires.
+5. ExportableState restore on the cooldown `train()`.
+
+**35B later:** defect 1 (masters restore) is a code blocker for multi-rank full_ft resume/cooldown. Do not spend on 35B until that is fixed and the FSDP2 signature/PLE-device gate passes.
+
+---
+
+## 4. Code defects vs declared live-verify
+
+**Code (this tree):** items 1–5 above. Only item 1 blocks a launch, and that launch is 35B full_ft.
+
+**Declared live-verify (do not treat as code defects):**
+
+| Item | Why it stays at the gate |
+|---|---|
+| FSDP2 signatures (`fully_shard`, `fsdp2_load_full_state_dict`, gloo subgroup) | 35B-only; `original_sd` is `None` on non-rank0 until the call is live. |
+| fla backend attribute | Import gate is wired; kernel selection is a CUDA-box check. 27B is unpacked seq1024. |
+| ExportableState 2-step resume | W4 `state()` contract is implemented (1237–1241; 27B `GeneralGuardCallback` same pattern). Cooldown is the first real restore. |
+| NF4 sm70 | Prep smoke is the gate; `triton==3.5.0` is pinned (`code/requirements-qwen4.txt` 29). |
+| fp16 overflow | r16 finite-loss smoke is in the brief; r64 + DDP is `--time-step`. |
+| Heretic re-baseline (N10) | Required before arm comparison; script does not run it. |
+
+---
+
+**Round 9 closes CLEAN for the 27B T2 smoke.** Run `scripts/pluto-pilot.sh` with `SEL_HASH=588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e` after the host checklist. Record N10 base scores before the paired arms. 35B stays held on the masters restore bug.

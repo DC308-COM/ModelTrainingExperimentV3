@@ -1,0 +1,47 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=213
+
+**Model:** deepseek-v4.1-flash, via the Alibaba Model Studio Token Plan through Codex.
+
+(OMI could not be read this session — the OMI MCP calls are cancelled in exec mode and the gate blocks on it; proceeding from the snapshot, per bootstrap fallback.)
+
+**Verdict:** No claimed fix is flatly "still-correct" (broken). The batch is structurally sound, but the tree does **not** close CLEAN: I found 8 surviving defects, two of which can crash a paid run, and several headline fixes are only as correct as gate-time behavior the snapshot can't prove.
+
+**Claimed Fixes — FIXED (with cited evidence)**
+- fp32-trainable-only upcast: `code/qlora_train_qwen4.py:320-330` unfreezes only target modules and upcasts only those; frozen base/whole-model fp32 path avoided. FIXED.
+- rank0-only load: `code/qlora_train_qwen4.py:2007-2020` (non-rank0 `from_config` under `init_empty_weights`, A1 attn/dtype parity). FIXED.
+- uniform val carve: `code/qlora_train_qwen4.py:2120-2123` shuffle→head val→weighted train; 27B parity `code/lora_train_27b_v100.py:330-334`. FIXED.
+- D10 gates in 27B: merge marker `lora_train_27b_v100.py:311`, holdout `:323-324`, pre-cutoff `:325-328`, selection hash `:375-376`, held-out general guard `:380-393`, suite decontam index `:437-442`. FIXED.
+- prune non-empty guard: `code/qlora_train_qwen4.py:1104-1108` raises before any delete. FIXED.
+- dead flags wired: all declared args are consumed (`--shelf-weights`, `--frozen-eval*`, `--merge-done-marker`, `--pre-cutoff-ids`, `--no-fsdp`, `--fsdp-layer-cls`, `--time-warmup/--time-reps`, `--resume`). FIXED.
+- pre-cutoff hard abort: 35B `:2093-2098`, 27B `:325-327`, `scripts/v3_subset.py:28-31`. FIXED.
+- ZeRO-3 purge: no `zero3/zero_3/deepspeed` config remains (only a comment at `:957`). FIXED.
+- router single-attach: `:1272-1276` hooks Experts only, once; fail-closed if no counts `:1285-1289`. FIXED (see D3 risk).
+- decontaminated frozen-suite scoring: `_decontam_suite` `:1592+` sha-verifies recursively, 13-gram decontams, keeps quarantine flagged; scoring routes manifest kinds. FIXED.
+- entry forwarding incl `--resume`: `code/sagemaker_entry_qwen4.py:170-173` (+time knobs `:206-209`, `--param-path` `:125-126`). FIXED.
+- manifest regen + null handling: `eval/eval_runtime.py:101-110` (`field_recall`→None), `check:164-168` report-only, `eval/manifest.json:474-486` (`null_expected_counts`, scoring_null_handling). FIXED.
+- cooldown continuation: `:2536-2593` (best resume, horizon=num_decay, last_epoch=0, phase tagging, barrier). FIXED **with N2 below**.
+- DeltaW soups: `soup_delta_w` `:397-460` computes `(alpha/r)*B@A`, averages DeltaW, non-empty gate; soup-before-cleanup `:2608-2616`. FIXED **with N5 below**.
+
+**New / surviving defects (max 8)**
+- N1 (code, blocks if flag used): `--fsdp-layer-cls` always aborts. `apply_ac_wrappers` replaces each layer with `CheckpointWrapper` (`:599-604`); `fsdp2_wrap` then reads `cls_names={"CheckpointWrapper"}` and raises against any `--fsdp-layer-cls` (`:621-627`). Passing the documented `Qwen4MoeTextDecoderLayer` fails. Default `None` hides it.
+- N2 (code, can crash paid run): cooldown resume `_load_from_checkpoint` calls `_load_optimizer_and_scheduler` and `create_scheduler(..., optimizer=self.optimizer)` (`:1518-1540`), but `_load_best_model` set `self.optimizer=None` at end of the stable phase (`:1497-1505`). If 5.27.1 invokes `_load_from_checkpoint` pre-optimizer (standard order), cooldown crashes after the stable spend. 27B variant also omits `last_epoch=0` in its `_load_from_checkpoint` (`lora_train_27b_v100.py:183-186`).
+- N3 (config): 27B `--nora` defaults **True** (`lora_train_27b_v100.py:216-218`, applied `:295-298`) while the manifest records NoRA **FALSIFIED** and VANILLA as winner. Launching without `--no-nora` runs the losing arm.
+- N4 (code): `FrozenSuiteEvalCallback` is not `ExportableState`; `best_gsm8k_acc` resets to None on resume, so the >2% GSM8K hard-stop baseline is lost across the stable→cooldown resume (first post-resume eval sets regress=0).
+- N5 (code, cosmetic gate): `soup_delta_w` "coverage" check `any(count[b] < 1 ...)` (`:458-459`) is a tautology — keys exist only when count≥1. Multi-checkpoint coverage is not actually asserted.
+- N6 (code, not on audited path): 27B raw path trains `max_samples` main **plus** replay (`lora_train_27b_v100.py:334,365`); 35B correctly uses `max_samples - n_replay` (`:2106-2107`). Overshoots the budget; only hit if audited files aren't passed.
+- N7 (code, non-fatal): `FrozenSuiteEvalCallback.on_train_end` judges on **every** rank (no `is_main_process` guard) → N duplicate judge calls and concurrent `json.dump` to the same path.
+- N8 (code, masked): non-rank0 RAM preflight omits `SENDER_PICKLE_GIB` (`:231` vs `:249`), under-budgeting the host by 38 GiB; only safe because rank0's stricter check aborts first on colocated hosts — breaks on non-colocated/multi-node.
+
+**Remaining launch blockers (ranked)**
+- B1 — N2 cooldown-resume optimizer ordering. Gate-test the 2-step resume (stable→cooldown) before any full run, or the cooldown phase crashes after spend.
+- B2 — Fused-head GO on the FSDP path. `fused_head_gate(trainer, batch=None)` (`:2391`) hard-aborts on `not go` (`:1035-1037`); for full_ft the "base" is the FSDP root, so the `co_name == "_fused_forward"` check is unproven and may false-NO-GO. Fail-closed, blocks pre-spend.
+- B3 — Router hook `top_k_index` location (E6). If absent from Experts input/output, it raises at the **first eval (~step 100)** — after paid steps. Prove counts captured at the gate.
+- B4 — FSDP2 surface: `StateDictOptions(ignore_frozen_params=True)` + `broadcast_from_rank0` + `fsdp2_load_full_state_dict` signature + gloo CPU subgroup init.
+- B5 — fla backend actually selected under `packing` (no pure-torch fallback) on the train path (`fla_kernel_gate` fires twice, `:2412`,`:2516`).
+- B6 — `--fsdp-layer-cls` (N1) and 27B `--nora` (N3) config landmines; fix before operators rely on them.
+
+**Code defects vs declared gate-time live-verify**
+- Code defects (fix in-tree or prove at gate first): N1, N2, N4, N5, N6, N7, N8; 27B `--nora` default (N3).
+- Declared gate-time live-verify (expected, not "closed"): FSDP2 signatures (B4), fla backend (B5), ExportableState 2-step resume (this is exactly N2 — treat as a gate, not a comment), NF4 sm70 + fp16 overflow (manifest shows PASS on r64/seq1024; re-confirm on delivery r32/seq768), Heretic N10 re-baseline, fused-head GO (B2), router top_k_index (B3).
+
+Net: the enumerated fixes land, but B1–B3 are real blockers to a CLEAN close.

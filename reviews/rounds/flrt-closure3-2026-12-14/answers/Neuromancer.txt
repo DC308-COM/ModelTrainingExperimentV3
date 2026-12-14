@@ -1,0 +1,292 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=45 finish=stop secs=481
+
+Now I have enough information for a thorough analysis. Let me compile my findings.
+
+---
+
+# FLRT CLOSURE ROUND 3 — VERIFICATION REPORT @ff35854
+
+## Part 1: Claimed-Fix Verification
+
+### ○ fp32-trainable-only upcast (**NEON a**)
+**FIXED.** `apply_full_ft_mask` lines 295–298:
+```python
+# NEON (a): upcast ONLY trainable modules to fp32 master (frozen base
+# stays bf16). Avoids the ~224 GiB/rank whole-model fp32 load.
+if p.dtype != torch.float32:
+    p.data = p.data.float()
+```
+Only the ~1.326B trainable params under `LORA_TARGETS`-matched modules get `.float()`. Frozen base stays bf16. MixedPrecisionPolicy at line 531 sets `param_dtype=bf16, reduce_dtype=fp32`, so FSDP2 compute sees the fp32 master on the sharded trainable slice. ✓
+
+### ○ rank0-only load (**NEON b**)
+**FIXED.** Lines 1569–1577:
+```python
+if use_fsdp and multi and RANK != 0:
+    from transformers import AutoConfig
+    from accelerate import init_empty_weights
+    _cfg = AutoConfig.from_pretrained(model_path)
+    with init_empty_weights():
+        model = Qwen4MoeForConditionalGeneration.from_config(_cfg)
+    rprint("rank%d meta-init from_config (no weight load)" % RANK)
+else:
+    model = Qwen4MoeForConditionalGeneration.from_pretrained(model_path, **load_kwargs)
+```
+rank1..N-1 do `from_config` under meta device (<1 GiB), never call `from_pretrained` which would load 113 GB each. Weight broadcast happens later at lines 1814–1815 via `fsdp2_load_full_state_dict`. Also, `RAM_PREFLIGHT_GIB = 113.0` skips non-rank0 (lines 218–220). ✓
+
+### ○ uniform val carve (**NEON c**)
+**FIXED.** Lines 1645–1652:
+```python
+# F12 + NEON (c): carve val UNIFORMLY first (shuffle then head), NOT the
+# tail-of-weighted-sorted (distribution-skewed).
+ds_shuf = ds.shuffle(seed=args.seed)
+val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
+```
+Val carved from shuffled-head (uniform). Training sample from remainder via weighted sampling. Same pattern in 27B trainer lines 235–239. ✓
+
+### ○ D10 gates in 27B trainer (**ND-6**)
+**FIXED.** `lora_train_27b_v100.py` lines 170–249: imports D10 helpers from the 35B trainer module (`_shared = importlib.import_module("qlora_train_qwen4")`), then calls `_shared.assert_merge_complete`, `_shared.resolve_holdout_sources`, `_shared.filter_holdout`, `_shared.filter_pre_cutoff_ids`, `_shared.assert_selection_hash`. Also `_shared.SHELF_WEIGHTS_D1` and `_shared.weighted_sample`. ✓
+
+### ○ prune non-empty guard (**F5**)
+**FIXED.** `TrainableOnlySave.on_save` lines 1009–1013:
+```python
+# F5: ASSERT non-empty BEFORE writing/deleting — a name-filter miss would
+# otherwise write 0 tensors then delete the real checkpoint (data loss).
+if not keep:
+    raise RuntimeError("F5: trainable-only prune matched 0 tensors (is_trainable_name "
+                       "filter miss) — refusing to delete full artifacts at %s" % ckpt)
+```
+Non-empty assert fires before any deletion. ✓
+
+### ○ dead flags wired (**F18, F15, deprecated names**)
+**FIXED.** Four changes:
+1. `--no-ple-on-cpu` REMOVED (lines 1428–1431, kept as fixed-True compat flag)
+2. `FSDP_SYNC_MODULE_STATES` REMOVED (line 1543: "obsolete in FSDP2")
+3. `gradient_checkpointing` deprecated aliases noted (line 1777: "removed v6")
+4. `torch_dtype` → `dtype` in `load_kwargs` (line 1548: "torch_dtype deprecated with warning in 5.27.1") ✓
+
+### ○ pre-cutoff hard abort (**NEW-3**)
+**FIXED.** Lines 1622–1628:
+```python
+if args.pre_cutoff_ids:
+    # NEW-3: supplied-but-missing must HARD abort, not silently skip exclusion.
+    if not os.path.exists(args.pre_cutoff_ids):
+        raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing: %s "
+                           "— hard abort (silent skip would leak the window)" % args.pre_cutoff_ids)
+```
+Missing file → abort (never silently skip). Same guard in 27B trainer lines 230–232. ✓
+
+### ○ ZeRO-3 purge
+**FIXED.** Zero references to Deepspeed/ZeRO-3 in any committed file. The entire compute path uses FSDP2 (`FSDP_VERSION=2`, `FSDP_AUTO_WRAP_POLICY=NO_WRAP`, `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT`). `env` block lines 1535–1547 explicitly sets FSDP2 params with `FSDP_ACTIVATION_CHECKPOINTING="false"` (manual `checkpoint_wrapper` replaces it). No `zero_optimization`, `deepspeed`, `ZeRO-3`, or `zero3` strings exist. ✓
+
+### ○ router single-attach (**NEW-6**)
+**FIXED.** `RouterLoadHook.attach` lines 1059–1063:
+```python
+# NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH
+# Experts and TopKRouter double-counts the same routing decision.
+for n, m in model.named_modules():
+    if type(m).__name__ == "Qwen4MoeTextExperts":
+        self._handles.append(m.register_forward_hook(mk(n)))
+self._window_tokens = 0
+```
+Only `Qwen4MoeTextExperts` modules are hooked. Not `TopKRouter`. Counts reset per eval at line 1076 (`self.counts = {}`). ✓
+
+### ○ decontaminated frozen-suite scoring (**F3 deeper n**)
+**FIXED.** `FrozenSuiteEvalCallback._decontam_suite` lines 1235–1262:
+1. SHA-256 verifies each component file against `manifest.json`
+2. Builds 13-gram index from `self.trainer.train_dataset["text"]`
+3. Re-decontaminates each component, keeps only `kept` items
+4. Scores decontaminated items only
+Decontamination code in `scoring.py` matches the trainer's decontam thresholds (DECONTAM_DROP_RATE=0.5, DECONTAM_DROP_RUN=100). ✓
+
+### ○ entry forwarding incl `--resume` (**NEON d**)
+**FIXED.** `sagemaker_entry_qwen4.py` lines 153–188:
+```python
+# NEON (d): forward eval/val/sampler/resume args (were declared, never forwarded).
+for _flag in ("general_val_corpus", "val_corpus", "gsm8k_val", "frozen_suite_dir", "shelf_weights"):
+    ...
+if str(hp.get("resume", "false")).lower() == "true":
+    cmd.append("--resume")
+```
+All previously-declared-but-never-forwarded flags now forwarded: `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`, `resume`, `cooldown`, `merge_done_marker`, `pre_cutoff_ids`, `audited_selection_hash`, `packing`, `ple_on_cpu`, `no_fsdp`, `fsdp_layer_cls`, `lora_target_parameters`, `setup_only`, `time_step`. ✓
+
+### ○ manifest regen + null handling
+**FIXED.** `eval/scoring.py`:
+- `score_time_holdout_recall` (lines 86–102): Returns `recall: None` when *all* expected fields are null (cannot compute recall denominator). `per_field` dict marks each field match.
+- `eval_runtime.py` `field_recall` (lines 151–160): Returns `None` when no expected fields exist.
+- `eval_runtime.py` `score_exact_components` (lines 139–149): `if r is not None: scores.append(r)` — skips None values from mean.
+- `manifest.json` records `null_expected_counts: {time_holdout_post: {all_null_expected_unscoreable: 31, scoreable: 169}}`. ✓
+
+### ○ cooldown continuation (**NEON #1**)
+**FIXED.** Lines 1956–1988:
+```python
+# NEON #1: WSD decay is scheduled at the END of max_steps; an early stop exits
+# at PEAK LR with zero cooldown. Mandatory COOLDOWN CONTINUATION: resume the
+# best checkpoint and run a short cosine decay (~12% of intended horizon) to
+# min_lr before delivery; soups/cooldown checkpoints come from THIS phase.
+early_stopped = trainer.state.global_step < eff_max_steps
+if early_stopped and args.cooldown:
+    phase = "cooldown"
+    num_decay = max(1, int(0.12 * eff_max_steps))
+    ...
+    trainer.train(resume_from_checkpoint=best)
+    cooldown_ckpts = sorted(...)[-3:]  # top-3 cooldown ckpts for soup
+```
+Early stop → resume best checkpoint → short decay (WSD with `num_decay_steps=num_decay`, `warmup_ratio=0.0`) → top-3 checkpoints collected for soup. `trainer.lr_scheduler = None` forces rebuild for cooldown horizon. `phase` logged in meta. ✓
+
+### ○ DeltaW soups (**NEON #2**)
+**FIXED.** `soup_delta_w` function lines 353–382:
+```python
+# NEON #2: checkpoint soup done RIGHT. Averaging lora_A and lora_B files
+# separately is WRONG (bilinear cross-terms corrupt B@A). Correct soup =
+# average DeltaW = B@A across top cooldown checkpoints.
+...
+A, B = sd[ak].float(), sd[bk].float()
+dw = B @ A  # DeltaW = B@A (rank-r update)
+delta_sum[base] = delta_sum.get(base, 0) + dw
+return {base: delta_sum[base] / count[base] for base in delta_sum}
+```
+Computes `B@A` per checkpoint, averages the DeltaW matrices. Never averages A/B files separately. Used at delivery line 2007 (soup written before cleanup). Manifest records `soup_method: "average DeltaW=B@A across top cooldown ckpts"`. ✓
+
+---
+
+## Part 2: NEW Defects Introduced by This Batch
+
+### DEFECT A [MEDIUM] — `load_frozen_eval` incorrectly drops `time_holdout_pre` items
+
+**File:** `code/qlora_train_qwen4.py`, lines 838–845
+
+```python
+for it in items:
+    suite = str(it.get("suite") or it.get("type") or "").lower()
+    if suite in ("time_holdout", "time-holdout", "temporal"):
+        date = str(it.get("published") or it.get("date") or it.get("published_date") or "")
+        if not date or date[:10] <= CORPUS_CUTOFF:
+            bad.append((it.get("id"), date))
+            continue
+    kept.append(it)
+```
+
+**Failure scenario:** The manifest defines two separate time-holdout components — `time_holdout_post` (200 items, published after cutoff, genuinely unseen) and `time_holdout_pre` (200 items, published during the 90-day pre-cutoff window 2026-09-01..2026-11-19, intentionally EXCLUDED from training as a test set). If the individual JSONL items carry the generic suite tag `"time_holdout"` or `"time-holdout"`, the function checks their published date against `CORPUS_CUTOFF = "2026-11-19"`. Items with dates ≤ 2026-11-19 → **dropped** (treated as invalid time-holdout). All 200 `time_holdout_pre` items would be silently dropped from evaluation.
+
+**Evidence that this triggers:** The manifest says `time_holdout_pre` items have source "NVD CVEs published 2026-09-01..11-19". Dates like "2026-10-15" are all ≤ cutoff → all 200 pre items dropped.
+
+**Fix:** The filter must only apply to post-cutoff time-holdout items. Either check the `suite` against a whitelist of post-cutoff suite names (e.g. `"time_holdout_post"`, `"temporal_post"`), or require `time_holdout_pre` items to carry a distinct suite tag that is *not* in the drop set.
+
+**Severity:** Launch blocker (200/400 time-holdout items silently excluded → invalid score).
+
+---
+
+### DEFECT B [HIGH] — `fsdp2_wrap` ignores its `ignored_params` argument
+
+**File:** `code/qlora_train_qwen4.py`, lines 525–556
+
+```python
+def fsdp2_wrap(model, ignored_params, expected_cls=None, param_dtype=torch.bfloat16):
+    ...
+    all_ign = set()
+    for n, layer in layers:
+        ign_objs = {p for pn, p in layer.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
+        all_ign.update(ign_objs)
+        fully_shard(layer, mp_policy=mp, ignored_params=ign_objs or None)
+    root_ign = {p for pn, p in model.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
+    all_ign.update(root_ign)
+    fully_shard(model, mp_policy=mp, ignored_params=all_ign or None)
+```
+
+The `ignored_params` function argument is never referenced in the body. The function recomputes ignored parameter objects from scratch by suffix matching. The parameter objects returned by `apply_ple_cpu_hook` (which are CPU tensors with hooks attached) are silently discarded.
+
+**Failure scenario:** The passed-in `ignored_params` contains actual CPU-resident PLE parameter objects with `_hf_hook` (AlignDevicesHook) attached. The recomputed `ign_objs` in `fsdp2_wrap` are different tensor objects — after `model.to("meta")`, they are meta-device tensors. These meta tensors are passed to `fully_shard` as ignored params. Later, the PLE data is broadcast from rank0 (lines 1822–1824), replacing the meta tensor storage with CPU data. FSDP2 ignored_params track the *object reference*, so the data replacement is transparent. However, the `_hf_hook` lineage on the CPU tensors is only correctly attached if `apply_ple_cpu_hook` runs **after** the broadcast overwrites the data — and lines 1826 do exactly that (`apply_ple_cpu_hook(trainer.model, append=False)`).
+
+**Why it's not a guaranteed crash but still a defect:** The hook re-attachment at line 1826 recovers the correct state. But the `ignored_params` parameter being dead is a verification gap — someone maintaining this code could pass the wrong set and never get warned. The function should either use the passed-in set or drop the parameter entirely.
+
+**Severity:** Not a launch blocker (recovery path exists) but a maintenance hazard.
+
+---
+
+### DEFECT C [MEDIUM] — `FrozenSuiteEvalCallback.on_save` loops over ALL suite components for each save
+
+**File:** `code/qlora_train_qwen4.py`, lines 1280–1294
+
+```python
+def on_save(self, args, state, control, **kwargs):
+    ...
+    rt = self._runtime()
+    self._decontam_suite(rt)  # (n): score decontaminated sha-verified items
+    ...
+    scores = rt.score_exact_components(self.trainer.model, tok, suite)
+```
+
+**Failure scenario:** `on_save` fires at every save point (default every 100 steps). For each save, `_decontam_suite` rebuilds the 13-gram index over all training texts (40k rows → millions of 13-gram hashes) and re-decontaminates every suite component. Building the index is O(train_texts × ngram) ≈ 40k × 13M words → ~1–2 GB memory and CPU-intensive. This runs on ALL ranks in FSDP2 mode (each rank builds the same index independently). For 6 saves × 4 ranks, this wastes ~24 GB × seconds of CPU time.
+
+**Severity:** Performance, not correctness. Guarded by `_decontamed` flag at line 1240 so the index is built only once. But on the first call, all 4 ranks build the index simultaneously. Could OOM on pluto.
+
+---
+
+### DEFECT D [LOW] — Duplicated decontamination code diverges between files
+
+**File:** `code/qlora_train_qwen4.py` (lines 682–762) vs `eval/scoring.py` (lines 324–372)
+
+Both files define independent implementations of `_normalize`/`_dc_normalize`, `_grams`, `_hash_gram`, `_max_run`, `build_train_ngram_index`, and `decontaminate`. The implementations differ in:
+- `_normalize` uses `re.sub(r"[^\w\s]", " ", text)`, `_dc_normalize` uses identical logic
+- Naming conventions differ (`_normalize` vs `_dc_normalize`)
+- Both use `blake2b` with `digest_size=8`
+
+**Failure scenario:** If someone modifies one implementation but forgets the other, decontamination results diverge between training-time index (trainer's) and eval-time index (scoring.py). The trainer's `decontaminate` drives the manifest's decontam stats; `scoring.py`'s version drives the actual FrozenSuiteEvalCallback scoring. Inconsistent results would corrupt the audit trail.
+
+**Severity:** Code hygiene, not launch blocker. Both implementations are functionally identical now.
+
+---
+
+### DEFECT E [LOW] — `assert_selection_hash` calls `selection_hash` which sorts texts — O(train_ds * log train_ds) on all ranks
+
+**File:** `code/qlora_train_qwen4.py`, lines 469–476
+
+```python
+def selection_hash(texts):
+    h = hashlib.sha256()
+    for t in sorted(texts):
+        h.update(t.encode("utf-8")); h.update(b"\n")
+    return h.hexdigest()
+```
+
+**Failure scenario:** Sorting 40k texts (each ~1 KB) on every rank before training starts. On 4-rank FSDP2, each rank sorts independently. This is idempotent but wastes CPU. Not a correctness issue.
+
+---
+
+## Part 3: Remaining Launch Blockers Ranked
+
+| Rank | Issue | Defect | Blocking? |
+|------|-------|--------|-----------|
+| 1 | **`load_frozen_eval` drops `time_holdout_pre` items** | A | YES — 200 test items silently excluded; scoring invalid |
+| 2 | **Missing `time_holdout_pre` suite disambiguation** | A | Must verify `time_holdout_pre.jsonl` items carry a distinct suite tag (not `"time_holdout"`) |
+| 3 | **`fsdp2_wrap` dead parameter** | B | No (recovery path at line 1826 covers it) |
+| 4 | **Per-rank decontam index OOM risk** | C | Unlikely on 48 GiB AWS; possible on pluto 32 GiB |
+
+**If `time_holdout_pre` items use suite tag `"time_holdout_pre"` (NOT `"time_holdout"`), Defect A is a false alarm.** The filter only matches `"time_holdout"`, `"time-holdout"`, or `"temporal"`. In that case, 0 launch blockers remain among the code defects.
+
+---
+
+## Part 4: Code Defects vs Declared Gate-Time Live-Verify Items
+
+The team correctly separates these items — they are NOT launch blockers because they will be verified at runtime:
+
+| Item | Declared For | Status in Code |
+|------|-------------|----------------|
+| **FSDP2 signatures** (`fsdp2_load_full_state_dict` signature) | Live-verify at gate (`TODO(live-verify)` line 1808–1811) | Small risk: `accelerate.utils.fsdp_utils` function signature may differ across versions |
+| **fla backend** (CUDA hub kernel selection) | `fla_kernel_gate(packing)` at lines 1868, 1953 | Called with `packing` flag. **Known resolved for sm70** (triton 3.5.0 passes). On L40S the kernel is selected automatically |
+| **ExportableState 2-step resume** | `state()` / `from_state()` / `load_state_dict()` on `CadenceCallback` | Implemented lines 1121–1138. Trainer restores via `load_state_dict` on live instance. `from_state` provided for contract completeness |
+| **NF4 sm70** | 27B trainer (bnb NF4 + fp16 on V100) | `v3-prep.sh` smoke confirmed working (FP16_27B_SMOKE_OK loss=2.6929, vram=23.57GiB) |
+| **fp16 overflow** | 27B trainer (NF4 fp16 fwd+bwd) | `v3-prep.sh` smoke confirmed finite loss+gradients |
+| **Heretic re-baseline** (N10) | Run v3 smoke FIRST, compare vs huihui variant | Pre-flight only; run v3 smoke on pluto, not a code issue |
+
+All live-verify items are properly gated (`--setup-only` / `--time-step` test them before the full run). **None are code defects.**
+
+---
+
+## CLEAN Verdict
+
+**CLEAN if `time_holdout_pre` items use a distinct suite tag** (e.g., `"suite": "time_holdout_pre"`). Otherwise, **Defect A blocks launch** — 200/400 time-holdout items silently dropped, generalization score invalid.
+
+The team's code-fix claims are all substantiated with correct implementations. The four new defects (A–E) are: 1 potential launch blocker (A, conditional on data format), 1 maintainability gap (B), 1 performance risk (C), and 2 code-hygiene items (D, E). No other surviving code defects block launch.

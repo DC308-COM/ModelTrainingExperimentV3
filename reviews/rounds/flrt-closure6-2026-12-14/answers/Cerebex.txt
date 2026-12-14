@@ -1,0 +1,56 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1145
+
+# FLRT Closure Round 6 — Audit Verdict
+
+## Overall Grade: **C− — Structurally Improved, But The Flagship Path Crashes On Startup**
+
+The batch is mostly real work, and several fixes are genuinely in the tree. But the round's headline claim — "trainers CONSUME audited selection files" — contains a `NameError` on the exact path it was written to enable, the F3 sha-verification is a silent no-op for every nested component, and the 27B "D10 gates" claim quietly omits replay filtering. One more observation for the record: the handoff declared "FILES VERBATIM (no elisions)" — the on-disk `qlora_train_qwen4.py` is 2,316 lines; the paste was not the whole file. I audited the tree, not the prose. Cite-auditors audit citations first.
+
+---
+
+## 1. Claimed Fixes — VERIFIED FIXED (cited)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast (F17) | **Wired, contingent** | `qlora_train_qwen4.py:951-957` (upcast in `apply_full_ft_mask`); guarded by T7 gate at `:1963-1970` — but see live-verify |
+| rank0-only load | **FIXED** | `qlora_train_qwen4.py:1641-1645` (non-rank0 `from_config` meta-init) |
+| Uniform val carve | **FIXED** | `lora_train_27b_v100.py:276-278` (shuffle→head before train sampling); `qlora_train_qwen4.py:1743-1745` |
+| D10 gates in 27B trainer | **PARTIAL** | merge gate + main holdout/pre-cutoff + selection hash wired (`:271-293`); **replay NOT filtered** — see NEW-2 |
+| Prune non-empty guard (F5) | **FIXED** | `qlora_train_qwen4.py:1054-1055` — abort before deleting |
+| Dead flags wired (NEON d) | **FIXED** | `sagemaker_entry_qwen4.py:135,164-181` incl. `--resume` at 171-172 |
+| Pre-cutoff hard abort (NEW-3/R8) | **FIXED** | `qlora_train_qwen4.py:1718-1720`; `scripts/v3_subset.py:30-33` |
+| Router single-attach (NEW-6) | **FIXED** | `qlora_train_qwen4.py:1101-1105` — Experts only |
+| Entry `--resume` forwarding | **FIXED** | `sagemaker_entry_qwen4.py:171-172` |
+| Cooldown continuation (S3) | **FIXED (both)** | `qlora_train_qwen4.py` WSDTrainer `_load_from_checkpoint` rebuild; `lora_train_27b_v100.py` `_cooldown_mode` rebuild |
+| DeltaW soup (NEON #2/R7) | **FIXED** | `soup_delta_w` computes `scaling*(B@A)` with `alpha/r` from `adapter_config.json` (35B, shared with 27B); full_ft path averages trainable weights directly |
+| Manifest regen + null handling | **FIXED (with rot)** | `eval/manifest.json` audit_v2 bound to `588604dc…`, `null_expected_counts` + `scoring_null_handling` present; but see NEW-7 |
+| Triton pin | **FIXED** | `requirements-qwen4.txt:29` (`triton==3.5.0`) |
+| **ZeRO-3 purge** | **VACUOUS** | Zero occurrences of ZeRO/DeepSpeed anywhere in `code/`. There is nothing to "fix" — the claim describes work that does not exist in this tree. Either it landed elsewhere (uncited) or it is theater. |
+
+## 2. NEW Defects Introduced by This Batch (8, evidenced)
+
+1. **P0 — T2 path crashes with NameError before the selection gate.** `qlora_train_qwen4.py:1783` dereferences `train_main` unconditionally; it is bound only at `:1746` inside the `else` branch. The T2 branch (`:1685-1697`) never defines it. Every invocation with `--train-texts` — including `--setup-only`/`--time-step` — dies with `NameError` at `:1782-1783`, *before* the selection gate at `:1784`. The commit message says "Unit-tested: hash over audited train_texts" — you unit-tested the hash function, not the trainer. The flagship audited path of the 35B trainer is unlaunchable.
+2. **P1 — F3 sha-verification silently skipped for all nested components.** `qlora_train_qwen4.py:1303` joins `frozen_suite_dir` with `os.path.basename(comp["file"])`; manifest files are `public_ood/cybermetric_500.jsonl` (nested), so `basename` strips the directory, `os.path.exists` is False, and the `if` guard swallows it — **zero immutability verification for 7 of 9 components**, silently. The R6 walk loads nested files fine; the verification doesn't.
+3. **P1 — 27B replay is a D10 hole.** `lora_train_27b_v100.py:288` takes the first N replay rows: no holdout filter, no pre-cutoff filter, no dedup (R11 exists only in the 35B file, `:1756-1777`). `allow_missing=args.time_step` means the gate is skipped entirely during pilots. Fail-loud at the hash gate only when the hash is passed *and* the run isn't `--time-step`.
+4. **P1 — "General guard" overlaps training data.** `pluto-pilot.sh:13` sets `GENERAL_VAL=$HOME/corpus-work/v3_replay_general.jsonl` — the replay **source** file — and the trainer takes its head 512 (`:262`/35B `:1860-1862`). The 8,000 replay chunks in `train_texts.jsonl` were sampled from this same file; no disjointness check exists. The >2% forgetting guard can measure memorized text. This corrupts the D4/roundtable forgetting signal *by construction*, not by operator error.
+5. **P2 — T2 val fallback silently evaluates training data.** `lora_train_27b_v100.py:262-263` and `qlora_train_qwen4.py:1690`: without `--val-texts`, `val_ds` is a head slice of the train file. No warning. The selection-hash gate passes (it hashes the full train file) — the early-stop signal is then train-loss on train data, and nothing in the manifest will reveal it.
+6. **P2 — Confounded paired pilot.** `pluto-pilot.sh:45,47`: NoRA arm gets `loraplus-ratio 4.0`, vanilla gets `1.0`. Two variables move at once; the "NoRA-vs-vanilla" decision the roundtable demanded is unattributable. This is experimental-design malpractice in a script whose entire purpose is a controlled comparison.
+7. **P2 — R11 replay dedup materializes the full replay column.** `qlora_train_qwen4.py:1769` iterates `rds["text"]` — a full Python materialization of a ~29 GB column on a host that was OOM-wedged by exactly this pattern (memory 2026-09-30, `pluto-prelaunch-check.sh` lines on earlyoom). The same file's `filter_holdout` brags about avoiding full-column materialization; `:1766-1769` reintroduces it.
+8. **P3 — Manifest internal rot.** `eval/manifest.json:301` cites v1 counts ("182 clean + 18 quarantine KEEP") while `audit_v2` in the same file records 180/20; `selection_gate.gate_list` still says "host-RAM>=76.3GiB" but the code gates on 113 GiB (`qlora_train_qwen4.py:63`). A frozen manifest that disagrees with itself invites exactly the "which numbers are real" fight this whole program exists to avoid.
+
+## 3. Launch Blockers, Ranked
+
+1. **NEW-1** — trivial fix (one branch assignment), but a guaranteed crash; fix before *any* 35B invocation.
+2. **NEW-3** — the pluto pilot (`pluto-pilot.sh` launches the 27B, which is unaffected by NEW-1) is launchable, but only because it passes `--val-texts` and SEL_HASH. 27B raw path is gate-dead by design.
+3. **NEW-4** — weakens the generalization guard; should be fixed before the smoke whose results you intend to cite.
+4. **NEW-2** — security-OOD immutability claims rest on a verification that doesn't run.
+
+**Immediate pilot verdict:** the 27B pilot (pluto) is *not* blocked by NEW-1 — `pluto-pilot.sh:19` launches the 27B trainer with T2 files (`:32`). It IS affected by NEW-4 and NEW-6.
+
+## 4. Code Defects vs. Declared Gate-Time Live-Verify
+
+**Code defects (above).** **Live-verify items (correctly deferred, per the round's own charter):** FSDP2 `fsdp2_load_full_state_dict` signature/T7 dtype behavior (`:1961-1970`); fla hub-kernel selection; trl `_fused_forward` semantics — note that F10 aborts on **all** paths, so if trl does not patch non-peft (full_ft) models, the multi-rank full_ft path dies at the static gate before any step; ExportableState 2-step resume and the WSD cooldown scheduler rebuild ordering (the override calls `_load_optimizer_and_scheduler` inside `_load_from_checkpoint` — whether the optimizer exists at that point is a Trainer-internals question, unverifiable from this tree); NF4 sm70 (closed by prep smoke per manifest); fp16 overflow (smoke recorded PASS, `manifest.json` `fp16_overflow_smoke`); Heretic re-baseline (N10) — still a bare TODO at `pluto-pilot.sh:37`.
+
+## Mandatory Revision Requirements
+
+Round 6 does **not** close clean. Before resubmission: (1) fix `:1783` and show a `--setup-only --train-texts` run reaching `SELECTION_GATE`; (2) fix `:1303` to join the full relative path and make a missing file a hard abort, not a silent skip; (3) route 27B replay through the same holdout/pre-cutoff/dedup filters as 35B or document why the 27B is exempt; (4) carve a genuinely disjoint Wikipedia general-val slice with an asserted disjointness check; (5) unconfound the paired pilot (hold LoRA+ ratio constant or run a 2×2); (6) reconcile manifest `claim_hierarchy`/`gate_list` with audit_v2. Present evidence — an executed command with output — for each, not a narration of intentions.

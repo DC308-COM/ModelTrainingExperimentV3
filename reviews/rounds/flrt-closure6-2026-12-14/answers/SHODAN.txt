@@ -1,0 +1,63 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=221
+
+**Verdict: NOT CLEAN.** The batch fixes the majority of the previously-raised items, but I found surviving code defects that block launch on both the immediate 27B smoke (verify-class, library-surface dependent) and the 35B `full_ft` Run A (hard class). The 35B `full_ft` path in particular cannot complete a multi-rank load as written. Details below.
+
+One caveat on process: the harness's OMI gate blocked my `exec_command`/`search_vault` calls and MCP approval is unavailable in this exec mode, so I could not open the files on disk. I am reviewing the **verbatim snapshot you pasted**, and citations name the file plus the function/constant or quote the distinctive line rather than fabricating line numbers.
+
+---
+
+**Claimed fixes — status**
+
+- `fp32-trainable-only upcast` — **STILL-CORRECT / self-contradictory for `full_ft`.** `apply_full_ft_mask` upcasts only the trainable modules (`p.data = p.data.float()`), which is right. But the wrap calls `fsdp2_wrap(..., param_dtype=compute_dtype)` (bf16/fp16), and the very next gate (`T7_DTYPE_GATE`) hard-aborts if the trainable shard dtype is bf16/fp16. The code's own comment says the remedy is "`param_dtype=fp32` + bf16 autocast instead" — that remedy is **not implemented**. So either T7 aborts `full_ft`, or (if FSDP2 keeps fp32 shard storage) it passes; it is a genuine contradiction, not a settled fix.
+- `rank0-only load` — **FIXED for the load step** (`if use_fsdp and multi and RANK != 0: init_empty_weights ... from_config`), but it **reintroduces a ~2× host-RAM peak on rank0** during state-dict capture (see D1).
+- `uniform val carve` — **FIXED** (`ds_shuf = ds.shuffle(...)`; `val = select(range(val_samples))`; `train_pool = select(range(val_samples, len))`; weighted-sample from remainder). 27B mirrors it.
+- `D10 gates in 27B trainer` — **PARTIAL.** `assert_merge_complete`, `filter_holdout`, `filter_pre_cutoff_ids`, `assert_selection_hash`, `FrozenSuiteEvalCallback` are all imported/wired. But the **replay path skips holdout + pre-cutoff + dedup** (35B applies all three: `filter_holdout(... "replay")`, `filter_pre_cutoff_ids(rds,...)`, sha1 dedup). See D6.
+- `prune non-empty guard` — **FIXED** (`if not keep: raise RuntimeError("F5 ...")` before any delete).
+- `dead flags wired` — **MOSTLY FIXED**, two gaps: `--frozen-eval` is loaded+decontaminated but its `frozen_items` are **never handed to any scorer** (D3), and the entry cannot forward `--no-pre-cutoff` (only `--pre-cutoff-ids`).
+- `pre-cutoff hard abort` — **FIXED** (NEW-3 supplied-but-missing `raise`; S2 no-source-column bypass removed; `v3_subset` R8).
+- `ZeRO-3 purge` — **appears DONE**; no deepspeed/zero3 references remain in the supplied files (cannot independently confirm removal history).
+- `router single-attach` — **FIXED** (NEW-6 attaches only `Qwen4MoeTextExperts`, router not hooked).
+- `decontaminated frozen-suite scoring` — **PARTIAL.** Decontam runs, but the sha256 "frozen" verify is a **silent no-op for nested `public_ood/*` components** (D4).
+- `entry forwarding incl --resume` — **FIXED** (`if hp.get("resume") ... cmd.append("--resume")`; broad flag set forwarded).
+- `manifest regen + null handling` — **null handling FIXED** (`field_recall` returns `None` for all-null expected; `score_exact_components` skips `None`). **Manifest regen is stale**: `selection_gate.audit_v2` still says "PENDING", `sm70_kernel_finding.current_pin` still "triton==3.4.0" while `pin_updated` says 3.5.0, `gate_list` still "RAM>=76.3GiB" while code is 113.0, and `compute_pick.launch_gate` still says "closure round 3".
+- `cooldown continuation` — **FIXED** in both files (`_cooldown_mode`, scheduler rebuild, resume-from-best, phase tagging). Minor: `cooldown_start` uses the *early-stop* step while resume is from the *best* (earlier) step, so the first few replayed steps get labeled `stable` and excluded from soup — cosmetic.
+- `DeltaW soups` — **FIXED** (`(alpha/r)·B@A` averaged; soup-before-cleanup in 35B). But the delivery key naming is inconsistent (D7).
+
+---
+
+**New defects introduced/latent in this batch (max 8)**
+
+1. **`full_ft` rank0 state-dict capture is a ~2× host-RAM peak (~212 GiB), exceeding the 113 GiB preflight — hard launch blocker for 35B Run A.** In `main()`, after `from_pretrained` rank0 holds the ~106 GiB bf16 model; then `full_sd = model.state_dict()` and the comprehension clones **every** tensor (`original_sd` non-PLE + `ple_sd` PLE) **before** `model = model.to("meta")`. Peak ≈ model + clones ≈ 2×. pluto (~119 GiB) OOMs; ml.g6e.12xlarge (~192 GiB) OOMs. Failure: rank0 aborts mid-capture on a machine that passed the 113 GiB preflight.
+2. **`full_ft` fp32-master vs `param_dtype=compute_dtype` contradiction** (overlaps fix #1): `fsdp2_wrap` passes bf16 while `T7_DTYPE_GATE` demands fp32. Either the gate fires (blocks `full_ft`) or the master is silently voided.
+3. **`--frozen-eval` is dead wiring:** `frozen_items`/`decontam_stats` are computed and logged/manifested but never passed into `eval_dataset` or `FrozenSuiteEvalCallback`. Passing `--frozen-eval` scores nothing; only `--frozen-suite-dir` is actually evaluated.
+4. **Frozen-suite sha256 verification is a no-op for nested components:** `_decontam_suite` uses `os.path.join(frozen_suite_dir, os.path.basename(comp["file"]))`, dropping the `public_ood/` subdir (and the manifest lives at `eval/manifest.json`, not inside the component dir), so `os.path.exists` is False and the check is skipped for exactly the security-OOD components. "Frozen" immutability is unenforced where it matters.
+5. **GSM8K forgetting guard silently disabled when only the suite dir is used:** `acc = scores.get("gsm8k_val", scores.get("gsm8k_test", {}))...`, but the suite key is `public_ood/gsm8k_test`, so `acc` is `None` and the >2% hard-stop never fires. With `--gsm8k-val` passed it works; without it the guard is inert.
+6. **27B replay bypasses D10:** the sampling path loads replay and concatenates with no `filter_holdout`, no `filter_pre_cutoff_ids`, and no sha1 dedup vs train/val (35B does all three). Only the T2 `--train-texts` path is safe.
+7. **Delivery key-naming inconsistency:** soup path `_strip`s `._checkpoint_wrapped_module.`, but `trainable_state_dict` emits `named_parameters()` FQNs **with** that prefix. `trainable_weights.pt` keys therefore differ depending on whether cooldown/soup ran — a downstream merge will match one and miss the other.
+8. **Math scoring under-counts:** `eval_runtime.exact_match(kind="math")` compares `_norm(parse_math_boxed(...))` with **no LaTeX normalization** (unlike `scoring._norm_math_expr`), so `\frac{1}{2}` vs `0.5`, `\dfrac`, and spacing variants score wrong. Also `parse_mcq_letter(gold)` throws if an MCQ `answer` is an int index rather than a letter.
+
+---
+
+**Remaining launch blockers, ranked**
+
+Immediate (27B smoke on pluto):
+1. **AC kwarg naming mismatch across files** — 27B uses `gradient_checkpointing=True`/`gradient_checkpointing_kwargs`; 35B switched to `activation_checkpointing*` against the **same** transformers 5.27.1 pin. If the old aliases were dropped in 5.x, 27B `SFTConfig(...)` TypeErrors. (verify)
+2. **`ddp_find_unused_parameters=False`** in 27B `SFTConfig` — likely removed from `TrainingArguments` in 5.x; if so, constructor TypeErrors. (verify)
+3. **Data hard-aborts** (expected, must be satisfied): `MERGE_QWEN4_DONE`, `eval/pre_cutoff_window_ids.json` present (or `--no-pre-cutoff`), audited selection files + `--audited-selection-hash` (else abort), `--replay-corpus` or `--no-replay`.
+4. **r64 VRAM** at the documented 25–29 GiB/card on 32 GiB V100s — thin margin; gate.
+5. **fp16 overflow at r64** — only the r16 smoke (`FP16_27B_SMOKE_OK`) was run; re-verify grads at r64.
+
+35B Run A (`full_ft` multi-rank):
+1. **D1 — 2× RAM capture peak** (hard blocker).
+2. **D2 — fp32-master / `param_dtype` contradiction.**
+3. **Accelerate `prepare()` double-wrap** of the pre-`fully_shard`ed model (`args.fsdp` unset + `ACCELERATE_USE_FSDP=true, NO_WRAP`) — gate.
+4. **PLE ignored-params/broadcast device** after `fsdp2_load_full_state_dict` — gate.
+
+---
+
+**Code defects vs gate-time live-verify**
+
+- **Code defects (must change before the relevant launch):** D1, D2 (full_ft RAM/master), D3 (`--frozen-eval` unwired), D4 (sha no-op), D5 (GSM8K guard), D7 (delivery key naming). D6 matters only if 27B uses the sampling path; D8 is scoring-quality, not launch-blocking.
+- **Declared gate-time live-verify (not code defects, correctly deferred):** FSDP2 `fsdp2_load_full_state_dict` signature + PLE device; fla 0.6.0 kernel-backend attribute; ExportableState 2-step resume; NF4 sm70; fp16 overflow at target rank; Heretic re-baseline. Add to the gate list: TRL dict-eval metric-key behavior (`eval_val_general_512_loss`), WSD `num_decay_steps` kwarg acceptance, and the two 27B library-surface risks (`gradient_checkpointing*`, `ddp_find_unused_parameters`).
+
+Bottom line: the round does **not** close clean. The 27B smoke is close (mostly verify-class + data checklist), but the adopted 35B `full_ft` Run A has a real, code-level load-time OOM and an unresolved fp32/bf16 contradiction that must be fixed (and the manifest is stale enough to mislead the gate).

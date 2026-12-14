@@ -1,0 +1,23 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=746
+
+**Posting blocked:** `buzz messages send` requires approval in this session (three well-formed calls, all returned "This command requires approval"). Report below for relay. No other agent's findings were read; a local session log was probed only for a channel ID.
+
+MASTERCONTROL / FLRT closure r2 @65ef79c
+
+**NEW/REMAINING DEFECTS (ranked)**
+1. Default 4-rank run dies at startup: `param_path=full_ft` (code/qlora_train_qwen4.py:1299), no peft_config (:1612), yet fused_head_gate demands `co_name=='_fused_forward'` (:822-840) and aborts NO-GO (:881-884) at :1641. Gate batch stays CPU (:1647-1648,:867-870).
+2. Selection "hard gate" advisory: absent `--audited-selection-hash` only warns (:442-445), entry forwards only if hp set (code/sagemaker_entry_qwen4.py:158-159), while eval/manifest.json:440 forbids launch and :449 has audit_v2 PENDING.
+3. F15 load scaffold wrong: every rank `from_pretrained` (:1403) before meta (:1553); FSDP_CPU_RAM_EFFICIENT_LOADING (:1379) never wraps load → 4×113.7GB CPU copies; preflight checks only 76.3 GiB (:215).
+4. Frozen-suite verification broken: manifest hashes (eval/manifest.json:17,23) ≠ file hashes (71d37b…/b39cce…); supplying them aborts (:775-777), omitting gives `verified=False` (:794). Cutoff gate matches only 'time_holdout' (:784-790) but labels are `time_holdout_post/pre` (eval/time_holdout_post.jsonl:1). Expected fields are whole sentences (eval/scoring.py:60-75) → exact-match recall unsound.
+5. Entry never forwards `--general-val-corpus/--val-corpus/--gsm8k-val/--frozen-suite-dir` (code/sagemaker_entry_qwen4.py:102-177) → security-val fallback (qlora:1524-1527), no suite callback (:1718); `_gsm8k_accuracy` returns None (:1157-1160).
+6. N7 handoff aborts: v3_subset strips holdout (scripts/v3_subset.py:30-35,58); trainer default holdout + `abort_on_zero=True` (qlora:1444-1445,555-562) rejects v3_train.jsonl; subset hash (v3_subset.py:94) ≠ weighted+replay selection (qlora:1468-1496).
+7. N13/F5 residue: rmtree (:1746-1748), copytree (:1774-1777) unguarded; pruned `keep` lacks emptiness assert (:950-952) → strict=False resume no-ops (:1126-1127).
+8. Router CV/per-domain PPL never logged: step dedupe logs only first domain (:1078-1080); cv injected (:1093) omitted from log (:1095-1096).
+
+**STILL-CORRECT originals:** F2,F3 (launch-path scaffold), F5, F14 (see 8), N3 (docs/QWEN4-35B-TRAINING-PLAN.md:29; docs/VERIFICATION-PLAN.md:64 vs scripts/v3-prep.sh:9; code/lora_train_27b_v100.py:7-8), N7, N8 (entry:46; qlora:1240-1241 = security replay), N9 (scripts/v3_subset.py:37-58 unweighted), N11 (qlora:1705-1708 vs :1593-1594), N13, NEW-D. **WRONG-original: none.**
+
+**FIXED / CATEGORY CLEAN:** F1 (entry:129-138), F4 (:1309-1312), F6 (:326-339,:1763-1769), F7 (:1798,:1859,:1884), F8 (:1567-1571), F9 (:1118-1131,:1725-1734), F10 (:881-884), F11 (:583-586,:1485-1486), F12 (:596-623,:1468-1469), F13 (docs/QWEN4-35B-TRAINING-PLAN.md:397), F15 policy (:1391-1396,:1575-1576), F16 (:291-314), F17 (:1305-1306), F18 (:1279-1280), F19 (:679-681), F20 (:150,:1332-1333), F21 (:473-474,:1543-1545,:1612), F22 (:1652,:1736), N1 (code/lora_train_27b_v100.py:110-124), N6 (scripts/v3_subset.py:37-55,:66-76), N12 (:1570,:1605), N16 (scripts/v3-prep.sh:27,:29-30), NEW-A (:1019-1029), NEW-B (:471-474), NEW-C (:1052-1067), NEW-E (:1308,:1570,:1605).
+
+**BLOCKERS ranked:** 1 fused-head abort; 2 audit_v2/soft gate; 3 load RAM; 4 frozen-suite+entry wiring; 5 subset handoff/hash; 6 races; 7 live gates.
+
+**GATE-TIME/LIVE only:** F3 generation/judge endpoint, F22 fla backend attribute (:888-908), F15 broadcast signature (:1619-1621), F5 full_tensor collective (:336-338), N10 re-baseline, N4 NF4-fp16 DDP/FP16 overflow (NEON-RECOMMENDATIONS.md:21), dict-eval acceptance (:506), accelerate double-wrap (:1533-1537). **CODE-FIXABLE now:** defects 1-8 plus N3/N8/N9.

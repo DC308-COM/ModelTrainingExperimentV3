@@ -1,0 +1,75 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=709
+
+# FLRT Closure Round 9 — Proteus IV verdict @6926c55
+
+Verified against the committed tree (HEAD = 6926c55, clean). Paste matches tree (2616/496/216 lines for the three code files; spot-verified hunks against `git show HEAD`). All manifest-listed suite files are committed and every sha256 matches (`general_val.jsonl` = c48f386e…, 512 lines; `time_holdout_post/pre` 200/200 with `published` fields, post items dated 2026-11-25 > cutoff 2026-11-19; `novel_reasoning.jsonl` 500; all 8 `public_ood/*` files; `pre_cutoff_window_ids.json` 44,202 IDs, 43,263 of them CVE-2026; `MERGE_QWEN4_DONE` present with corpus sha256 + 10,626,494-line provenance). Data binding: **intact**.
+
+## 1. Claimed-fix verification
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32 trainable-only upcast | **FIXED** | `qlora_train_qwen4.py:316-321` — `p.data = p.data.float()` only inside `requires_grad_(True)` module loop; frozen base stays bf16 |
+| rank0-only load | **FIXED** | `:1886-1893` — non-rank0 `from_config` under `init_empty_weights()` |
+| uniform val carve | **FIXED** | `:1993-1995` — shuffle → head → pool; weighted sample from remainder; 27B parity `lora_train_27b_v100.py:310-313` |
+| D10 gates in 27B trainer | **FIXED** | `lora_train_27b_v100.py:289` (merge), `:302-306` (pre-cutoff hard abort), `:341-346` (V11 + selection hash), `:351-365` (V1 held-out guard, fail-closed else-raise) |
+| prune non-empty guard | **FIXED** | `qlora_train_qwen4.py:1074-1078` — abort before delete |
+| dead flags wired | **FIXED** | entry `sagemaker_entry_qwen4.py:163-186` (general_val/val/gsm8k/suite/shelf-weights, resume, cooldown, no-pre-cutoff, allow-train-guard, audited hash); trainer-side defaults `:1719-1731` |
+| pre-cutoff hard abort | **FIXED** | `:1969-1971` (supplied-but-missing raise), `filter_pre_cutoff_ids` no source-column guard (S2), 27B `:302-306`, `v3_subset.py:30-35` (R8) |
+| ZeRO-3 purge | **FIXED** | zero code references; sole "DeepSpeed" hit is a docstring (`:927`) |
+| router single-attach | **FIXED** | `:1173-1177` — Experts only; `load_cv` resets per window `:1188` |
+| decontaminated frozen-suite scoring | **WIRED but FUNCTIONALLY BROKEN** | `_decontam_suite` sha-verify fail-closed `:1483-1498`, quarantine-keep `:1508-1517`, cutoff gate `:1520-1537` — all correct. But the scoring path crashes on committed data (New-1 below). The claim "decontaminated frozen-suite scoring" is false end-to-end. |
+| entry forwarding incl `--resume` | **FIXED** | entry `:170-173` |
+| manifest regen + null handling | **FIXED** | `audit_v2` hash 588604dc… = `selection_hash` = committed `audited_selection_files` binding; nulls: `field_recall` returns None on all-null expected (`eval_runtime.py:110`), item skipped `:175-179`; `null_expected_counts` 31 post/20 pre recorded |
+| cooldown continuation | **IMPLEMENTED, residual defect** | `:2388-2432` resume-from-best + fresh scheduler (Y3 at `:1384-1394`, rank-safe, no rename); V4 cooldown_start from best step `:2404`; 27B port `:445-477`. Residual: New-5 (callback refs re-lost inside the cooldown phase itself). |
+| DeltaW soups | **FIXED** | `soup_delta_w` `:385-445` — per-module B@A with alpha/r from adapter_config (`:424-431`), never A/B-average; soup-before-cleanup `:2447-2455`; full_ft soup wired `:2457-2467`; W7 prefix strip `lora_train_27b_v100.py:485-487` + `scripts/merge_lora_27b.py` (exact W+Δ merge, verified header/loop) |
+
+## 2. New/residual defects from this batch (6, evidenced)
+
+**NEW-1 (CRITICAL, introduced by Y2): MCQ choice prompt-builder crashes on CyberMetric — dict vs list.**
+`eval/eval_runtime.py:166-168`: `ch = it["choices"]; enumerate(ch[:4])`. Committed CyberMetric-500 stores choices as a **dict** (`{"A": "Permanent", "B": …}` — 500/500 rows), only MMLU uses lists. `dict[slice]` → `TypeError: unhashable type: 'slice'`, raised during prompt building, i.e. **outside** the per-item try (`:174-186`). Y2's own systemic rule then makes it fatal: `FrozenSuiteEvalCallback.on_save` re-raises (`qlora_train_qwen4.py:1575-1582`) → **the first checkpoint save kills the run on any invocation that wires `--frozen-suite-dir` on either trainer.** The commit claims "Unit-tested Y1/Y2/Y3/Y4/Y5 PASS" — the test clearly used list-shaped choices; the real frozen suite fails. Fix: normalize `ch = list(ch.values()) if isinstance(ch, dict) else ch`, and unit-test against the committed jsonl, not synthetic rows.
+
+**NEW-2 (CRITICAL for multi-rank full_ft; Y4 still-broken): masters save is rank0-only, restore runs on all ranks.**
+Masters are clones of FSDP2 DTensor shards (`:1304` `p.detach().clone().float()` → per-rank local DTensor). `MastersSaveCallback.on_save` returns early on non-main ranks (`:1115-1116`) and writes only rank0's shards to `masters.pt` (`:1119-1120`). `restore_masters` runs on **all** ranks (`:1408`) and every rank `torch.load`s the same rank0 file and copies into its own masters (`:1133-1136`). Result on resume/cooldown: every rank's fp32 master becomes rank0's shard slice — shapes match, so the copy is **silent**, then `:1137-1138` rewrites each rank's FSDP shard from the corrupted master → parameters diverge across ranks → the run trains on garbage (or dies earlier if the DTensor pickle won't round-trip under `weights_only=True`). Fix: per-rank file (`masters_rank%d.pt`) or full-gather-then-scatter; and gate a live 2-step resume at the paid setup gate.
+
+**NEW-3 (high, Y4 collateral): AdamW momentum is never actually persisted on the FSDP2 path.**
+The batch's own docstring concedes the mechanism: "accelerate save_fsdp_optimizer reads the OUTER Optimizer.state (empty — real state is in Fp32MasterOptimizer.inner)" (`:1102-1105`). Their fix persisted the **masters** but not the **inner.state** (exp_avg/exp_avg_sq ≈ 10.6 GB). If accelerate goes through `get_optimizer_state_dict` (reads `.state`, bypassing their `state_dict()` override at `:1329-1332`), every resume silently restarts momentum — full_ft runs are exactly where momentum matters at 2e-5. Single-card full_ft (no FSDP, plain `torch.save(optimizer.state_dict())`) works. Rank-unsafe + unproven: mark Y4 **NOT FIXED** on its target path; the cooldown phase inherits both defects.
+
+**NEW-4 (high, 35B multi-rank launch math): PLE CPU broadcast is host-RAM-fatal in aggregate; the preflight can't see it.**
+`broadcast_object_list` over gloo (`:2209-2210, :2220-2221`) pickles the ~38 GiB PLE dict: sender holds object **+** pickle bytes; each receiver holds bytes **+** re-unpickled tensor ≈ 2×38 GiB transient. `ram_preflight` budgets **per-rank** (`:229` 40 GiB each, `:241` 113+40 rank0) but all ranks share one host: 4-rank AWS path ≈ 113+38 + 3×76 ≈ **380 GiB peak**, 2-rank ≈ 300 GiB — vs 192 GiB on g6e.12xlarge. The fail-closed per-rank gate passes and the OOM-killer fires instead. Fix is design-level: chunked `dist.broadcast` of tensor slices, or have each rank load PLE straight from safetensors to CPU (the abort message already suggests it, `:250-251`).
+
+**NEW-5 (medium, Y9 partial): callback re-attach runs once; the cooldown phase re-orphanates them.**
+Y9 (`:2373-2381`, 27B `:435-441`) re-attaches `trainer`/`router_hook` after phase-1. But the cooldown `trainer.train(resume_from_checkpoint=best)` (`:2415`) itself performs a resume with `restore_callback_states_from_checkpoint=True`, which reconstructs ExportableState callbacks via `from_state` — again with `trainer=None, router_hook=None` (`:1330-1337` region / `CadenceCallback.from_state`). No re-attach follows. Net: during the cooldown phase — the phase that produces the soup — the `trainer.log` injections (`:1266, :1282`) and router-load CV (`:1277`) are silently skipped (guards prevent a crash). Injected metrics still mutate the merged dict, so best-model selection survives; treat as metric-completeness loss. Re-run the re-attach loop after the cooldown train() too.
+
+**NEW-6 (medium, delivery math): entry volume sizing under-provisions full_ft checkpoints ~3×.**
+`sagemaker_entry_qwen4.py:207-212` prints "VolumeSizeInGB ≥ 68 (pruned ~8GB × 6 + 20)" based on the 8 GB/checkpoint claim (`qlora_train_qwen4.py:1040`). But with the fp32 upcast, each pruned checkpoint is `trainable_only.safetensors` **fp32** ≈ 5.3 GB (`:1079-1080`) + `masters.pt` fp32 ≈ 5.3 GB (`:1119`) + optimizer state (if persisted correctly per NEW-3's fix, ≈ 10.6 GB) → ~21 GB/ckpt, ~126 GB + margin for 6, against 68. The job dies on ENOSPC mid-save. Raise the sizing formula with the same param_path/dtype awareness.
+
+Minor/residual (not ranked as batch-new): the merge gate is vacuous on the AWS path because the default sentinel ships inside the repo (`assert_merge_complete` existence check only; `eval/MERGE_QWEN4_DONE` committed) — corpus identity is instead bound by `selection_hash` on the T2 path, so leakage risk is covered, but the gate itself no longer gates; `--train-texts` without `--val-texts` falls into a val-subset-of-train that always V11-aborts (`:1975` + `:2037`) — dead fallback, loud, acceptable; general_val/train disjointness is executed only in `scripts/pluto-pilot.sh:39-46`, not in the trainer (the AWS path trusts the mint record); `docs/QWEN4-35B-TRAINING-PLAN.md` roundtable section still says "~132M trainable" against the corrected `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` (`:1041`); frozen-suite generation is single-call over whole components (`eval_runtime.py:123-132` — 1,319-prompt padded batch + KV at once, × every rank at every save) which will OOM the moment NEW-1 is fixed and the suite is wired — batch the generate loop.
+
+## 3. Launch blockers, ranked
+
+1. **NEW-1 MCQ dict crash** — kills any run with `--frozen-suite-dir` (both trainers) at first save. The pluto pilot's `COMMON` (`pluto-pilot.sh:50-51`) does **not** wire the suite, so the 3×100-step pilots survive; the FULL SMOKE/anything that activates the in-training generalization guard is blocked.
+2. **NEW-2 + NEW-3 masters/momentum rank-unsafety** — blocks 35B multi-rank full_ft resume, and every 35B **cooldown** phase (which is mandatory, `--cooldown` default True).
+3. **NEW-4 PLE broadcast aggregate RAM** — blocks the entire 35B multi-rank path (2- and 4-rank) before step 1.
+4. **NEW-5 cooldown-callback orphaning** — blocks nothing but degrades the delivery phase's evidence trail.
+5. **NEW-6 volume sizing** — blocks long AWS full_ft runs by disk math only.
+6. Live-verify items (§4) — gate-conditional, not proven defects.
+
+**Scope note:** the compute CJ approved (pluto, 27B NF4-DDP smoke, pilot flags as written) has **no surviving code blocker** — its gates (Y1 disjoint check, SEL_HASH, W5 file checks, workers=0, strata/earlyoom checks, NF4+fla smokes closed in manifest `sm70_kernel_finding`) all check out, and its cooldown path avoids FSDP masters entirely. Blockers 2-4 sit squarely on the Qwen4-35B paid path that has not been authorized.
+
+## 4. Code defects vs declared gate-time live-verify items
+
+**Code (must fix pre-launch of the relevant path):** NEW-1 through NEW-6 above.
+
+**Legitimately gate-time (not code defects):**
+- `fsdp2_load_full_state_dict` exact signature/behavior + ignored-param device after broadcast (self-declared TODO, `:2193-2200`); gloo subgroup init under NCCL (`:2205`).
+- FSDP2-over-CheckpointWrapper semantics and `--fsdp-layer-cls` discovery (wrapper class is now `CheckpointWrapper`, so an explicitly-passed `--fsdp-layer-cls` would false-abort; default None path only prints — fine).
+- fla CUDA hub-kernel attribute on the 35B packed path (`fla_kernel_gate` TODO) — the 27B sm70 kernel result is already closed empirically (TRITON35_OK in manifest).
+- ExportableState 2-step resume semantics (which NEW-5 rides on) — verify replacement-vs-mutation live at the paid setup gate.
+- `StopStringCriteria` / `FusedCausalMsgOutput` field names in transformers 5.27.1 (B1-B4 gate covers).
+- NF4 sm70, fp16 overflow — **closed** by recorded smoke results (NF4_SM70 FP16_OK; FP16_27B_SMOKE_OK 23.57 GiB), pending nothing.
+- Heretic re-baseline (N10) and NoRA-vs-vanilla winner — process TODOs stubbed in `pluto-pilot.sh` (lines 55-56, 69); neither is code.
+- Checkpoint rotation protecting `best_model_checkpoint` under `save_total_limit=6` on the long run — live-verify at the pilot.
+
+## 5. Round 9 closure
+
+**NOT CLEAN.** Two items the batch explicitly claims fixed are not: frozen-suite scoring crashes on the committed suite's own MCQ format (Y2/NEW-1), and masters persistence is rank-unsafe by construction on the multi-rank path it was written for (Y4/NEW-2, NEW-3). The pluto 27B pilot as scripted may proceed — its gates hold, the data binding (shas, hashes, cutoff IDs, sentinel provenance) is genuinely solid — but "ALL code-fixable items fixed" is false, and the 35B path accumulates three blockers (NEW-2/3/4) that no live gate can resolve because they are arithmetic and race-by-design, not unknown-API questions.

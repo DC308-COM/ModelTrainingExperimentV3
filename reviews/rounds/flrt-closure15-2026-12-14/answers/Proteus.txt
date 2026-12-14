@@ -1,0 +1,43 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=354
+
+I have read every file in the committed tree at `d22d2fe` with line numbers, confirmed the on-disk `qlora_train_qwen4.py` (2777 lines) is far larger than the pasted "verbatim" blob (the paste is an elision — I audited the real file), and traced the exact batch-18 diff via `git show`. Here is the closure report.
+
+---
+
+# FLRT Closure Round 15 — Proteus IV verdict @ d22d2fe
+
+## (1) Claimed batch-18 fixes — verified
+
+| Fix | Status | Evidence (disk lines) |
+|---|---|---|
+| **F1 optimizer unify** | WIRED but WRONG-ARM — see N-1 | `lora_train_27b_v100.py:142` (`if self.optimizer is None:` dropped the `and self.loraplus_ratio > 1.0` guard from the diff) |
+| **F2 soup vacuous-gate** | PARTIAL — primary empty-check works, coverage check is a tautology | empty-check `qlora:455-457` (live); coverage-check `qlora:458-459` is unreachable (see N-2); save cadence `qlora:2554` / `lora:508`; merge gate `merge_lora_27b.py:75-77` (live) |
+| **F3 phase race** | FIXED for the write, but the barrier guards no in-process reader | `qlora:2585-2591`, `lora:537-543`. `phase.json` is never read back — soup selection uses in-memory `ph` (`qlora:2583`, `lora:535`); the "visible to all ranks before soup" guarantee is moot |
+| **F4 null-text** | FIXED at the scan site; holdout now fails OPEN — see N-3 | `filter_pre_cutoff_ids.keep` `qlora:732` (`or ""`); `v3_subset.py:44`; `filter_holdout` column-less passthrough `qlora:691-697` |
+| **F5 preflight non-overlap** | FIXED arithmetically; 35B-on-pluto still hard-aborts (expected) | `qlora:248-250` (`max(phase1, phase2)`); `PLE_RECEIVE_GIB=38` `qlora:151`. WORLD=3 rank0 need0=max(113,152)=152 > 119.6 avail → correct fail-closed abort |
+| **disk config** | WIRED but self-contradictory with "no silent prune" — see N-4 | `sagemaker_entry_qwen4.py:110`; `lora:212,414`; pilot gate `pluto-pilot.sh:79-83` |
+| **entry forwards --resume** | FIXED | `sagemaker_entry_qwen4.py:170-171` |
+
+## (2) NEW defects introduced by this batch (evidenced)
+
+**N-1 (HIGH — invalidates the gate the launch is built on). F1 flips the *vanilla delivery arm* to an optimizer it was never validated with.** Pre-F1, `ratio≤1` fell through to `super().create_optimizer()` → SFTConfig `optim="adamw_torch"` (fp32). The paired pilot winner (`general_512 PPL 5.098`, zero regression — `manifest.json` `pilot_vanilla_arm`) therefore ran on **fp32 AdamW**. The commit body admits this ("vanilla empirically FIT at r32 with **fp32**") yet routes the ratio-1 arm through `bnb.optim.AdamW8bit` (`lora_train_27b_v100.py:144-147`). So the FULL-SMOKE vanilla arm (`WINNER_FLAGS=--no-nora --loraplus-ratio 1.0`, `pluto-pilot.sh:76,82`) trains under quantized 8-bit optimizer states, **not** the optimizer that produced the recorded winner. Worse, `manifest.json` labels `pilot_vanilla_arm.optimizer` as "non-paged AdamW8bit LoRA+ ratio1" — contradicting both the code's prior behavior and F1's own rationale. The `--time-step` gate now exercises a *different* optimizer than the one the paired result came from. This is on the actual launch path and is untested (the cooldown/soup full smoke "awaits closure 15").
+
+**N-2 (LOW). F2 per-target coverage check is dead code.** In `soup_delta_w`, `count[b]` is only incremented for keys already present in `delta_sum` (`qlora:451-452`), so `count[b] < 1` is impossible — `qlora:458` never fires. Partial cross-checkpoint coverage (a target present in only some cooldown ckpts) silently averages over fewer ckpts; the "full per-target coverage" claim is false.
+
+**N-3 (MEDIUM — fails in the wrong direction). F4 holdout tolerance removes the only loud guard against a silent no-op.** Previously `filter_holdout` raised when the corpus lacked a `source` column; now it warns and passes the unfiltered dataset through (`qlora:691-697`), returning `{}`. The docstring still promises "the zero-match abort catches any future name→source mismatch loudly," but with the column absent the zero-match abort at `qlora:700-707` is never reached. If a future/pre-filtered corpus carries satellite/2600 content without a `source` field, D10-ii holdout is silently disabled and the novel-reasoning "generalization" probes leak into training — the PRIMARY generalization claim. Mitigated (not eliminated) by the independent 13-gram decontam + selection_hash binding.
+
+**N-4 (MEDIUM — two batch-18 changes conflict). `save_total_limit=3` re-enables the silent checkpoint deletion the disk policy forbids, and starves the cooldown soup.** `disk_config` asserts `keep_all_artifacts: true` / "no silent prune," yet the full smoke sets `--save-total-limit 3` (`pluto-pilot.sh:83`, wired to SFTConfig `lora:414`). HF's `_rotate_checkpoints` then deletes every checkpoint beyond the 3 most recent (best is force-kept, conditional on transformers 5.27.1 preserving it). During cooldown (`save_steps = num_decay//3 = 24`, `lora:508`), with a retained best occupying one of the 3 slots, the surviving cooldown checkpoints are `{144,168}` plus best(100) — i.e. **2 cooldown ckpts, not ≥3**. The F2 "≥3 cooldown ckpts for soup" guarantee and "keep all artifacts" cannot both hold. Also the pilot gate is `< 12G` (`pluto-pilot.sh:80`) while the manifest says `< 3G` (`disk_config.hard_stop`) — and `smoke_avail` (`pluto-pilot.sh:78`, MemAvailable, RAM not disk) is computed and never used.
+
+**N-5 (LOW — reproducibility). The committed pilot does not reproduce the experiment that produced the falsification.** `COMMON` pins `--lr 1e-4` (`pluto-pilot.sh:54`), so the NoRA/vanilla arms re-run at 1e-4, but `nora_hypothesis_FALSIFIED` and `paired_winner` were measured at `lr 2e-4` (`lr_decision`, `pilot_nora_arm`/`pilot_vanilla_arm`). Re-running the script's arms cannot regenerate the recorded 5.098-vs-12.41 evidence.
+
+## (3) Ranked launch blockers (current pluto 27B path)
+1. **N-1** — delivery-arm optimizer is unvalidated (8-bit ≠ the fp32 winner). Must re-gate or restore fp32 for the ratio-1 arm before the 600-step smoke.
+2. **N-4** — `save_total_limit=3` + soup; decide keep-all vs prune, and confirm best-checkpoint survives rotation.
+3. Untested cooldown→soup→merge end-to-end (the `c4_merge_verify` ran on a plain checkpoint-100 adapter, not on `soup_delta_w.pt` produced by a cooldown run).
+
+## (4) Code defects vs declared gate-time live-verify items
+- **Genuine code defects:** N-1, N-2, N-3, N-4, N-5.
+- **Declared live-verify (correctly out of code-scope; not defects, but unproven):** FSDP2 `fsdp2_load_full_state_dict` signature + PLE device (`qlora:2331,2338`); gloo CPU subgroup init (`qlora:2336`); `fused_head_gate` `_fused_forward` co_name check under the FSDP2 root wrap — may false-NO-GO on multi-rank full_ft (`qlora:2391`, F10 hard-abort); ExportableState 2-step callback restore (`qlora:1344-1361`); fla backend attribute (`fla_kernel_gate` TODO); `from transformers import StopStringCriteria` export path (`eval_runtime.py:130`, only on the frozen-suite path, off the launch path); Heretic N10 matched-seq re-baseline. NF4 sm70 + fp16 overflow are recorded CLOSED in `manifest.json` `sm70_kernel_finding` (`FP16_27B_SMOKE_OK`, 23.57 GiB), so those are no longer open items.
+
+## Closure verdict
+**NOT CLEAN.** No crash-level defect was found on the 27B launch path, but **N-1** means the full-smoke delivery arm runs on an optimizer that was never shown to win — the launch gate's own evidence (`paired_winner`, `nora_hypothesis_FALSIFIED`) does not cover it — and **N-4** means the cooldown soup can silently deliver from fewer checkpoints than claimed while contradicting the stated no-deletion policy. These are surviving correctness/validity defects tied to this batch, so the round cannot close CLEAN until N-1 and N-4 are resolved (N-2/N-3/N-5 should be fixed but are not hard blockers).

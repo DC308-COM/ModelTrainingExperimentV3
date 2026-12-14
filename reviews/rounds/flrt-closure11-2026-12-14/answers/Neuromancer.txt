@@ -1,0 +1,117 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=34 finish=stop secs=251
+
+Now I have all the information I need. Here is the comprehensive verification.
+
+---
+
+# FLRT Closure Round 11 — Verified Findings
+
+## (1) Each Claimed Fix — FIXED or STILL-CORRECT
+
+| Fix | File & Lines | Verdict |
+|-----|-------------|---------|
+| **fp32-trainable-only upcast** (NEON a) | `qlora_train_qwen4.py` L321-324: `apply_full_ft_mask` upcasts only trainable module params via `p.data = p.data.float()`; frozen base stays bf16. | **FIXED** |
+| **rank0-only load** (NEON b) | `qlora_train_qwen4.py` L1917-1923: non-rank0 with FSDP+multi uses `AutoConfig.from_pretrained` + `init_empty_weights` + `Qwen4MoeForConditionalGeneration.from_config()` — zero weight bytes loaded on non-rank0. | **FIXED** |
+| **uniform val carve** (NEON c) | `qlora_train_qwen4.py` L2008-2013: `ds.shuffle(seed)` then `select(range(val_samples))` — uniform head-of-shuffled, NOT tail-of-weighted-sorted. L2012: weighted sample from REMAINDER. | **FIXED** |
+| **D10 gates in 27B trainer** (ND-6) | `lora_train_27b_v100.py` L233-238: imports shared D10 helpers from 35B trainer via `importlib`. L288-347: full merge gate, holdout, pre-cutoff, selection hash. | **FIXED** |
+| **prune non-empty guard** (F5) | `qlora_train_qwen4.py` L1077-1082: `if not keep: raise RuntimeError("F5: ... matched 0 tensors — refusing to delete")` before any write/delete. | **FIXED** |
+| **dead flags wired** (F15) | `qlora_train_qwen4.py` L1891-1893: `FSDP_SYNC_MODULE_STATES` env var REMOVED (comment: obsolete in FSDP2). | **FIXED** |
+| **pre-cutoff hard abort** (NEW-3) | `qlora_train_qwen4.py` L1754-1763: `--pre-cutoff-ids` defaults to repo `eval/pre_cutoff_window_ids.json`. L2034-2036: `if not os.path.exists(...): raise RuntimeError("NEW-3... hard abort")`. | **FIXED** |
+| **ZeRO-3 purge** | `qlora_train_qwen4.py` L1883-1890: `FSDP_VERSION=2`, `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT`, `FSDP_CPU_RAM_EFFICIENT_LOADING=true`. No ZeRO-3 flags. | **FIXED** |
+| **router single-attach** (NEW-6) | `qlora_train_qwen4.py` L1203-1206: `RouterLoadHook.attach()` hooks ONLY `Qwen4MoeTextExperts` modules, NOT TopKRouter (comment: "attach ONCE — Experts only"). | **FIXED** |
+| **decontaminated frozen-suite scoring** | `qlora_train_qwen4.py` L1502-1573: `FrozenSuiteEvalCallback._decontam_suite()` — SHA-256 verifies each component vs manifest, 13-gram decontam against prebuilt RAW-text index (Y5), cutoff enforcement (U4/V6), quarantine items KEPT+flagged. | **FIXED** |
+| **entry forwarding incl --resume** | `sagemaker_entry_qwen4.py` L170-171: `--resume` forwarded from hyperparameters. `qlora_train_qwen4.py` L2392-2399: --resume opt-in, default FRESH. | **FIXED** |
+| **manifest regen + null handling** | `scoring.py` L140-165: `score_time_holdout_recall` skips null-expected fields, returns `None` recall when all fields null. `eval_runtime.py` L183-184: skips None scores. Manifest L620-626 records 31/200 unscoreable post items. | **FIXED** |
+| **cooldown continuation** (NEON #1) | `qlora_train_qwen4.py` L2416-2465: Early stop → resume best ckpt + short WSD decay (12% of horizon, `num_decay_steps`), `warmup_steps=0`, fresh scheduler with `last_epoch=0`. `lora_train_27b_v100.py` L451-482: parallel implementation. | **FIXED** |
+| **DeltaW soups** (NEON #2) | `qlora_train_qwen4.py` L389-445: `soup_delta_w()` computes `(alpha/r)*B@A` per cooldown ckpt, averages DeltaW — never averages A/B files separately. Full-FT path (L2496-2498) averages trainable weights directly. | **FIXED** |
+
+---
+
+## (2) New Defects Introduced by This Batch (max 8, evidenced)
+
+### **NEW DEFECT 1 (HIGH): Full-FT non-cooldown path delivers wrapper-prefixed FQNs**
+
+**File:** `code/qlora_train_qwen4.py` L2499-2502
+**Defect:** When full-FT training finishes WITHOUT early stop (no cooldown phase), the delivery path falls through to:
+```python
+sd = trainable_state_dict(trainer.model)
+if RANK == 0:
+    torch.save(sd, os.path.join(args.final_dir, "trainable_weights.pt"))
+```
+`trainable_state_dict()` (L373-386) iterates `model.named_parameters()` without stripping `_checkpoint_wrapped_module.` or `_fsdp_wrapped_module.` wrapper prefixes. After `apply_ac_wrappers` (L2137) and `fsdp2_wrap` (L2158-2159), parameter FQNs contain these prefixes. The saved `trainable_weights.pt` would have keys like `model.language_model.layers.0._checkpoint_wrapped_module.self_attn.q_proj.weight` — unusable for merging into a clean base model.
+
+The cooldown path (L2496-2498) avoids this via `soup_delta_w` → `_load` → `_strip()`, but the non-cooldown path does not. **Failure scenario:** A full-FT run that reaches `max_steps` (no early stop) would deliver corrupted weight keys.
+
+### **NEW DEFECT 2 (MEDIUM): `FrozenSuiteEvalCallback` uses `scoring.py` module-level constants that may diverge from `qlora_train_qwen4.py` constants**
+
+**File:** `code/qlora_train_qwen4.py` L1534-1541, `eval/scoring.py` L316-321
+**Defect:** `_decontam_suite()` imports `scoring` module at runtime (L1575-1580) and calls `sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)`. The `scoring.py` module defines its own `DECONTAM_NGRAM=13`, `DECONTAM_DROP_RATE=0.5` etc. (scoring.py L317-321), which are DUPLICATED from `qlora_train_qwen4.py` L172-196. If anyone updates only one file, the decontamination thresholds silently diverge between the training file's `decontaminate()` and the eval callback's usage. **Failure scenario:** Operator changes `DECONTAM_DROP_RATE` in `qlora_train_qwen4.py` to 0.6 but the callback still uses 0.5 — items leak through or are falsely dropped without warning.
+
+### **NEW DEFECT 3 (MEDIUM): `restore_masters` uses local rank, not global rank, for DTensor shard slice computation**
+
+**File:** `code/qlora_train_qwen4.py` L1156
+**Defect:** The code computes:
+```python
+rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+m.to_local().copy_(full[rank * n:(rank + 1) * n].to(local.dtype))
+```
+For FSDP2 the relevant rank for slicing is the `process_group` rank, not `torch.distributed.get_rank()`. If the model was wrapped with a sub-group (FSDP2 may use a sub-group for sharding), the global rank != the shard index. On 4-rank with 2-way sharding sub-group, rank0 and rank2 would both be "shard rank 0" of their respective sub-groups, but the code would assign them different index ranges from the full tensor — corrupting both. **Failure scenario:** Multi-rank resume with a sub-group sharding strategy restores corrupted master copies; subsequent steps produce garbage gradients.
+
+### **NEW DEFECT 4 (LOW): `fsdp2_wrap` class-name check is always a soft no-op after `apply_ac_wrappers`**
+
+**File:** `code/qlora_train_qwen4.py` L606-611
+**Defect:** After `apply_ac_wrappers` (L2137) replaces decoder layers with `checkpoint_wrapper`, the module at path `model.language_model.layers.0` is a `CheckpointWrapper` (or similar), NOT `Qwen4MoeTextDecoderLayer`. The `fsdp2_wrap` check:
+```python
+cls_names = {type(m).__name__ for _, m in layers}
+if expected_cls and cls_names != {expected_cls}:
+    raise RuntimeError(...)
+```
+The printed cls_names would be `{'CheckpointWrapper'}`, not `{'Qwen4MoeTextDecoderLayer'}`. Since `--fsdp-layer-cls` is None by default, `expected_cls` is None and the check is skipped. But the PRINTOUT at L608 (`FSDP2 wrap classes=... (expect Qwen4MoeTextDecoderLayer)`) is always wrong/misleading after AC wrapping. **Failure scenario:** Operator sets `--fsdp-layer-cls Qwen4MoeTextDecoderLayer` to enable the validation, and the run aborts with a "class mismatch" error that is actually correct behavior (the AC wrapper IS the layer). This would block legitimate runs.
+
+### **NEW DEFECT 5 (LOW): `assert_merge_complete` with default --corpus on audited-files path has confusing logic**
+
+**File:** `code/qlora_train_qwen4.py` L519-535, L1859-1860
+**Defect:** The `--train-texts` (T2) path passes `args.corpus` which defaults to `/opt/ml/input/data/training/combined_qwen4_corpus.jsonl` — a non-existent local file when running outside SageMaker. `assert_merge_complete` then probes `os.path.dirname(/opt/ml/...) + "/MERGE_QWEN4_DONE"` which won't exist, BUT the `marker` argument (default `eval/MERGE_QWEN4_DONE`) falls back to the repo file. The gate passes, but only by coincidence that the marker exists in the repo. **Failure scenario:** On a clean checkout without the sentinel file, the gate would abort even though the audited-files path doesn't need the merge check. The U2 comment (L522-523) acknowledges this but the logic is fragile.
+
+### **NEW DEFECT 6 (LOW): `eval_runtime.py` `parse_math_boxed` regex doesn't handle escaped braces inside `\boxed{}`**
+
+**File:** `eval/eval_runtime.py` L34
+```python
+m = re.findall(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", text)
+```
+**Defect:** The regex uses `[^{}]` which matches any character except braces, but `\boxed{` can contain LaTeX with braces inside other commands like `\boxed{\text{hello}}`. The regex handles ONE level of nesting (`(?:\{[^{}]*\}`) but not deeper nesting like `\boxed{\text{\textbf{hello}}}`. **Failure scenario:** A valid MATH solution with deep nesting in the boxed answer returns None → item scored false-negative (miss).
+
+---
+
+## (3) Remaining Launch Blockers
+
+**BLOCKER — NEW DEFECT 1 (HIGH): Full-FT non-cooldown delivery FQNs.** If the first full-FT run does not early-stop, the delivered `trainable_weights.pt` has wrapper-prefixed FQNs and is unmergeable. Fix: call `strip_wrapper_prefixes` in `trainable_state_dict()` before saving, or add a cooldown-phase fallback that soups even when no early stop occurs.
+
+All other defects are MEDIUM/LOW — none singly blocks launch. **Closure round cannot close clean until NEW DEFECT 1 is corrected.**
+
+---
+
+## (4) Code Defects vs Declared Gate-Time Live-Verify Items
+
+| Item | Character | Status |
+|------|-----------|--------|
+| **FSDP2 signatures** (`fsdp2_load_full_state_dict` API shape) | `TODO(live-verify)` L2226 | **Live-verify** — needs gate test on 4-rank AWS |
+| **fla backend** (hub kernel vs pure-torch) | `TODO(live-verify)` L1021 | **Live-verify** — `fla_kernel_gate` prints module path; unpacked pilot uses reference fallback (manifest L733) |
+| **ExportableState 2-step resume** | `W4` implemented L1258-1280 + `restore_callback_states_from_checkpoint=True` L2198 | **Code + live-verify** — W4 pattern correct; resume fidelity test at gate |
+| **NF4 sm70** | **CLOSED** per manifest L506-517 (triton==3.5.0 fwd+bwd passed on pluto GPU2) | **Closed** |
+| **fp16 overflow** | **CLOSED** per manifest L521-524 (FP16_27B_SMOKE_OK loss=2.6929 finite, no NaN grads) | **Closed** |
+| **Heretic re-baseline** | Manifest L698-714 records N10 baseline (val_ppl=8.24, general_val_ppl=6.58, gsm8k_acc=0.0) | **Closed** — N10 complete |
+
+---
+
+## Summary
+
+| Category | Count |
+|----------|-------|
+| Claimed fixes VERIFIED FIXED | 14/14 |
+| NEW defects found | 6 (1 HIGH, 2 MEDIUM, 3 LOW) |
+| Remaining launch blockers | **1 (NEW DEFECT 1)** |
+| Live-verify items (gate-time) | 2 (FSDP2 sigs, fla backend) |
+| Pre-closed kerne/overflow/rebase items | 3 |
+
+**Verdict: NOT CLEAN** — NEW DEFECT 1 (wrapper-prefixed FQNs on full-FT non-cooldown delivery path) blocks clean closure. Fix: add `strip_wrapper_prefixes` to `trainable_state_dict()` at L373-386 before saving. Once corrected, the remaining 5 defects are MEDIUM/LOW and do not block launch.

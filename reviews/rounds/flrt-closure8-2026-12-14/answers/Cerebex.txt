@@ -1,0 +1,90 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1157
+
+The snapshot matches the pasted tree (verified via `git log`/`git show`/grep on opened files). Audit follows.
+
+---
+
+**Overall Grade: C+ — *Substantially Improved, Self-Crediting, Not Launch-Clean***
+
+The W1–W7 batch is real work, and the majority of the claimed fixes are genuinely present in the committed tree. But the team's claim that "ALL code-fixable items are fixed" is refuted by its own diffs: two of the fix sites (W2, V7-decontam-scoring) introduce *new* defects at the point of repair, one prior "fix" (V3 master serialization) is provably unproven and wrong on at least one plausible save path, and a load-bearing commit-message claim ("trainer ref re-attached post-restore") corresponds to no code whatsoever. A round closes CLEAN only if no surviving code defect blocks launch. One does — several do. This is not CLEAN.
+
+---
+
+## 1. Claimed-Fix Verification
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast (NEON a) | **FIXED** | `code/qlora_train_qwen4.py:293-320` — only trainable modules upcast (`p.data.float()` at :320); frozen base untouched; whole-model fp32 load eliminated. Honest caveat recorded in `eval/manifest.json` `fp32_master_design.verifier_caveat`. |
+| 2 | rank0-only load (NEON b) | **FIXED** | :1838-1845 (`RANK != 0` → `init_empty_weights` + `from_config`); preflight splits rank0-load vs PLE-receive vs sender-pickle budgets (:226-253, :74-79), fail-closed (U5). |
+| 3 | uniform val carve (NEON c) | **FIXED** | :1939-1943 — shuffle(seed) → val = head, weighted train from remainder. V11 overlap abort :1986-1990 (27B: :334-338) backstops it. |
+| 4 | D10 gates in 27B trainer (ND-6) | **FIXED** | `code/lora_train_27b_v100.py:242-246, 297-339, 393-396` — merge gate, holdout, pre-cutoff, selection hash, frozen-suite callback all wired via `_shared`. |
+| 5 | Prune non-empty guard (F5) | **FIXED** | :1075-1078 — raises *before* any deletion; delete path :1080-1096 rank-guarded. |
+| 6 | Dead flags wired / entry forwarding incl `--resume` (NEON d) | **FIXED** | `code/sagemaker_entry_qwen4.py:164-187` — resume :171-172, `no_pre_cutoff` :182-183, audited hash :186-187, WSD knobs forwarded. |
+| 7 | Pre-cutoff hard abort (NEW-3) | **FIXED** | :1855-1858 (35B), 27B :312-315, `scripts/v3_subset.py` R8 — supplied-but-missing hard-aborts. |
+| 8 | ZeRO-3 purge | **FIXED (by removal)** | Grep across all three code files: zero ZeRO/DeepSpeed references remain. |
+| 9 | Router single-attach (NEW-6) | **FIXED** | :1120-1132 — hooks Qwen4MoeTextExperts only, once. |
+| 10 | Decontaminated frozen-suite scoring (F3 (n)) | **FIXED — but unreachable in the wired configuration** | `_decontam_suite` :1437-1503 is correctly written (sha-verify :1449-1456, quarantine-keep-flagged). See NEW-2: the fallback it depends on crashes. |
+| 11 | Cooldown continuation (NEON #1 / V4 / S3) | **FIXED structurally** | :2323-2371; 27B :424-460. But W2's mechanism is rank-unsafe — see NEW-1. |
+| 12 | DeltaW soups (NEON #2 / R7 / S4 / W7) | **FIXED** | `soup_delta_w` :400-443 — B@A with (α/r) scaling :430; full_ft averaging :414-417; soup-before-cleanup ordering :2407-2413; W7 prefix strip 27B :464-466; `scripts/merge_lora_27b.py` handles the trailing-dot key (`name + "weight"`) with a 0-missing assert. |
+| 13 | W1 Optimizer subclass | **FIXED as claimed** | :1241-1260 — real subclass, `param_groups` shared with inner :1260; commit message reports live `get_scheduler` acceptance on venv-v3 (unverifiable from snapshot — no artifact committed). |
+| 14 | W2 cooldown anneal | **FIXED in intent, NEW defect in mechanism** | :1334-1355 / 27B :151-166. See NEW-1. |
+| 15 | W3 ExportableState import | **FIXED** | :118 and 27B:38-40 (`from transformers.trainer_callback import ExportableState`). |
+| 16 | W4 callback restore | **PARTIAL** | `state()`/`from_state()` contracts match the claimed 5.27.1 shape (:1190-1204, 27B:83-99); `restore_callback_states_from_checkpoint=True` :2112. But see NEW-4: the "re-attach" is a comment, not code. |
+| 17 | W5 pilot file gates | **FIXED** | `scripts/pluto-pilot.sh` (read via `git show e14afc8`): existence-checks TRAIN/VAL/GENERAL_VAL/REPLAY before model load. |
+| 18 | W6 manifest-only suite load | **FIXED** | :1400-1416 + fail-closed in `_decontam_suite` :1449-1456; `kind == "general"` excluded from scored suite. |
+| 19 | Manifest regen + null handling | **FIXED** | `eval/manifest.json` `audit_v2`, `null_expected_counts`, `scoring_null_handling`; `eval_runtime.field_recall` None items skipped in `score_exact_components` (`if r is not None`). |
+
+---
+
+## 2. NEW Defects Introduced By This Batch (ranked; max 8)
+
+**NEW-1 (batch 9, W2): rank-unsafe `scheduler.pt` hide/rename — TOCTOU crash mid-cooldown.** `qlora_train_qwen4.py:1341-1355` and `lora_train_27b_v100.py:151-166`: `moved = os.path.exists(sch)` then `os.replace(sch, hidden)`, executed on **every rank** (transformers calls `_load_optimizer_and_scheduler` on all ranks, and the 35B `_load_from_checkpoint` override :1365 calls it *again*). On a shared checkpoint FS, two ranks can both pass `exists()` before either rename lands; the second `os.replace` raises `FileNotFoundError` before the `try` (and the mirror race exists on the rename-back in `finally`). Failure scenario: 4-rank full_ft early-stops → all ranks enter cooldown resume simultaneously → rank 2 crashes on the rename → torchrun tears down the job at the start of the mandatory cooldown phase. The very phase NEON #1 mandates.
+
+**NEW-2 (batch 8 V7, survives batch 9): frozen-suite decontam fallback is a crash.** `qlora_train_qwen4.py:1466-1469`: `texts = self.trainer.train_dataset["text"]` runs whenever `train_index is None`. It *is* None on the planned path: main() builds `train_index` only `if frozen_items` (:2001-2010), i.e. only when `--frozen-eval` is passed, and the callback is wired with that value (:2289-2290); the 27B trainer never passes it at all (27B:393-396). After TRL `_prepare_dataset` (packing/bfd, `dataset_text_field="text"`) the raw `text` column is tokenized away → `KeyError` → exception raised *outside* the `try` (which only wraps `score_exact_components`, :1527) → training dies at the first save (step 100). If the column somehow survives, you instead build a 16M-gram index inside `on_save` on every rank mid-paid-run. Either way, "decontaminated frozen-suite scoring" is not reachable via `--frozen-suite-dir` alone — which is precisely the configuration the manifest describes.
+
+**NEW-3 (batch 8 V3, re-touched by W1): Fp32MasterOptimizer serialization is wrong on every plausible save path.** :1281-1284 — `state_dict()` does `m.detach().cpu().clone()` on DTensor masters. This executes on **all ranks** (arguments evaluate before `accelerator.save`'s main-process guard). On torch 2.8 DTensor, a cross-device `.cpu()` is not a supported dispatch → crash at the first optimizer save (multi-rank full_ft). If, instead, 5.27.1 routes FSDP2 optimizer saves through the DCP API, the custom `{"opt", "masters"}` dict is bypassed entirely → masters are never persisted → V3's `load_state_dict` is never called → at resume, AdamW moments are restored but master *values* remain their pre-load clones (base weights); `step()` then copies stale master→shard and silently corrupts resumed training. Two failure modes, both untested, one silent. This is the strongest candidate for a paid-run data-loss bug in the tree.
+
+**NEW-4 (batch 9, W4): "trainer/router_hook refs re-attached post-restore" is fiction.** :1181 and 27B:74 state the mechanism; grep confirms **no code re-attaches it anywhere in either file**. If 5.27.1 `_load_callback_state` reconstructs via `type(cb)(**args)` — which the comment itself asserts — the restored callbacks keep `trainer=None`/`router_hook=None` forever. Consequence after any `--resume`: domain PPLs and router-load CV stop reaching `log_history` (both guarded by `if self.trainer is not None`, :1217, :1233). Early stop and the >2% hard-stop survive (injection is unguarded), so this is observability loss, not control loss — but a comment asserting a mechanism that does not exist is exactly the kind of thing this audit exists to catch.
+
+**NEW-5 (batch 8 F5/F6): SageMaker volume sizing is arithmetic on the wrong artifact.** `sagemaker_entry_qwen4.py:209-213`: `VolumeSizeInGB >= pruned(1|8) × limit + 20` → 26/68 GB. Both multi-rank paths exceed it: (a) full_ft writes the **full** FSDP state transiently before `TrainableOnlySave` prunes — ~113 GB live alongside ~48 GB of prior pruned checkpoints at the first save; (b) multi-rank **lora never prunes at all** (`TrainableOnlySave` is attached only for full_ft, :2303-2307) → 6 checkpoints × ~113 GB under the `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` env (:1779) ≈ 680 GB on a 26 GB volume. Failure: job dies at save #1 on the paid g6e path.
+
+**NEW-6 (minor):** `phase.json` written by all ranks unguarded (:2358-2361; 27B equivalent) — content-identical, so benign, but it is a second uncoordinated shared-FS write in the same code phase as NEW-1.
+
+**NEW-7 (minor):** `--val-corpus` override exists only in the raw-corpus branch (35B :1922-1926; 27B same) — silently dead on the audited `--train-texts` path while the entry forwards it unconditionally (:167-170). The V11 abort (:1986) is the only saving throw against an operator who believes the handoff was honored.
+
+**NEW-8 (minor):** 27B raw-path replay takes the first n rows with **no dedup** vs train/val (27B:326-330) — asymmetric with 35B's R11 dedup (:1950-1966). Fail-closed in practice (selection hash required, :339-340), but the path is a trap: it cannot satisfy a hashed run, and nothing in it warns of that until abort.
+
+---
+
+## 3. Launch-Blocker Ranking
+
+1. **NEW-2** — primary generalization claims (novel_reasoning/time-holdout, the manifest's PRIMARY tier) unevaluated in-run, plus a hard crash at first save on the wired config. Blocks launch.
+2. **NEW-3** — full_ft multi-rank: crash at first save or silent resume corruption. Blocks any run >100 steps and its resume.
+3. **NEW-1** — cooldown rank crash. Blocks the mandatory cooldown on multi-rank (single-rank safe).
+4. **NEW-5** — SageMaker volume sizing. Blocks the paid path only; pluto unaffected.
+5. **NEW-4** — post-resume observability. Does not block launch; blocks trustworthy log evidence.
+
+---
+
+## 4. Code Defects vs. Declared Gate-Time Live-Verify
+
+**Code defects (above):** NEW-1 through NEW-8.
+
+**Correctly declared live-verify (not code defects):** `fsdp2_load_full_state_dict` signature + PLE device (:2053-2060); gloo CPU subgroup init; fla 0.6.0 backend-attribute confirmation (`fla_kernel_gate` TODO); ExportableState 2-step resume semantics (overlaps NEW-4 — the mechanism itself is the open question); NF4 sm70 (manifest records CLOSED, prep-script rerun still owed); fp16 overflow (recorded PASS at r16 — note r64 launch config ≠ smoke config, so the pass is not the launch configuration); Heretic N10 re-baseline.
+
+**Undeclared live-verify the team failed to declare:** whether trl 1.20's `_fused_forward` patch applies to **non-peft** (full_ft) models at all. `fused_head_gate` (:913-990) hard-aborts on static FAIL for all paths (:985-988); if trl only patches PeftModel forwards, the entire full_ft Run A dies at gate with a false NO-GO. Nowhere is this listed as a gate-time item.
+
+**Citation audit:** the commit message's "LIVE-TESTED on pluto venv-v3" claims (W1, W3) and "Unit-tested W2/W4 PASS" cite no committed test artifact, transcript, or log. Zero test files exist in the batch's diffstat. "LIVE-TESTED" without a retrievable artifact is a claim, not evidence.
+
+---
+
+## 5. Mandatory Revisions Before This Round Can Close CLEAN
+
+1. Fix NEW-1: perform the hide/rename on rank0 only with a barrier, or patch the load path without filesystem mutation.
+2. Fix NEW-2: build `train_index` in main() whenever `--frozen-suite-dir` is given (not only `--frozen-eval`), pass it into the 27B callback, and delete the `train_dataset["text"]` fallback or guard it with a column check.
+3. Fix NEW-3: assert the serialization path at the V9 gate (save/load roundtrip of `Fp32MasterOptimizer.state_dict()` including masters) before paid steps; replace `m.detach().cpu().clone()` with a rank0-gated, DTensor-safe gather.
+4. Either implement the W4 re-attach or delete the comment and document that post-resume logging dies.
+5. Correct `sagemaker_entry_qwen4.py:209-213` for both multi-rank paths (transient full artifact + unpruned lora).
+6. Commit the venv-v3 test transcript or stop writing "LIVE-TESTED" in commit messages.
+
+Resubmit with these. Until then: **the round does not close CLEAN.**

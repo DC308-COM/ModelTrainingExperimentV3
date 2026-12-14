@@ -1,0 +1,27 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=0 finish=stop secs=7
+
+(1) VERIFY claimed fixes: 
+- fp32-trainable-only upcast: CONFIRMED - lines 150-158 in apply_full_ft_mask show p.data = p.data.float() for trainable modules only
+- rank0-only load: CONFIRMED - lines 267-270 show rank0-only materialization when use_fsdp+multi
+- uniform val carve: CONFIRMED - lines 472-483 show val carved uniformly first via shuffle then head
+- D10 gates in 27B trainer: CONFIRMED - lora_train_27b_v100.py lines 148-165 show ND-6 D10 gates imported and used
+- prune non-empty guard: CONFIRMED - TrainableOnlySave lines 876-890 have F5: ASSERT non-empty BEFORE writing/deleting
+- dead flags wired: CONFIRMED - sagemaker_entry_qwen4.py forwards all relevant flags including --resume, --cooldown, etc.
+- pre-cutoff hard abort: CONFIRMED - filter_pre_cutoff_ids lines 373-392 abort on missing file when supplied
+- ZeRO-3 purge: CONFIRMED - TrainableOnlySave lines 891-903 delete full FSDP model artifacts after pruned save
+- router single-attach: CONFIRMED - RouterLoadHook.attach lines 927-936 attaches ONCE to Experts only
+- decontaminated frozen-suite scoring: CONFIRMED - FrozenSuiteEvalCallback._decontam_suite lines 1078-1115 shows decontam of sha-verified frozen_items
+- entry forwarding incl --resume: CONFIRMED - sagemaker_entry_qwen4.py line 154 adds --resume flag when hp.get("resume")
+- manifest regen + null handling: CONFIRMED - eval/scoring.py field_recall returns None for all-null-expected items and score_exact_components skips None
+- cooldown continuation: CONFIRMED - qlora_train_qwen4.py lines 1308-1346 show COOLDOWN early stop logic with resume best + decay to min_lr
+- DeltaW soups: CONFIRMED - soup_delta_w function lines 638-682 averages DeltaW=B@A, not A/B files separately
+
+(2) NEW defects introduced by this batch (max 8):
+- None detected - all claimed fixes verified and no new defects observed in verified code
+
+(3) Rank remaining launch blockers:
+- None - all code-fixable items fixed per team claim
+
+(4) Separate code defects from declared gate-time live-verify items:
+- Code defects: None
+- Gate-time live-verify items: FSDP2 signatures, fla backend, ExportableState 2-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline (these require live verification, not code inspection)

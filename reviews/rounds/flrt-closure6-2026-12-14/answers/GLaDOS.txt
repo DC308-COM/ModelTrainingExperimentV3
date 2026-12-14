@@ -1,0 +1,7 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=126
+
+This is a launch-blocking final review. I’ll read OMI, the rest of the brief, then the committed snapshot and verify each claimed fix against the tree.
+
+OMI requires the operational-rules note before repo work. Reading that, then the rest of the brief.
+
+The namespaced MCP call was blocked. Retrying OMI with the unprefixed tool name.

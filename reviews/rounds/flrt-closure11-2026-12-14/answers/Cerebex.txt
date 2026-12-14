@@ -1,0 +1,85 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1323
+
+# FLRT CLOSURE ROUND 11 — AUDIT OF THE BATCH-13 "ALL FIXED" CLAIM @735a17c
+
+**Overall Grade: B− — Mostly Genuine, Overbroad, and Unproven Where It Matters Most**
+
+Twelve of the thirteen named fixes are, in fact, in the tree — I verified each against the snapshot rather than trusting the claim, a courtesy the claimants did not extend to their own library-internal citations. But "ALL code-fixable items fixed" is a sweeping universal, and universals die on a single counterexample. I found four surviving code defects, three of them clustered in the full_ft FSDP2 checkpoint/resume machinery that this very batch claims to have fixed (Z1/Z3/Y4/F5) and that has **never executed** — the recorded pilot (`pilot_time_step`, manifest) is the 27B NF4/DDP path, which touches none of it. A round cannot close CLEAN on code that has never run and structurally cannot serialize its own optimizer state.
+
+---
+
+## 1. Claim-by-Claim Verification
+
+| # | Claimed fix | Verdict | Evidence (opened, cited) |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:324` — `p.data = p.data.float()` applied only to `requires_grad` params inside `apply_full_ft_mask` (:297); master copy in `Fp32MasterOptimizer` (:1320) |
+| 2 | rank0-only load | **FIXED** | :1915–1923 — non-rank0 `init_empty_weights` + `from_config` |
+| 3 | uniform val carve | **FIXED** | :2023–2026 (`ds_shuf` head-carve before weighted sampling); 27B parity `lora_train_27b_v100.py:308–312` |
+| 4 | D10 gates in 27B trainer (ND-6) | **FIXED** | :289 merge gate, :302 holdout, :306 pre-cutoff, :344 V11 overlap abort, :346 selection hash. Caveat: the 27B writes **no** train_meta manifest — holdout/pre-cutoff counts are printed, not recorded |
+| 5 | prune non-empty guard (F5) | **FIXED** | :1080–1082 raises *before* any deletion |
+| 6 | dead flags wired (NEON (d), incl. `--resume`) | **FIXED** | `sagemaker_entry_qwen4.py:164–171` |
+| 7 | pre-cutoff hard abort (NEW-3) | **FIXED** | :1997–2001 (35B), 27B :305; default `eval/pre_cutoff_window_ids.json` exists (814 KB, verified on disk) |
+| 8 | ZeRO-3 purge (F15) | **FIXED** | :1891 — `FSDP_SYNC_MODULE_STATES` removed; grep confirms only the explanatory comment remains |
+| 9 | router single-attach (NEW-6) | **FIXED** | :1203–1207 (Experts only, once) + per-eval reset (:1211+) |
+| 10 | decontaminated frozen-suite scoring (F3-n) | **FIXED, with caveat** | `_decontam_suite` :1502+ — sha-verify fail-closed (U6/U8), quarantine kept-and-flagged per `quarantine_decisions` policy. Caveat = NEW-4 below |
+| 11 | manifest regen + null handling | **FIXED, with caveat** | `eval/manifest.json` `audit_v2` committed; `null_expected_counts` present; `field_recall` None-skipped (`eval/eval_runtime.py:101`, `:187`). Caveat = NEW-4 |
+| 12 | cooldown continuation (Y3/V4) | **FIXED structurally** | :1426–1446 (35B), 27B :161–167; `cooldown_start` = best-ckpt step. *But it stands on the resume-fidelity cluster that is itself defective — see NEW-1/2* |
+| 13 | DeltaW soups (NEON #2 / R7) | **FIXED** | :429–436 — `(alpha/r)*B@A`, never A/B files; 27B prefix strip :490–492 |
+
+Sentinels verified present: `eval/MERGE_QWEN4_DONE`, `general_val.jsonl`, `novel_reasoning.jsonl`, `time_holdout_post/pre.jsonl`, full `public_ood/` set. `requirements-qwen4.txt:29` pins `triton==3.5.0` as the manifest claims.
+
+---
+
+## 2. New Defects Introduced / Left Open by This Batch (6 of 8 allowed)
+
+**NEW-1 — full_ft optimizer state cannot round-trip: DTensors through `torch.save`/`weights_only` (CONFIRMED structure, failure mode PLAUSIBLE).**
+`qlora_train_qwen4.py:1133` does `torch.save(opt.inner.state_dict(), "inner_state.pt")` — under FSDP2, AdamW `exp_avg`/`exp_avg_sq` are DTensors; torch-level pickling of DTensor is not a supported path (DCP is), and even if it saved, :1168 reloads with `torch.load(..., weights_only=True)`, which will not unpickle a DTensor. Same hazard at :1362 (`Fp32MasterOptimizer.state_dict` stores `m.detach().cpu().clone()` — DTensor clones — flowing into Trainer's optimizer.bin under `save_only_model=False`). Failure scenario: the first full_ft multi-rank save (step 100) crashes the run, or resume crashes at load / shape-mismatches in AdamW. Only `masters.pt` is safe (:1121–1131 gathers via `full_tensor()` → plain tensors). Demand: one real save→resume cycle before any paid step.
+
+**NEW-2 — `restore_masters` shard arithmetic is silently wrong for uneven shards.**
+:1154–1157: `n = local.shape[0]; m.to_local().copy_(full[rank*n:(rank+1)*n])` — correct only if every trainable tensor's dim0 divides WORLD evenly. FSDP2 `Shard(0)` places remainder rows on earlier ranks; for any trainable dim0 % 4 ≠ 0 (e.g., a shared-expert intermediate), resume **silently restores the wrong master rows**. Unlike NEW-1, this is corruption, not a crash.
+
+**NEW-3 — `load_best_model_at_end=True` cannot load best for pruned full_ft checkpoints → silent wrong delivery.**
+SFTConfig sets it (:2201), but `TrainableOnlySave` deletes *every* standard weights artifact (:1091–1100 removes `*.safetensors`/`*.bin`/`startswith("model")`), leaving only nonstandard `pytorch_model_fsdp.bin`/`trainable_only.safetensors` (:1087–1089). The `_load_from_checkpoint` override (:1426) covers explicit resume — nothing covers Trainer's end-of-train best-model reload, which searches standard filenames. Failure scenario: full_ft runs to ceiling (no early stop) or `--no-cooldown` → best step ≠ final step → :2500 `trainable_state_dict(trainer.model)` delivers **last-step** weights, at most with a log warning.
+
+**NEW-4 — the frozen manifest declares a scoring function the pipeline never calls.**
+`eval/manifest.json` `scoring.time_holdout.function = "scoring.score_time_holdout_recall"` — but the wired path is `eval_runtime.score_exact_components` (:177) → `field_recall` (:101), whose field list **folds CWE into the recall mean**, while `scoring.py:140–162` (which separates `cwe_match`, per the manifest's own "true unseen taxonomy" note) is dead code. The PRIMARY generalization numbers would be computed by a different function than the frozen manifest declares. Audit-trail defect; trivial fix, non-trivial embarrassment.
+
+**NEW-5 — suite generation has no item cap; "cheap exact-match at saves" is unpriced.**
+`eval_runtime.py:146–177` generates for *every* item of every loaded component at every save — manifest total ≈ 3.7k items (gsm8k 1319 + math 928 at 1024 new-tokens each). `MAX_NEW_TOKENS` (:20) caps tokens-per-item, not item count — Y7's "cap 512" is a token cap only. `on_save` is not rank-gated, so all ranks duplicate the whole suite; the TIME_STEP output admits it "excludes eval/save overhead." Cost defect, not correctness.
+
+**NEW-6 — `restore_masters` assumes optimizer exists at `_load_from_checkpoint` time.**
+:1438/:1446 call `restore_masters(self.optimizer, ...)`. If transformers 5.27.1 invokes `_load_from_checkpoint` before `create_optimizer_and_scheduler`, `self.optimizer is None` → :1143 isinstance no-op → masters restored only via the (per NEW-1, broken) optimizer.bin path. I cannot verify 5.27.1 call order from this snapshot (no vendored source) — so, applying to myself the standard I apply to others: **PLAUSIBLE, gate-mandatory**, not asserted fact.
+
+---
+
+## 3. Ranked Remaining Launch Blockers
+
+1. **NEW-1 cluster** (full_ft save/resume serialization) — blocks the 35B paid run; prove with a live save→resume cycle.
+2. **NEW-3** (silent best≠delivered, full_ft no-cooldown/no-early-stop).
+3. **NEW-2** (silent master corruption on resume; needs placement-aware reshard or a dim0 % world divisibility abort at init).
+4. **NEW-4** (manifest/scoring reconciliation — blocks the D10 claim, not the GPU).
+5. Declared gate-time (not defects until the gate says so): `fsdp2_load_full_state_dict` with `original_sd=None` on non-rank0; fused-head NO-GO on full_ft (F10 aborts *all* paths — if trl 1.20's fused forward is peft-gated, full_ft cannot launch at all); fla kernel-attribute check; the ~38 GiB `broadcast_object_list` over gloo (:2235–2240).
+6. Non-blockers: NEW-5/6, 27B manifest absence, `meta["warmup_ratio"]` stale key, trailing-dot soup keys.
+
+The **27B pluto path** is separately launchable after its checklist: none of NEW-1..3 touch it (LoRA/DDP, standard peft artifacts, no `Fp32MasterOptimizer`). I also checked the thing you'd expect a reviewer to skip: `eval/public_ood/gsm8k_test.jsonl` line 1 carries a `text` column, so the 27B `val_gsm8k` eval wiring does *not* crash TRL prep. You're welcome.
+
+## 4. Code Defects vs. Declared Gate-Time Live-Verify
+
+- **Code defects (this round):** NEW-1, NEW-2, NEW-3, NEW-4; minor NEW-5, NEW-6.
+- **Declared live-verify (not charged):** FSDP2 signatures, fla backend attribute, ExportableState 2-step resume, fused-head B1–B7 semantics, WSD kwargs/clamping.
+- **CLOSED by recorded artifacts (verified present, measurements not re-run):** NF4 sm70, fla sm70 triton 3.5.0, fp16 overflow smoke (loss 2.6929 finite), N10 re-baseline (8.2358/6.5797/0-of-50), 27B `--time-step` PASS (18.582 s/step, 26.74 GiB, hash-bound), pluto resource gate.
+
+## Citation Audit
+
+Still asserted, never evidenced in this tree: `trainer.py:2899-2908`, `optimization.py:505`, `trainer_callback.ExportableState` (no vendored transformers — a comment is not a citation; convert each to a gate-time assert); `bnb#1849/#2162`, `peft#4161/#4247/#3942`, `transformers#51981/#50185` (external, offline-unverifiable); the PLE shard-1 header claim; `$197.60` and the NVD mtime (live claims, prose only). Symmetrically, my own NEW-1/NEW-6 are inferences from torch/transformers semantics, not measured failures — they carry PLAUSIBLE flags and gate-mandatory experiments, as they should.
+
+## Mandatory Revisions Before "CLEAN"
+
+1. Live save→resume cycle on full_ft/FSDP2; replace DTensor `torch.save` with DCP or `full_tensor()`-gathered momentum.
+2. Placement-aware `restore_masters` reshard (or init-time divisibility abort).
+3. Fix best-model delivery for pruned full_ft checkpoints; gate-assert delivered-step == best-step.
+4. Reconcile `manifest.json` scoring function with `eval_runtime.field_recall`; move CWE out of the mean.
+5. Gate asserts for every library-internal claim currently living in comments.
+6. Record NEW-5/NEW-6 as accepted costs or fix them.
+
+**Verdict: Round 11 does not close clean.** Four code defects survive on the primary paid path — one silent, one corrupting, one unexercised, one misdocumented. The batch did most of its homework; it did not do the exam.

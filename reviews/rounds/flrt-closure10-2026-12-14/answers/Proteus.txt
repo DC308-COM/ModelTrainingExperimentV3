@@ -1,0 +1,68 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=825
+
+# FLRT Closure Round 10 — Qwen4-35B path @3bed940 — **VERDICT: HOLD (round does NOT close clean)**
+
+Read-only pass over the snapshot; all cited lines are from files I opened (`code/qlora_train_qwen4.py` in full, `eval/eval_runtime.py` in full, plus targeted reads/greps and `git show 3bed940`). Batch 11 touched exactly three files: trainer (Z1/Z3/Z4 hunks), eval_runtime (Z2 hunk), new `scripts/n10_base_rebaseline.py` — I audited the full diff, not just the paste.
+
+---
+
+## 1. Claimed-fix verification
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** (caveat) | `qlora_train_qwen4.py:321-324` upcasts only masked modules; frozen base stays bf16. Caveat: FSDP2 keeps **fp32 shards** (param_dtype casts the compute copy), so `T7_SHARD_EVIDENCE … (bf16 expected)` at :2275 will print `float32`, and the masters (:1334) are a documented redundant 5.3 GB copy (manifest `verifier_caveat` acknowledges). |
+| 2 | rank0-only load | **FIXED** | :1917-1925 — non-rank0 `from_config` under `init_empty_weights`; rank0 `from_pretrained`. |
+| 3 | uniform val carve | **FIXED** | :2023-2026 (shuffle → head carve → weighted-sample remainder); 27B parity at `lora_train_27b_v100.py:308-312`. |
+| 4 | D10 gates in 27B trainer | **FIXED** | :289 merge, :299-306 holdout+pre-cutoff (missing-file abort), :341-346 V11, :346 selection hash, :354-362 V1. (Out of the 35B defect scope; claim stands.) |
+| 5 | prune non-empty guard | **FIXED** | :1078-1082 raise precedes any write/delete. (Rank0-only raise after a collective gather can strand other ranks on the NCCL watchdog — acceptable fail-closed.) |
+| 6 | dead flags wired | **FIXED** | every declared argparse flag has a use-site in `main()` (spot-checked all 40+: `--val-eval-samples` :2103/2109, `--target-tokens-per-step` :1839-1843, `--wsd-*` :1811-1814, `--time-warmup/reps` :2327/2330, `--corpus-prefiltered` :1989-1993, etc.). |
+| 7 | pre-cutoff hard abort | **FIXED** | :1996-2002 supplied-but-missing raises; `--no-pre-cutoff` opts out explicitly (:1762-1763); v3_subset R8 parity :27-32. |
+| 8 | ZeRO-3 purge | **FIXED** | grep: no `zero3/zero_3/deepspeed` code anywhere; only a docstring mention of DeepSpeed unwrap semantics (:931). |
+| 9 | router single-attach | **FIXED** | :1203-1207 — Experts only, router not hooked. |
+| 10 | decontaminated frozen-suite scoring | **FIXED** | :1502-1573 (recursive sha fail-closed :1510-1523, quarantine-kept+flagged :1542-1546, V6 post/pre from item `suite` :1556-1565, Y5 fail-closed index :1536-1538). Independently confirmed: **all 11 committed suite files' sha256 match manifest.json exactly** (re-hashed, e.g. novel `bdf108b4…`, post `ad6ea564…`, general_val `c48f386e…`); schema sampled — CyberMetric dict choices, MMLU int gold, post items `published>2026-11-19`, `expected` present. |
+| 11 | entry forwarding incl `--resume` | **FIXED** | `sagemaker_entry_qwen4.py:164-186` (NEON d), `--resume` :170-171, `--no-cooldown` :172-173, `--no-pre-cutoff` :181-182, hash :185-186. |
+| 12 | manifest regen + null handling | **FIXED** (drift) | `selection_hash==audit_v2==588604…` bound at manifest :549-551; null-expected counts + code skip (`eval_runtime.py:105-110,182-193`). Drift: manifest :465-470 `gate_list` still says **"host-RAM>=76.3GiB"** while the code demands 153/160; no `batch11` section (manifest ends at `batch10_Y_fixes`). |
+| 13 | cooldown continuation | **FIXED in code** (caveats) | :2413-2446 + rank-safe scheduler rebuild :1414-1424/1439-1450; V4 phase tagging :2447-2462. Caveats: (i) `num_decay=120` vs `save_steps=100` → the "soup from cooldown ckpts" is usually **1 checkpoint** — SWA degenerate; (ii) if Cadence's >2% regression guard trips on the first cooldown eval (it keeps phase-1 `best_general`), cooldown exits with zero ckpts. |
+| 14 | DeltaW soups | **FIXED** | `soup_delta_w` :389-445 with R7 α/r scaling :427-442; soup-before-cleanup :2477-2485; full_ft soup wired :2493-2495; 27B W7 prefix strip :483-489. |
+| — | masters persistence Y4/Z1/Z3 (headline of this batch) | **NOT FIXED — see defects N2/N4** | Save-side gather is structurally correct (:1120-1131, collective before rank guard); restore-side and serialization are broken/unproven. |
+| — | Z2 CyberMetric dict choices | **FIXED** | `eval_runtime.py:168-174` — matches the real committed data (keys A–D, gold `"A"`); verified against `eval/public_ood/cybermetric_500.jsonl` first line. |
+
+---
+
+## 2. NEW defects introduced by batch 11 (evidenced)
+
+**N-1 (Z4) — per-host preflight undercounts the peak it exists to guard.** `ram_preflight` (:226-242) gates the host at `max(153, 40×WORLD=160)` GiB, and the comment claims "host peak is the aggregate receive, not 108+152". But at the PLE broadcast (`:2237-2245`), rank0 still holds `ple_sd` (:2151, released only at :2245) **plus** the sender pickle buffer, and every receiver holds the received byte-blob **and** the unpickled dict concurrently. True co-resident peak ≈ 76 + (W-1)×76 ≈ **304 GiB worst case / ~190 GiB minimum** on a 192 GiB g6e.12xlarge. Failure scenario: AWS 4-rank run passes preflight (160 ≤ ~190 avail), host OOM-kills a rank mid-`broadcast_object_list`, remaining ranks hang on the gloo collective until watchdog. Secondary: the non-rank0 check's info line uses `rprint` (:233) which is rank0-only (:202-204) — the aggregate check never appears in any rank's log.
+
+**N-2 (Z1) — `restore_masters` reshard by rank-offset is an unvalidated assumption.** :1149-1157: `n = local.shape[0]` and `full[rank*n:(rank+1)*n]` silently assume (a) `full_tensor()` rows == WORLD×n exactly (no FSDP2 flat-param padding, even Shard(0) chunks, rank-major order) for **all 449 trainable tensors**. Any `dim0 % WORLD ≠ 0` → `copy_` shape-mismatch crash at the **first resume** — i.e., the cooldown phase-2 and `--resume` paths (paid), invisible at `--time-step`. There is no `assert full.shape[0] == n*world` anywhere. (The "unit-tested Z1 PASS" claim cannot have exercised real DTensor chunking semantics.)
+
+**N-3 (Z1/Z3) — checkpoint footprint ~quadrupled while every sizing artifact stayed stale.** Per ckpt on multi-rank full_ft now: `trainable_only.safetensors` 5.3 GB + `pytorch_model_fsdp.bin` 5.3 + `masters.pt` 5.3 + `inner_state.pt` ~10.6 (exp_avg+exp_avg_sq fp32) + whatever accelerate writes into `optimizer.bin` + the **transient full-model artifact Trainer writes before pruning** (:1057-1100 deletes only after the fact). `sagemaker_entry_qwen4.py:206-212` still prints "pruned ~8GB" → **VolumeSizeInGB ≥ 68**; reality at steady state is ~150-200 GB and ~230-300 GB with the pre-prune dump. Failure: `OSError: no space left on device` at step ~300-500 mid-save. Also `MastersSaveCallback` materializes ALL full masters via `.cpu()` on **every rank** before the main-process return (:1121-1128) — an extra ~5.3 GiB × ranks of host RSS at every save, unmodeled by any preflight.
+
+**N-4 (Z3/V3/W1 interaction) — the fp32-master optimizer is not serializable through the FSDP path this code runs under.** Two concrete breaks, one of which fires at the **first checkpoint of any multi-rank full_ft run**: (i) `Fp32MasterOptimizer.state_dict()` returns `{"opt","masters"}` (:1359-1362) and its `param_groups` reference **detached clones that are not model parameters** (:1333-1339). With the FSDP env set at :1883-1890, `trainer.is_fsdp_enabled` is true, so `_save_optimizer_and_scheduler` goes through accelerate/DCP `get_optimizer_state_dict(model, optimizer)`, which expects the standard `{"state","param_groups"}` shape and FQN-maps via `model.named_parameters()` — neither holds. Result: KeyError/'state' crash or an empty/garbage `optimizer.bin` at step 100. (ii) If accelerate's FSDP2 prepare wraps the optimizer in its own class, the `isinstance(opt, Fp32MasterOptimizer)` checks at :1117-1119 and :1143-1144 **fail silently** — `MASTERS_SAVE`/`inner_state.pt` never written and resume rebuilds masters with only a soft warning. The docstring's own premise ("optimizer.bin… already trainable-only", :1057-1059) is false for this optimizer. Either way, "masters persistence" is unproven on the exact path it was added for; the declared 2-step resume live-verify must be redesigned to force a save (`--save-steps 2`) and must require the `MASTERS_SAVE step=2 wrote…` log line.
+
+**N-5 (Z2 hardening nit)** — dict branch prints the option letter from `sorted(keys)`: correct for the committed A–D data, mislabels silently for any non-letter dict keys. Nit, not a defect.
+
+## Surviving (non-batch-11) defects, still in the 35B path
+
+- **S1 `on_train_end` has no rank guard** (:1625-1644): all W ranks run the 500-item novel generation **and 500 sequential judge HTTP calls each** (4× external spend), all four write `novel_judged.json` to the same path concurrently (tearing); on a SageMaker container `pass` (:1637) doesn't exist → exception swallowed → the PRIMARY generalization artifact silently never produced, with nothing recorded in `train_meta.json`.
+- **S2** Trainer never asserts general_val ∩ train = ∅ (:2101-2105) — the V1 guarantee is enforced only by the 27B pilot script (`scripts/pluto-pilot.sh:37-46`). The AWS 35B path trusts the manifest.
+- **S3** Single-card full_ft: `optim="adamw_bnb_8bit"` (:1826-1827) is ignored — `create_optimizer` builds fp32-AdamW masters unconditionally (:1397-1400); the "8-bit makes it selectable" note is fiction (harmless: gate NO-GOs anyway).
+- **S4** `tp_local` label (:2278-2280): DTensor `.numel()` is global → "local_shard_trainable (×world≈1.326B×4)" misprints the audit line.
+- **S5** `phase.json` written by all ranks (:2457) — benign race; `trainable_state_dict` (:379-385) leaves `_checkpoint_wrapped_module.` in delivered keys (absorbed downstream by `scripts/merge_full_ft.py:45-50` — inconsistency vs soup, nit).
+
+## 3. Ranked launch blockers (35B)
+
+1. **N-4** — multi-rank full_ft dies at first checkpoint save (or silently loses masters/momentum). Kills the default AWS path.
+2. **N-1** — Z4 preflight green-lights a configuration whose real host peak exceeds the 192 GiB box mid-broadcast.
+3. **N-3** — entry's 68 GB volume guidance → mid-run disk-full.
+4. **N-2** — resume/cooldown crash unless every trainable dim0 is world-divisible (unverified).
+5. **S1** — multi-rank judge 4× spend + file race + silent loss of the headline novel-reasoning artifact.
+6. **S2** — held-out guard disjointness unenforced in the trainer.
+
+## 4. Code defects vs declared gate-time live-verify
+
+Legitimately gate-time (already declared, unchanged): `fsdp2_load_full_state_dict` signature + PLE device (:2225-2226), gloo subgroup init (:2234), fla backend attribute (:1020-1021), TRL/transformers dict-eval acceptance + `eval_val_general_512_loss` prefix (:631, :1256), ExportableState 2-step resume roundtrip (:1267-1280), fused-head static+dry gate on the real stack, `FULL_FT_TRAINABLE_EXPECTED` exact count (:349-351), WSD cooldown endpoint (:2430-2431), `StopStringCriteria` import (`eval_runtime.py:129-130`). NF4 sm70 / fp16 overflow / Heretic re-baseline are 27B-side and recorded closed/running in the manifest.
+Not live-verify — deterministic code bugs: **N-1, N-2, N-3, N-4, S1** (N-4's exact failure mode needs one forced-save integration run to classify crash-vs-silent, but the param_groups-not-model-params and non-standard `state_dict()` shapes are defects as written).
+
+## Bottom line
+
+The batch-11 diff fixed the shape of the masters gather (collective, all-rank — correct) and the CyberMetric dict path (verified against the actual committed data), and every prior-round claim I re-checked holds, including a fresh end-to-end verification that the frozen suite on disk matches manifest.json byte-for-byte and that the sentinel/holdout-shelf preconditions exist. But the same batch introduced a preflight that under-counts its own hazard (N-1), a restore path that asserts nothing about shard geometry (N-2), and shipped a persistence scheme (N-4) whose interaction with accelerate/DCP under the env it sets (:1883-1890) is unproven and most likely broken at the first paid checkpoint. **Closure 10: NOT clean; 35B stays HELD.** Minimum to re-close: standardize the optimizer serialization (delegate `state_dict` to `{"state","param_groups"}` of the inner, carry masters only via `masters.pt`), add the divisibility assert + per-rank `MASTERS_SAVE` log requirement to a forced-save 2-step resume test, correct the Z4 arithmetic to `(2×PLE_sender) + (W-1)×(2×PLE)` or eliminate the 38 GiB object broadcast entirely (each rank mmaps the PLE shards from the mounted base-model dir — the concat hazard is load-time, not transfer-time, and per-rank mmap sidesteps both pickle buffers), and refresh the entry volume math.

@@ -1,0 +1,66 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=662
+
+# Proteus IV — FLRT Closure Round 8 verdict @ e14afc8
+
+All sha256s independently recomputed on the snapshot; all line numbers from files opened here. Round **does not close CLEAN**: 14 claimed fixes → 11 hold, 3 do not; **5 surviving code defects**, two of which block the compute-picked path (pluto 27B smoke) as currently staged.
+
+---
+
+## 1. Claimed fixes: verified status
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `qlora_train_qwen4.py:317-320` upcasts only requires_grad params; `:344-348` asserts 1,326,126,720; `Fp32MasterOptimizer` is a real `torch.optim.Optimizer` subclass with shared `param_groups` (`:1241-1299`, W1); T7 gate at `:1314-1330`, instantiated in-gate at `:2212`. Master copy is redundant with the fp32 shards (acknowledged `:1247-1252`, manifest `fp32_master_design.verifier_caveat`) — accounting note, not correctness. |
+| 2 | rank0-only load | **STILL DEFECTIVE — see NEW-1/NEW-2** | Mechanism present (`:1836-1844`), accounting is wrong. |
+| 3 | uniform val carve | **FIXED** | `:1944-1946` shuffle→head carve→weighted-sample remainder; 27B `lora_train_27b_v100.py:317-320`. |
+| 4 | D10 gates in 27B trainer | **FIXED** | merge gate `:298`, holdout `:308-311`, pre-cutoff hard abort `:312-315`, V11 + selection hash `:334-340`. Caveat: 27B raw-path replay is head-select with no R11 dedup (`:327`) — acceptable only because the hash gate forces the T2 path. |
+| 5 | prune non-empty guard | **FIXED** | `:1073-1079` asserts before write/delete; all ranks enter the collective `get_model_state_dict`, non-main returns (`:1061-1071`); whitelist keeps optimizer/scheduler/state (`:1083-1096`). |
+| 6 | dead flags wired | **FIXED** | entry `:134-187` forwards train/val/replay texts, general_val, gsm8k/suite/shelf, merge marker, pre_cutoff, allow_train_guard, hash. |
+| 7 | pre-cutoff hard abort | **FIXED** | `:1918-1921` (main), 27B `:312-314`. The replay-path soft `os.path.exists` (`:1961`) is unreachable-without-main-passing, so no silent skip. Sentinel file real: 44,203 IDs, 43,263 of them CVE-2026 — matches a publication-date backfill window. |
+| 8 | ZeRO-3 purge | **FIXED** | zero hits for deepspeed/zero3 across `code/`, `scripts/`, `eval/`. |
+| 9 | router single-attach | **FIXED** | `:1111-1130` hooks only `Qwen4MoeTextExperts`; per-window CV reset `:1132-1146`. |
+| 10 | frozen-suite decontam scoring | **PARTIAL — see NEW-5** | W6 manifest-only load + fail-closed `:1407-1422, 1444-1465`; U6 quarantine-keep; U4/V6 cutoff gate; **all 11 manifest sha256s match the files on disk** (recomputed). But the "gsm8k cap 512" the manifest asserts under `scoring_routing.V2` is not implemented anywhere. |
+| 11 | entry forwards --resume | **FIXED** | entry `:171-172`; trainer opt-in fresh default `:1637-1639, 2301-2310`. |
+| 12 | manifest regen + null handling | **FIXED, stale lines survive** | `null_expected_counts` + `scoring_null_handling` present; `field_recall` None-skip at `eval_runtime.py:152`. But `manifest.json:468` still lists "host-RAM>=76.3GiB" (code enforces 113/153, `:149-155`) and `:472` still says "audit_v2: PENDING" contradicted by the committed `audit_v2` block (`:549+`). The gate_list is operator-facing — regenerate it. |
+| 13 | cooldown continuation | **FIXED mechanically** | 35B `:2321-2364`, 27B `:425-459`: V4 resume-step anchor, W2 hide+`last_epoch=0` reset, S3 scheduler rebuild, phase.json tagging, soup from cooldown ckpts only. Residual race noted below (NEW-6) and `meta["early_stopped"]` recomputed post-cooldown can misreport (cosmetic). |
+| 14 | DeltaW soup | **FIXED** | `soup_delta_w` averages (α/r)·B@A with config-derived scaling (`:385-441`, R7); full_ft linear branch `:407-413` (S4); W7 `base_model.model.` strip + `merge_lora_27b.py` key contract verified; soup-before-cleanup ordering `:2379-2386` before `:2409-2412` with barriers. |
+
+---
+
+## 2. New defects from this batch (evidenced)
+
+**NEW-1 (blocker, Qwen4 multi-rank). rank0 host peak at SD capture ≈215 GiB; preflight budgets 153; g6e.12xlarge has 192.** `:2063-2067` builds `original_sd` (≈70 GiB, trainables now fp32) and `ple_sd` (+38 GiB) via `.cpu().clone()` **while the full model is still materialized** (~108.5 GiB CPU after load+upcast). Peak ≈ 215 GiB before `model.to(meta)` (`:2070`) ever frees anything. Failure scenario: 4-rank `--setup-only` on the AWS box passes `ram_preflight` (`:220-252`: 113+40=153 ≤ ~190 avail), rank0 is then OOM-killed during capture — other ranks hang in `fsdp2_load_full_state_dict` until NCCL/gloo timeout. The clones are unnecessary: `state_dict()` returns references, and `to(meta)` only swaps `param.data`, so `{k: v.detach() for ...}` holds the values without doubling. The batch moved the numbers (113/40) but not the peak it's supposed to bound.
+
+**NEW-2 (Qwen4 multi-rank). Meta ranks init without the attention backend.** `:1830-1832` gives rank0 `attn_implementation="flash_attention_2"` on the packed path; `:1843` builds ranks 1..N via `from_config(_cfg)` with **no kwargs** → sdpa/default there. Same model, different attention kernels per rank under packing; if the sdpa path's position_ids/doc-boundary semantics differ from FA2 varlen, documents bleed across ranks or numerics diverge silently. Pass the kwarg to `from_config`.
+
+**NEW-3 (blocker, pluto path — the chosen compute). The pilot reintroduces V1.** `pluto-pilot.sh:13` sets `GENERAL_VAL=~/corpus-work/v3_replay_general.jsonl` — the **8000-row Wikipedia replay that IS the training replay source** (`:28` names the same file as `REPLAY_TEXTS`; manifest `general_val_holdout:675` states replay is offset0 and the held-out guard is `eval/general_val.jsonl` sha `c48f386e…`). Launched as staged, the generalization guard and `metric_for_best_model=eval_general_512_ppl` run on the first 512 TRAINED rows: the >2% forgetting hard-stop never fires on real regression, and `load_best_model_at_end` selects toward most-overfit. The code cannot catch this: `lora_train_27b_v100.py:344-347` accepts any existing file, prints a "(disjoint from train)" claim it never checks, and V11 (`:334-338`) only tests val-vs-train. Fix is one line in the script plus a cheap assert: sha-verify the guard against manifest and intersect its texts against `train_ds["text"]` at startup.
+
+**NEW-4 (pluto path). No gate on the launch path ever instantiates PagedAdamW8bit.** The 27B `--time-step` branch (`:398-419`) runs forward/backward only — the optimizer is created inside `train()`; `v3-prep.sh`'s smokes cover Linear4bit and gated-delta, never optimizers. First contact with `bnb.optim.PagedAdamW8bit` (`:139-141`) is the paid full 600-step run, after model load, on sm_70 — bitsandbytes' memory-manager has a documented minimum-arch requirement (sm_75-class in bnb docs) that the NF4 smoke does not exercise. The 35B trainer already learned this lesson (V9 `trainer.create_optimizer()` at the gate, `:2212`); it was not ported. One line closes it.
+
+**NEW-5 (latent, any suite-wired run). Unbounded generation batch + swallowed failure = silent scoring absence.** `FrozenSuiteEvalCallback.__init__:1401-1402` loads the whole gsm8k file (1319 rows); `eval_runtime.batch_generate:105-131` tokenizes-pads-to-2048 and generates ALL prompts in one batch; `qlora…:1526-1530` wraps it in `except Exception → "non-fatal" → return`. Outcome: CUDA OOM at the first save → except → suite logged nothing, every save repeats, training marches on with no gsm8k regression guard. The manifest's "cap 512" exists nowhere in code.
+
+**NEW-6 (minor, multi-rank cooldown).** W2's `os.replace` of `scheduler.pt` (`:1335-1356`, 27B `:152-168`) is unsynchronized across ranks; a rank that observes the restored file loads the stale scheduler. The `last_epoch=0` force-reset mostly papers over it; move the hide/restore under a barrier or rank0-only-with-barrier.
+
+**NEW-7 (minor).** Multi-rank + `--param-path lora`: `TrainableOnlySave` is added only for full_ft (`:2296`), so checkpoints stay 113 GB and `soup_delta_w._load` finds neither artifact; and Trainer's save of a raw PeftModel under FSDP2 DTensors is untested. Off the planned combination (multi→full_ft) — keep it loud or wire it.
+
+---
+
+## 3. Remaining launch blockers, ranked
+
+1. **NEW-3** — pluto pilot as-staged trains with a trained-text guard; invalidates the entire generalization claim for the smoke (cheap fix, script + one assert).
+2. **NEW-4** — optimizer never gate-exercised on the chosen hardware; potential mid-launch abort.
+3. **NEW-1** — Qwen4 multi-rank OOM before the paid gate can even print; the fix claimed "rank0-only load" but its RAM accounting is self-inconsistent.
+4. **NEW-2** — per-rank attention-kernel mismatch on the packed Qwen4 path.
+5. **NEW-5** — must land before any suite-enabled run.
+
+None of these are exotic; all are on the two live paths (pluto smoke now, Qwen4 gate next).
+
+## 4. Code defects vs declared gate-time live-verifies
+
+**Genuinely declared, properly fail-closed, gate-appropriate** (no action until the live gates): `fsdp2_load_full_state_dict` signature (`:2140-2144`), gloo subgroup init for the PLE/buffer broadcasts (`:2147-2155` TODO — note the declared item covers *init*, not the ~38 GiB single-object size limit through gloo, which I'd explicitly add to the gate script), ExportableState two-step resume contract (W4), fla hub-vs-torch backend attribute (`:1011-1033`), `load_best_model_at_end` routing through the overridden `_load_from_checkpoint` on pruned checkpoints in 5.27.1, accelerate double-wrap handoff (`:2041-2046` TODO(codex)), N10 Heretic re-baseline (TODO in pilot, correctly ordered before arms). NF4 sm70, fla sm70 triton-3.5.0, and fp16 overflow are smoke-CLOSED in the manifest with recorded results.
+
+**Not live-verify items — code defects**: NEW-1 through NEW-5 above.
+
+**Housekeeping**: manifest `gate_list`/`audit_v2` status lines stale (§1.12); `NEON-UPDATED-FILES/` holds divergent stale copies of both trainers — the pilot resolves `../code/` correctly, but delete or tag the duplicates before someone runs the wrong file; `train_texts.jsonl`/`val_texts.jsonl` are off-snapshot (runtime hash gate is the binding mechanism, by design — unverifiable here, which is exactly what the gate is for).
+
+**Bottom line**: batch 9 fixed what it touched — the W-series and most of the V-series are real and verified in place. The round fails on what its own artifacts stage next: the pilot points the generalization guard at training data, and nothing on the pluto path has ever constructed the optimizer it will run with. Fix NEW-3/NEW-4 (≈5 lines) and NEW-1/NEW-2 (≈2 lines each) before declaring closure 9.

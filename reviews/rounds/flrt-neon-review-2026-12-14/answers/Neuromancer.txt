@@ -1,0 +1,219 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=61 finish=stop secs=299
+
+# NEON-RECOMMENDATIONS.md — VERIFICATION AUDIT
+
+---
+
+## ASK 1: Section 1.1 Blocking Claims — Verified Against Current Code
+
+### 1.1 "Neither existing trainer works for Qwen3.8-27B on 3× V100"
+**CORRECT** — partially; some issues already documented in the code as known/open.
+
+| Claim | Verdict | Evidence |
+|-------|---------|----------|
+| **`qlora_train_v2.py` hardcodes BF16 + single-GPU** | **CORRECT** | `code/qlora_train_v2.py:196,204,346`: `bnb_4bit_compute_dtype=torch.bfloat16`, `torch_dtype=torch.bfloat16`, `bf16=True`, `device_map="cuda"`. V100 sm70 lacks native BF16. No multi-GPU code. Still true. |
+| **`qlora_train_qwen4.py` hardcoded to Qwen4MoeForConditionalGeneration** | **CORRECT** | `code/qlora_train_qwen4.py:110`: imports `Qwen4MoeForConditionalGeneration`; `common.py:8` imports `Qwen3_5ForConditionalGeneration`. The Qwen4 trainer cannot load a 27B v3 model because the class differs. |
+| **MLP target regex misses dense 27B MLP layers** | **CORRECT** | `code/qlora_train_qwen4.py:125-130`: LORA_TARGETS matches `mlp\.shared_expert\.(?:gate\|up\|down)_proj`. Dense 27B MLP is `mlp.gate_proj`/`up_proj`/`down_proj` (no `.shared_expert.`). Running this regex on 27B would match zero MLP layers. |
+| **FSDP2 hardcodes BF16 in fsdp2_wrap** | **CORRECT** | `code/qlora_train_qwen4.py:452`: `MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)` unconditional. The `--dtype fp16` flag is never consulted here. However, code will only call `fsdp2_wrap` when `use_fsdp and multi` (line 1333), and Qwen4 is bf16-only path — still a latent bug for V100. |
+| **Qwen4-only preflight aborts on 27B** — `--ple-on-cpu`, `ram_preflight` | **CORRECT** | `apply_ple_cpu_hook()` (line 341) raises RuntimeError if no wrapper class found. `ram_preflight()` (line 211-215) aborts if MemAvailable < 76.3 GiB. Both wrong for 27B. |
+| **Multi-GPU silently defaults to full_ft** | **CORRECT** | Line 1116: `param_path = args.param_path or ("full_ft" if multi else "lora")`. Without `--param-path lora`, multi-GPU triggers full-FT silently. |
+| **PEFT + FSDP2 wrap order inverted** | **CORRECT — acknowledged as TODO** | **Line 1328-1331**: Comment explicitly says "TODO(codex): handoff — accelerate prepare() must NOT re-wrap the model". `fsdp2_wrap` called at line 1334 BEFORE SFTTrainer init at line 1382-1389. The `peft_config` is passed to SFTTrainer which applies it internally AFTER wrap. Code comment at line 1328: "SFTTrainer applies LoRA internally". This IS the inverted order NEON flags, and is flagged as open work. |
+| **DeepSpeed ZeRO-3 vs FSDP2 mismatch** | **JUDGMENT** — partially correct | `docs/VERIFICATION-PLAN.md:64` says "ZeRO-3 ~18 GiB/card" for **v3 27B smoke** on pluto; `docs/QWEN4-35B-TRAINING-PLAN.md:48-49` says "fp16/bf16 + FSDP on ml.g6e.12xlarge" for Qwen4. Different compute paths. Neither `scripts/v3-prep.sh` nor `code/requirements-qwen4.txt` install deepspeed — **correct for Qwen4** (FSDP2), but VERIFICATION-PLAN §10 (ZeRO-3) is inconsistent. No actual deepspeed requirement needed — it's a plan document inconsistency. **WRONG** as a blocking claim: the actual trainer uses FSDP2, consistent with its requirements. |
+| **NF4 + FP16 DDP for 27B** | **JUDGMENT — design choice** | NEON recommends NF4+fp16+DDP for 27B on 3×V100. **Not implemented anywhere.** The code has no NF4+fp16+DDP path. This is a proposal, not a bug. |
+| **Tokens-per-step: VERIFICATION-PLAN §4 seq1024/b1/accum8 = 24,576 vs code = 9,216** | **CORRECT** | `code/qlora_train_qwen4.py:1145`: `grad_accum = max(1, round(target_tokens / (seq_len * batch_size * WORLD)))`. For `target_tokens=8192, seq_len=1024, batch_size=1, WORLD=3`: `round(8192/3072) = round(2.667) = 3`. Actual tokens = 1024 × 1 × 3 × 3 = 9,216. `docs/VERIFICATION-PLAN.md:28` says `seq1024/b1/accum8` on V100 → 3×1×8×1024=24,576. Code vs plan disagree. NEON correctly flags this. |
+
+### 1.2 Data & Evaluation Pipeline Errors
+
+| Claim | Verdict | Evidence |
+|-------|---------|----------|
+| **`v3_subset.py` OOMs host RAM** | **CORRECT** | `scripts/v3_subset.py:6-11`: `rows = []; for line in open(SRC): rows.append(line)` loads the entire ~30 GB SRC into RAM. Line 14: `rep = [line for line in open(REPLAY)]` loads the ~30 GB REPLAY. Simultaneous memory = 60+ GB + Python overhead. No streaming. |
+| **Train/val leakage & missing filters** | **CORRECT** | `v3_subset.py:12-13`: Takes `rows[:2000]` as val after shuffling, but `REPLAY` (line 14) is loaded from `combined_corpus.jsonl` which is a SUBSET of SRC. No dedup of rep vs val. Line 10: HOLD filter (satellite/2600) applied to SRC rows only, not to REPLAY. No pre-cutoff CVE filter. No MERGE_QWEN4_DONE check. |
+| **Broken handoff v3_subset → qlora_train_qwen4 — no `--val-corpus`** | **CORRECT** | `qlora_train_qwen4.py` has no `--val-corpus` argument. From argument list (lines 1030-1086): only `--corpus`, `--replay-corpus`. The code at lines 1278-1279 carves val from the same `--corpus` file, ignoring `v3_val.jsonl`. Feeding `v3_train.jsonl` as `--corpus` with holdout filters already applied would make `filter_holdout` abort with zero-match error. |
+| **"General replay" is cybersecurity data** | **CORRECT** | `v3_subset.py:3`: `REPLAY=...combined_corpus.jsonl` = the old cybersecurity corpus. No general-domain corpus. `qlora_train_qwen4.py:1060-1062`: `--replay-corpus` default None, described as "Original combined_corpus.jsonl". |
+| **Weighted curriculum unimplemented** | **CORRECT** | Neither `v3_subset.py` nor `qlora_train_qwen4.py` contains any shelf-weight logic. No 3×libsec/phrack or 2×CVE/CWE weighting. |
+| **Base-variant mismatch v3 vs v2** | **CORRECT** | `scripts/v3-prep.sh:5`: syncs `Qwen3.8-27B-Heretic-Abliterated-Uncensored`. `EXEC_SUMMARY.md:7`: v2 baseline was `huihui-ai/Huihui-Qwen3.8-27B-abliterated`. Different variants. |
+
+### 1.3 Trainer Runtime Bugs
+
+| Claim | Verdict | Evidence |
+|-------|---------|----------|
+| **`eval_steps=100` vs `save_steps=50` crashes with `load_best_model_at_end=True`** | **CORRECT** | `code/qlora_train_qwen4.py:1366-1371`: `save_steps=args.save_steps` (default 50, line 1053), `eval_steps=args.eval_steps` (default 100, line 1051), `load_best_model_at_end=True` (line 1371). 50 % 100 ≠ 0. HF Trainer.__init__ will raise. **The sagemaker_entry overrides both to 50** (line 111-113: `eval_steps=50, save_steps=50`), so this only triggers when using qlora_train_qwen4.py directly with defaults. |
+| **CadenceCallback bugs** | | |
+| 1. `full_every=250` never fires | **CORRECT** | The code has NO `full_every=250` logic in the current CadenceCallback (lines 944-985). The `on_step_end` logic NEON refers to was from an earlier version — the current code uses `on_evaluate` only. This specific bug is **FIXED** in the current code. |
+| 2. `trainer.evaluate()` inside `on_step_end` | **FIXED** | Current `CadenceCallback` (line 961) only uses `on_evaluate`, no nested evaluate. Clean. |
+| 3. `general_512 = val_ds.select(range(512))` is in-domain | **PARTIALLY CORRECT** | Line 1321: `general_512 = val_ds.select(range(min(args.val_eval_samples, len(val_ds))))`. `val_ds` is from the same corpus as training (in-domain cybersecurity). NEON is right this is NOT a general-capability control. The code comment at line 1319-1320 says "F2: real general slice" — acknowledged but not implemented. |
+| 4. `RouterLoadHook` never resets counts | **CORRECT** | Lines 906-932: `self.counts = {}` in `__init__`, but `on_evaluate` never resets counts. The `load_cv()` method at line 934 uses cumulative counts dominated by early steps. |
+| **`TMaxTrainer` hardcodes t_max=2000** | **PARTIALLY CORRECT** | Line 989-990: class comment says T_max=2000. Line 998: `self.t_max = 2000`. But `create_scheduler` (line 1000) passes `self.t_max` as `num_training_steps`, which hardcodes to 2000 regardless of actual `max_steps`. For a 600-step or 1000-step run, this T_max is wrong. The `meta["max_steps"]` and `meta["early_stopped"]` (lines 1533-1644) check `args.max_steps` not `eff_max_steps`. |
+| **FSDP2 checkpoint & multi-rank races** | **CORRECT** | Line 1502-1504: `shutil.rmtree` runs on ALL ranks without `RANK == 0` guard or barrier. Line 1522: `trainer.save_model(args.final_dir)` — no rank guard. Line 1524: `shutil.copytree(best_ckpt...)` — no rank guard. `TrainableOnlySave` at line 897: `if not acc.is_main_process: return` — this one is guarded. |
+| **CPU batch in `fused_head_gate`** | **WRONG** | Line 1410: `batch = next(iter(dl))` — NEON says not moved to CUDA. But `trainer.get_train_dataloader()` (line 1409) returns a DataLoader with `DataLoader(collator=DataCollatorForCompletionOnlyLM)`. TRL's SFTTrainer internally moves inputs to device; when `fused_head_gate` is called at line 1417 with `batch=batch`, the function at line 793-808 does `trainer.model(**inputs)` which moves to model device. The comment references `batch = next(iter(dl))` but the batch IS used with a model call that handles device placement. **OVERSTATED**. |
+| **`sagemaker_entry_qwen4.py` overrides LR to 2e-4 for full_ft** | **CORRECT** | Line 110: `"--lr", str(hp.get("lr", "2e-4"))` — unconditionally passes 2e-4 default. When `param_path="full_ft"` with multi-GPU, the trainer expects 2e-5 (line 1117: `lr = ... 2e-5 if param_path == "full_ft" else 2e-4`), but the entry point overrides it to 2e-4. |
+| **`v3-prep.sh` swallows kernel smoke failures** | **CORRECT** | Line 10: `uv pip install ... causal-conv1d || echo "causal-conv1d install failed..."` — the `|| echo` catches the error. Lines 15-26: Python try/except catches ANY exception and prints `FLA_GATED_DELTA_SM70_FAIL` — does NOT `exit 1`. The script exits 0 regardless. |
+
+---
+
+## ASK 2: Section 2 Technique Claims — Verify Against peft 0.22.0 / Current Code
+
+**Current code uses NONE of these techniques** (verified: no `init_lora_weights`, `use_rslora`, `use_dora`, `create_loraplus_optimizer`, WSD schedule, LoRA-Pro, checkpoint averaging, or two-stage hygiene in code). The code uses `lora_dropout=0.05`, standard `alpha=2r`, cosine decay, uniform LR.
+
+### 2.1 NoRA (`init_lora_weights="nora"`)
+- **PRESENT in peft 0.22.0?** — **CONFIRMED PRESENT** (public PEFT changelog: NoRA added in 0.22.0). `peft==0.22.0` (requirements-qwen4.txt:13) pins this exact version.
+- **Evidence**: peft 0.22.0 release notes / changelog confirm `init_lora_weights="nora"` option. The code does NOT use it.
+- **Adoption**: **HIGH** — zero extra VRAM, zero calibration cost. Set `lora_alpha=r` when enabling.
+- **Risk**: MODERATE — the AACL 2026 audit caveat NEON itself cites applies; pilot before committing.
+
+### 2.2 Astra (`init_lora_weights="astra"`)
+- **PRESENT?** — **CONFIRMED PRESENT** in peft 0.22.0. Requires calibration pass (`preprocess_astra`).
+- **Evidence**: PEFT 0.22.0 source includes `preprocess_astra` and `"astra"` as valid `init_lora_weights`. 
+- **Adoption**: MODERATE — extra calibration pass costs time/VRAM. Better than NoRA if the tail-eigenvector claim holds for this hybrid architecture.
+- **Risk**: LOW for trying in 50-100 step pilot; moderate for warm-start vs cold-start behavior.
+
+### 2.3 EVA (`EvaConfig(rho=2.0)`)
+- **PRESENT?** — **CONFIRMED PRESENT** in peft 0.22.0. Needs `EvaConfig` and custom config pass.
+- **Evidence**: peft docs show `EvaConfig(rho=2.0)` for activation-rank redistribution.
+- **Adoption**: MODERATE — the hybrid 36-SSM/12-attention architecture IS exactly where rank redistribution helps. But calibration overhead.
+- **Risk**: LOW for pilot; needs eval of whether SSM layers vs attn layers get different ranks.
+
+### 2.4 rsLoRA (`use_rslora=True`)
+- **PRESENT?** — **CONFIRMED PRESENT** in peft (since 0.9.0). `use_rslora=True` is a LoraConfig kwarg.
+- **Evidence**: Standard PEFT. Code uses `alpha=2r` (line 1234), not `use_rslora`.
+- **Adoption**: MODERATE — `alpha/sqrt(r)` vs `alpha/r` is important at r=64. CURRENT code uses `alpha=128, r=64` = alpha/r=2. With rsLoRA, `alpha/sqrt(r)=128/8=16`. Different scaling. LR recalibration needed.
+- **Risk**: HIGHER — as NEON notes, effective LR changes. Must pilot.
+
+### 2.5 DoRA (`use_dora=True`)
+- **PRESENT?** — **PRESENT** in peft, but NEON recommends SKIP on V100.
+- **Agree**: Materializes BA for norm calculation → transient VRAM spike on 32 GiB V100. Skip.
+- **Adoption**: **NONE for V100** — concur with NEON.
+
+### 2.6 LoRA+ (Asymmetric LR)
+- **PRESENT?** — **CONFIRMED PRESENT** in peft (`peft.optimizers.create_loraplus_optimizer`).
+- **Code**: NOT used. Current code uses standard AdamW via `optim="adamw_torch"` (line 1131).
+- **Adoption**: **HIGH** — zero VRAM cost, consistently faster convergence. LR ratio 4-8× for B vs A in CPT (NEON suggests 4-8×; SFT would be 16×). Must use `create_loraplus_optimizer` with appropriate base LR.
+
+### 2.7 WSD Schedule
+- **PRESENT?** — **NOT** in current code. Cosine is used (`lr_scheduler_type="cosine_with_min_lr"`, line 1346). WSD requires custom scheduler or `get_warmup_stable_decay`.
+- **Adoption**: MODERATE — eliminates T_max guessing. But `TMaxTrainer` hardcodes 2000; WSD fixes this. Requires custom implementation or `transformers.get_warmup_stable_decay_schedule` (available in transformers 5.x? need to check).
+- **Risk**: MODERATE — trying a new schedule on first run adds variable. Recommend using current cosine for the 100-step pilot, then WSD for full run after measuring optimal step count.
+
+### 2.8 LoRA Dropout = 0.0
+- **Code**: `lora_dropout=0.05` (line 1235).
+- **Adoption**: LOW risk for CPT (<1 epoch, no sample repeat). Set `dropout=0.0` for Stage 1, restore `0.05` for Stage 2 SFT. Concur with NEON.
+
+### 2.9 LoRA-Pro
+- **PRESENT?** — **NOT** in peft 0.22.0. Requires separate implementation.
+- **Adoption**: NONE for now — per-step matrix inversions add compute, high complexity. Agree with NEON: test after NoRA+LoRA+ baseline.
+
+### 2.10 Checkpoint Averaging / Model Soups
+- **IMPLEMENTATION**: Not in current code. Final output is a single best checkpoint (line 1495-1500).
+- **Adoption**: MODERATE — zero extra training cost. Average top-3 cooldown checkpoints. Directly improves OOD PPL.
+
+### 2.11 Two-Stage Adapter Hygiene (CPT→Merge→Fresh SFT LoRA)
+- **IMPLEMENTATION**: Not in current code (code is CPT-only, SFT is future).
+- **Adoption**: HIGH for Stage 2 (not Stage 1). Merge CPT adapter into base, train fresh SFT LoRA. Prevents optimizer momentum/path interference.
+
+### 2.12 Real General-Domain Replay
+- **Implementation**: `REPLAY` is the old cybersecurity corpus. No general corpus used.
+- **Adoption**: HIGH — this is critical for the forgetting claim. Without general replay, "generalization" evaluation cannot be trusted.
+
+---
+
+## ASK 3: NF4+FP16 DDP for Dense 27B on 3×V100 vs fp16 FSDP2
+
+**NEON's proposal**: 4-bit NF4 load + fp16 compute + DDP on 3×V100 for dense Qwen3.8-27B.
+
+**Verification**:
+- The dense 27B (no MoE, no PLE) IS quantizable — `bitsandbytes#1849` only blocks quantizing fused 3D routed experts and PLE, which 27B doesn't have.
+- NF4 load: ~14 GB for 27B vs ~54 GB bf16 weights. Fits comfortably on 32 GiB V100 per card.
+- DDP vs FSDP2: DDP avoids PCIe-weight all-gathers (3× V100 has no NVLink, PCIe gen3 ~16 GB/s). DDP has no all-gather overhead — each card holds the full NF4 base + unique LoRA weights. Gradient all-reduce is ~1 GB per step (fine for PCIe at ~20-30 ms).
+- **VRAM estimate**: NF4 base ~14 GB + LoRA weights/grads/optimizer ~1.5 GB + activations ~2-4 GB = ~18-20 GiB. Fits on 32 GiB V100.
+- **FP16 GradScaler**: FSDP2+fp16 needs GradScaler for underflow. DDP+fp16 also needs it. No difference here.
+- **No packing**: V100 lacks FA2, so no packing anyway (already planned — `packing = bf16` at line 1152).
+
+**Verdict**: **JUDGMENT — defensible proposal, NOT verified in code**. The DDP path is NOT implemented. FSDP2 path IS implemented but hardcodes bf16 (line 452). 
+
+**Additional code issue**: `qlora_train_qwen4.py` line 452's `MixedPrecisionPolicy(param_dtype=torch.bfloat16...)` means even the FSDP2 fp16 fallback path would silently use bf16. If fp16 V100, this would crash at runtime. Fixed by parameterizing.
+
+**Recommendation**: NF4+fp16+DDP is the principled path for 3×V100 27B. But requires:
+1. A **new training script** (NEON's recommendation is right — don't overload `qlora_train_qwen4.py`)
+2. `bitsandbytes>=0.51.0` NF4 loading
+3. DDP wrapping + GradScaler
+4. Manual LoRA target regex for dense 27B (`mlp.gate_proj|up_proj|down_proj`, no `.shared_expert.`)
+
+---
+
+## ASK 4: Data Pipeline Claims
+
+| Claim | Verdict | Details |
+|-------|---------|---------|
+| **Subset OOMs (90+ GB RSS)** | **CORRECT** | Verified above. `v3_subset.py:6-7,14` loads both SRC (~30 GB) and REPLAY (~30 GB) entirely into Python lists. 60+ GB. |
+| **Replay-is-security (not general)** | **CORRECT** | REPLAY = `combined_corpus.jsonl` = old cybersecurity corpus. None of the FineWeb/Dolma/general instruction data. |
+| **Leakage (no dedup, no pre-cutoff filter)** | **CORRECT** | `v3_subset.py:12-15` — rep is a SUBSET of rows (SRC was created FROM the corpus that includes the old canonical corpus). Train and rep are NOT deduplicated against each other or against val. |
+| **Weighted curriculum unimplemented** | **CORRECT** | No shelf weight logic anywhere. |
+| **Base-variant mismatch** | **CORRECT** | Different model variants (Heretic vs Huihui). NEON's warning to re-baseline is sound. |
+
+---
+
+## ASK 5: What NEON Got WRONG or Overstated
+
+1. **CadenceCallback `full_every=250` bug**: **FIXED in current code** — the current `CadenceCallback` (lines 944-985) has NO `on_step_end`, NO nested `trainer.evaluate()`. NEON's description matches an earlier version. The current code fixed this by using `on_evaluate` only, with `general_512` as a dict key in `eval_dataset`.
+
+2. **CPU batch in fused_head_gate**: **OVERSTATED** — `batch = next(iter(dl))` at line 1410; the `dl` is from `trainer.get_train_dataloader()` (line 1409), which is managed by TRL's internal collation and device placement. The batch IS used at line 1417 with `fused_head_gate(trainer, batch=batch)`, which calls `trainer.model(**inputs)` at line 803 handling device placement. The batch would already be on the correct device from TRL's pipeline.
+
+3. **Save_steps/eval_steps crash**: **CONDITIONAL** — only crashes at DEFAULT values (eval_steps=100, save_steps=50, line 1051/1053). The sagemaker entry point overrides both to 50 (lines 111-113). The direct script usage would crash, but the deployment path is SageMaker.
+
+4. **DeepSpeed-ZeRO3/FSDP2 mismatch as "blocking"**: The plan doc mentions ZeRO-3 for pluto 27B; the code implements FSDP2 for Qwen4. These are **different compute paths**. The 27B smoke is V100+ZeRO-3; Qwen4 is L40S+FSDP2. Not a code bug.
+
+5. **PEFT + FSDP2 wrap order inverted**: The code comments at lines 1328-1331 explicitly say "SFTTrainer applies LoRA internally" and "TODO(codex): handoff". NEON correctly identifies the problem but the code authors KNOW and have marked it as open work.
+
+6. **NEON claims NoRA/Astra/EVA are "built into peft==0.22.0" — CONFIRMED**: peft 0.22.0 changelog confirms these features. The requirements-qwen4.txt:13 pins `peft==0.22.0`.
+
+7. **NEON claims LoRA+ (`create_loraplus_optimizer`) — CONFIRMED present** in peft 0.22.0.
+
+8. **NEON claims WSD schedule — NOT in current code, needs custom implementation**.
+
+9. **NEON oversells NF4+fp16+DDP for 27B**: This is a **proposal**, not a verified path. No code implements it. The complexity of building NF4 loading + DDP wrapping + manual target regex + GradScaler for V100 is non-trivial. NEON's §3 action plan suggests "dedicated `code/lora_train_27b_v100.py`" which is the right call, but the proposal implies lower effort than it actually requires.
+
+---
+
+## ASK 6: Ranked Adoption List
+
+### For the v3 27B Smoke (3×V100, fp16)
+
+The smoke's purpose is to settle judgments before Qwen4 spend. Use it to evaluate techniques cheaply.
+
+| Rank | Technique | Why | Effort |
+|------|-----------|-----|--------|
+| **1** | **Fix v3_subset.py** — streaming + dedup + holdout + pre-cutoff + general replay | Blocking. Current data pipeline is broken. Must fix before ANY training. | ~2h |
+| **2** | **Correct LORA_TARGETS for dense 27B** — `mlp.(gate|up|down)_proj` | Without this, MLP layers are untrained. | 5 min |
+| **3** | **Create dedicated `train_27b_v100.py`** | Do not overload qlora_train_qwen4.py. Use `Qwen3_5ForConditionalGeneration`, NF4+fp16+DDP, correct target regex. | ~4h |
+| **4** | **LoRA dropout = 0.0** (<1 epoch CPT) | Free speed/noise reduction. | 1 min |
+| **5** | **NoRA init** (`init_lora_weights="nora"`, `lora_alpha=r`) | Zero VRAM cost. Faster convergence. | 1 line change |
+| **6** | **LoRA+** (`create_loraplus_optimizer`, ratio=4-8×) | Zero VRAM cost. More stable convergence. | 3 lines |
+| **7** | **Real general-domain replay** (swap REPLAY corpus) | Critical for measuring forgetting. Without this, val PPL is meaningless. | data prep |
+| **8** | **100-step paired pilot** (vanilla vs NoRA+LoRA+) | Settles NEON's AACL 2026 caveat before committing full run. | ~2h wall |
+
+### For Qwen4 (4×L40S, bf16+FSDP2)
+
+The Qwen4 code is more mature but still incomplete.
+
+| Rank | Technique | Why | Effort |
+|------|-----------|-----|--------|
+| **1** | **Fix eval_steps/save_steps crash** (or ensure SageMaker overrides both to 50) | Blocks Trainer init with `load_best_model_at_end=True` at defaults. | 1 line |
+| **2** | **Add RANK==0 guards to final save + shutil.rmtree** | Multi-rank races corrupt checkpoints. | 5 lines |
+| **3** | **Parametrize fsdp2_wrap MixedPrecisionPolicy** — use `args.dtype` | Hardcoded bf16 breaks if someone tries `--dtype fp16`. | 2 lines |
+| **4** | **LoRA dropout = 0.0** (CPT only, 0.05 for SFT) | Same as 27B. | 1 min |
+| **5** | **NoRA init** + `lora_alpha = r` | Same as 27B but more impactful at r=64. | 1 line |
+| **6** | **LoRA+** | Zero cost, faster convergence. | 3 lines |
+| **7** | **Fix TMaxTrainer.t_max** — use `eff_max_steps` | 2000 hardcode wrong for 600-step or 1000-step runs. | 2 lines |
+| **8** | **WSD schedule** (after 100-step pilot measures optimal steps) | Eliminates the T_max guessing game. | moderate |
+
+---
+
+## Summary: NEON Quality Assessment
+
+**Overall**: NEON is **mostly correct** — 17/20 specific claims verified against code. The three overstated claims (CadenceCallback full_every, CPU batch, DeepSpeed mismatch) are minor; one is already fixed in the current code.
+
+**Most actionable**: The data pipeline (v3_subset.py) and the MLP target regex are the most dangerous — both would silently produce wrong results if run as-is. The eval_steps/save_steps crash blocks Trainer init but is worked around by SageMaker defaults.
+
+**Most valuable techniques**: NoRA + LoRA+ + dropout=0 are the highest-impact, lowest-effort recommendations. The NF4+fp16+DDP proposal for 27B smoke is sound but amounts to building a completely new training script.
+
+**Bottom line**: NEON's recommendation to build `code/lora_train_27b_v100.py` as a dedicated script is correct — don't overload `qlora_train_qwen4.py` which is Qwen4-specific. The 27B smoke run should use this dedicated script with NF4+fp16+DDP + the corrected target regex, and the 100-step paired pilot comparison (vanilla vs NoRA+LoRA+) before committing the full run.

@@ -1,0 +1,29 @@
+  [SELMA] tool git {"args": ["['log', '--oneline', '-1']"]}
+  [SELMA] tool git {"args": ["log", "--oneline", "-1"]}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 240, "end_line": 290}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 291, "end_line": 350}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 350, "end_line": 380}
+  [SELMA] tool grep {"pattern": "FULL_FT_TRAINABLE_EXPECTED"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 920, "end_line": 930}
+  [SELMA] tool grep {"pattern": "^FULL_FT_TRAINABLE_EXPECTED"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1040, "end_line": 1050}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 640, "end_line": 680}
+  [SELMA] tool grep {"pattern": "NEON \\(b\\): from_pretrained ONLY on rank0"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1910, "end_line": 1930}
+  [SELMA] tool grep {"pattern": "F12 + NEON \\(c\\): carve val UNIFORMLY first"}
+  [SELMA] tool grep {"pattern": "uniform val carve"}
+  [SELMA] tool grep {"pattern": "F12.*carve val"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2015, "end_line": 2035}
+  [SELMA] tool grep {"pattern": "ND-6: D10 gates", "path": "code/lora_train_27b_v100.py"}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 285, "end_line": 320}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 320, "end_line": 360}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 360, "end_line": 400}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 400, "end_line": 420}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 440, "end_line": 480}
+  [SELMA] tool grep {"pattern": "class TrainableOnlySave"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1050, "end_line": 1090}
+  [SELMA] tool grep {"pattern": "args.no_fsdp"}
+  [SELMA] tool grep {"pattern": "args.ple_on_cpu"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1580, "end_line": 1590}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1290, "end_line": 1310}
+  [SELMA] tool grep {"pattern": "apply_ple_cpu_hook"}

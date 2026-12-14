@@ -1,0 +1,40 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=375
+
+**Runtime:** deepseek-v4.1-flash, Alibaba Model Studio Token Plan, via Codex CLI (read-only sandbox). OMI MCP was unreachable this session (calls cancelled — "interactive approval unavailable"), so this review is from the snapshot only.
+
+**Verdict: round 12 does NOT close clean.** 12 of 14 claimed fixes hold; one batch-14 change is a hard, code-fixable regression that breaks the *exact* gate the pilot runs, and the A3 change makes the documented 35B host unsatisfiable at preflight. Details below, all line-cited from the committed tree `@6f8d9de`.
+
+**Claim Verification**
+- fp32-trainable-only upcast — FIXED. `code/qlora_train_qwen4.py:327` (`p.data = p.data.float()` in `apply_full_ft_mask`); load stays bf16 per `:1839`. Note Fp32MasterOptimizer adds a *second* fp32 copy (`:1371`) — belt-and-braces, not a blocker on multi-rank.
+- rank0-only load — FIXED. `code/qlora_train_qwen4.py:1964` meta `from_config`, A1 attn+dtype parity at `:1960`.
+- uniform val carve — FIXED. `code/qlora_train_qwen4.py:2068-2070` (shuffle→select val→sample from remainder).
+- D10 gates in 27B — FIXED. `code/lora_train_27b_v100.py:293,306,310,350,411`.
+- prune non-empty guard — FIXED. `code/qlora_train_qwen4.py:1083` (raises before delete). (But see N3.)
+- dead flags wired — FIXED. `code/sagemaker_entry_qwen4.py:164` (eval/val/sampler/resume set), `:170` (`--resume`).
+- pre-cutoff hard abort — FIXED. `code/qlora_train_qwen4.py:2042`; 27B `:308`; `scripts/v3_subset.py` R8.
+- ZeRO-3 purge — consistent: no `zero3/deepspeed` refs remain in `code/` (only a comment at `:934`). Nothing to verify against.
+- router single-attach — FIXED. `code/qlora_train_qwen4.py:1243` (Experts only; router not hooked).
+- decontaminated frozen-suite scoring — FIXED for `--frozen-suite-dir`. `code/qlora_train_qwen4.py:1578` scores `sc.decontaminate` output; called at `:1625`. (But see N5.)
+- entry forwarding incl `--resume` — FIXED. `code/sagemaker_entry_qwen4.py:170-171`.
+- manifest regen + null handling — FIXED. `eval/eval_runtime.py:104` returns `None` for empty `total`, `:195` skips `None`; manifest carries `null_expected_counts`.
+- cooldown continuation — FIXED logic. `code/qlora_train_qwen4.py:2491-2515`; 27B `:471-490`.
+- DeltaW soups — FIXED (LoRA `scaling*(B@A)` at `:404`, `:2538`; full_ft linear avg `:425`; 27B `:502`). (But see N4.)
+
+**New defects introduced by batch 14**
+- **N1 — BLOCKER: `trainer.scheduler` does not exist.** `code/qlora_train_qwen4.py:2376` and `code/lora_train_27b_v100.py:433` call `trainer.scheduler.step()`, but the trainers store the scheduler as `lr_scheduler` (see `:2499` and 27B `:479` set `trainer.lr_scheduler = None`), and `create_scheduler(...)`'s return is discarded. This is an `AttributeError` the moment `--setup-only`/`--time-step` reaches the new "optimizer-path crash gate." It regresses the batch-13 green "27B time-step PASS." One-line fix: capture `trainer.lr_scheduler = trainer.create_scheduler(...)` and call `trainer.lr_scheduler.step()`.
+- **N2 — 35B preflight now unsatisfiable on the documented host.** `code/qlora_train_qwen4.py:250`: `need0 = 113 + (WORLD-1)*40` → **233 GiB at W=4**, but the plan targets `ml.g6e.12xlarge (4×L40S, 192 GB)` (`docs/QWEN4-35B-TRAINING-PLAN.md`). The non-rank0 branch computes `40*WORLD=160` (`:234`), so the two branches are internally inconsistent; rank0 aborts. Combined with F18 "PLE on CPU everywhere," four colocated 38 GiB PLE copies + rank0 load cannot fit 192 GiB. (If the real instance is the 384 GiB variant this softens — worth confirming — but the 233-vs-160 branch mismatch is a defect regardless.)
+- **N3 — A4 triples per-checkpoint disk vs the A4-unaware volume budget.** `code/qlora_train_qwen4.py:1086,1087,1091,1095` write `trainable_only.safetensors` + `pytorch_model_fsdp.bin` + `model.safetensors` + index = ~3× the artifact, while `code/sagemaker_entry_qwen4.py:208-210` still sizes volume at `_pruned_gb=8 → 68 GiB` for limit 6. Full_ft checkpoints (~24 GB model artifacts + optimizer) will hit disk-full on the 35B SageMaker path.
+- **N4 — 35B LoRA soup keys keep the PEFT prefix.** `code/qlora_train_qwen4.py:2538` saves `soup_delta_w.pt` without stripping `base_model.model.`, unlike 27B (`code/lora_train_27b_v100.py:506`). Merge-into-base will miss keys unless the 35B merge script strips them.
+- **N5 (minor) — `--frozen-eval` decontam result is discarded.** `code/qlora_train_qwen4.py:2122-2133` computes `decontaminate(frozen_items, …)` into locals used only for `train_meta`; the actual scorer reads `--frozen-suite-dir`. A run configured with only `--frozen-eval` scores nothing from it.
+
+**Launch blockers (ranked)**
+1. **N1** — blocks *every* `--time-step`/`--setup-only` gate, including the immediate 27B pluto pilot. Fix first; it is a one-liner.
+2. **N2** — blocks the 35B 4×L40S (and pluto-35B) multi-rank path at preflight; needs a compute/PLE decision (F18 PLE-CPU-everywhere vs the 192 GiB target).
+3. **N3** — 35B SageMaker volume sizing, once N2 is resolved.
+
+**Code defects vs gate-time live-verify**
+- *Code defects (fix in tree):* N1, N2, N3, N4, N5 above.
+- *Already CLOSED per manifest (not remaining risk):* NF4 sm70 (`FP16_OK`), fla sm70 (`TRITON35_OK`), fp16 overflow (`FP16_27B_SMOKE_OK 2.6929`), Heretic N10 re-baseline (`general_val_ppl 6.58`).
+- *Declared gate-time live-verify (not code defects, correctly TODO'd):* `fsdp2_load_full_state_dict` signature and PLE device after broadcast (`qlora:2270`); gloo CPU subgroup init (V8); ExportableState 2-step resume + A2 inner-momentum reshard (`qlora:1188-1207`); fused-head GO/NO-GO; TRL 1.20 dict-eval cadence; WSD cooldown endpoint == min_lr. Keep these as gate checks, not blockers on paper.
+
+Net: fix N1 before anyone runs the pilot; reconcile N2 before any 35B multi-rank attempt. The data/eval decontamination and ranking-core fixes themselves are sound.
