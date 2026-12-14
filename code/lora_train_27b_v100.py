@@ -149,6 +149,21 @@ class LoRAPlusWSDTrainer(SFTTrainer):
             return self.optimizer
         return super().create_optimizer()
 
+    def _load_best_model(self):
+        # FINALIZE-OOM FIX: load_best_model_at_end loads the best adapter onto a GPU
+        # still full from training (NF4 base + LoRA + optimizer states) -> OOM at
+        # _finalize_training. Free optimizer states + gradients + cached activations
+        # BEFORE loading the best adapter (inference needs no optimizer).
+        import torch
+        if self.optimizer is not None:
+            del self.optimizer
+            self.optimizer = None
+        for p in self.model.parameters():
+            p.grad = None
+        torch.cuda.empty_cache()
+        rprint("FINALIZE freed optimizer+grads+cache before _load_best_model")
+        super()._load_best_model()
+
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 

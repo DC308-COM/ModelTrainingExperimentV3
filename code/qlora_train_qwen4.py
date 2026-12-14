@@ -1447,6 +1447,19 @@ class WSDTrainer:
             return self.optimizer
         return super().create_optimizer()
 
+    def _load_best_model(self):
+        # FINALIZE-OOM FIX: free optimizer states + grads + cached activations before
+        # load_best_model_at_end loads the best checkpoint onto a full GPU.
+        import torch
+        if self.optimizer is not None:
+            del self.optimizer
+            self.optimizer = None
+        for p in self.model.parameters():
+            p.grad = None
+        torch.cuda.empty_cache()
+        rprint("FINALIZE freed optimizer+grads+cache before _load_best_model")
+        super()._load_best_model()
+
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
