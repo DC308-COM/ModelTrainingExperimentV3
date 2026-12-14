@@ -324,13 +324,19 @@ def apply_full_ft_mask(model):
 
 
 def trainable_state_dict(model):
-    """State dict of ONLY requires_grad params (full-FT delivery is the trained
-    module weights, mergeable into the frozen base at serve time — NOT the
-    113 GB full model). TODO(codex): under FSDP2 sharded params this needs a
-    full gather (summon_full_params / DTensor full_tensor) before extraction;
-    on single-card (--no-fsdp) params are already full. Scaffold returns the
-    local view; codex confirms the FSDP2 gather mechanics."""
-    return {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad}
+    """F5/F6: state dict of ONLY requires_grad params (full-FT delivery = trained
+    module weights, mergeable into frozen base — NOT the 113 GB full model).
+    FSDP2 params are DTensors (sharded); full_tensor() gathers (COLLECTIVE — all
+    ranks must call). Single-card params are already full."""
+    sd = {}
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        t = p.detach()
+        if hasattr(t, "full_tensor"):  # FSDP2 DTensor → gather full
+            t = t.full_tensor()
+        sd[n] = t.cpu()
+    return sd
 
 
 def ple_wrapper_modules(model):
@@ -944,8 +950,24 @@ class TrainableOnlySave(TrainerCallback):
         keep = {k: v.contiguous() for k, v in sd.items() if self.is_trainable_name(k)}
         save_file(keep, os.path.join(ckpt, "trainable_only.safetensors"), metadata={"format": "pt"})
         torch.save(keep, os.path.join(ckpt, "pytorch_model_fsdp.bin"))
-        rprint("TRAINABLE_ONLY_SAVE step=%d tensors=%d → %s (~pruned)"
-               % (state.global_step, len(keep), ckpt))
+        # F5/F6: delete the FULL FSDP model artifacts after the pruned save; KEEP
+        # optimizer/scheduler/rng/trainer_state/config/training_args + pruned files.
+        keep_names = {"trainable_only.safetensors", "pytorch_model_fsdp.bin",
+                      "optimizer.bin", "scheduler.pt", "rng_state.pth",
+                      "trainer_state.json", "config.json", "training_args.bin", "scaler.pt"}
+        removed = 0
+        for fn in os.listdir(ckpt):
+            fp = os.path.join(ckpt, fn)
+            if fn in keep_names or fn.startswith("optimizer_"):  # optimizer_0/ DCP dir
+                continue
+            if fn.endswith((".safetensors", ".distcp", ".bin")) or fn.startswith("model"):
+                if os.path.isdir(fp):
+                    shutil.rmtree(fp, ignore_errors=True)
+                else:
+                    os.remove(fp)
+                removed += 1
+        rprint("TRAINABLE_ONLY_SAVE step=%d tensors=%d pruned_full_artifacts=%d → %s"
+               % (state.global_step, len(keep), removed, ckpt))
 
 
 class RouterLoadHook:
@@ -1711,6 +1733,7 @@ def main():
     elif not args.resume:
         rprint("FRESH run (default; --resume to continue from checkpoint)")
 
+    fla_kernel_gate(packing)  # F22: verify fla hub kernel on the REAL train path too
     trainer.train(resume_from_checkpoint=resume)
 
     best_ckpt = trainer.state.best_model_checkpoint
@@ -1735,13 +1758,19 @@ def main():
         # trainable-only (summon_full_params/DTensor full_tensor) so checkpoints
         # are ~264 MB not 113 GB. Scaffold: final delivery is trainable-only;
         # codex confirms the per-checkpoint gather/prune mechanics before launch.
+        # F5/F6: full_tensor gather is COLLECTIVE (all ranks call); rank0 saves +
+        # barrier. Per-checkpoint prune handled by TrainableOnlySave.
         sd = trainable_state_dict(trainer.model)
-        torch.save(sd, os.path.join(args.final_dir, "trainable_weights.pt"))
-        rprint("FULL_FT delivery: %d trainable tensors → %s/trainable_weights.pt "
-               "(TODO codex: per-checkpoint FSDP2 gather/prune)" % (len(sd), args.final_dir))
+        if RANK == 0:
+            torch.save(sd, os.path.join(args.final_dir, "trainable_weights.pt"))
+            rprint("FULL_FT delivery: %d trainable tensors → %s/trainable_weights.pt"
+                   % (len(sd), args.final_dir))
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()
     else:
         trainer.save_model(args.final_dir)
-    tok.save_pretrained(args.final_dir)
+    if RANK == 0:
+        tok.save_pretrained(args.final_dir)
     if best_ckpt and os.path.isdir(best_ckpt) and param_path == "lora":
         shutil.copytree(best_ckpt, os.path.join(args.final_dir, "best_checkpoint"),
                         dirs_exist_ok=True)

@@ -176,6 +176,14 @@ if str(hp.get("setup_only", "false")).lower() == "true":
 if str(hp.get("time_step", "false")).lower() == "true":
     cmd.append("--time-step")
 
+# F5/F6: SageMaker volume sizing — pruned checkpoint (~8 GB full_ft / ~1 GB lora)
+# x save_total_limit + margin. Set VolumeSizeInGB >= this on CreateTrainingJob.
+_pruned_gb = 1 if hp.get("param_path") == "lora" else 8
+_limit = int(hp.get("save_total_limit", "6"))
+_vol_gb = _pruned_gb * _limit + 20
+print("=== F5/F6 volume sizing: VolumeSizeInGB >= %d (pruned ~%dGB x %d + 20 margin) ==="
+      % (_vol_gb, _pruned_gb, _limit), flush=True)
+
 print("=== running:", " ".join(cmd), flush=True)
 subprocess.check_call(cmd)
 print("=== entry point qwen4 complete ===", flush=True)
