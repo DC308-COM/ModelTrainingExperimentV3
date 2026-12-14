@@ -310,5 +310,30 @@
   "reviewer": "akclark-72",
   "date": "2026-12-14",
   "result": "21 decontam + 1 paraphrase quarantine items ALL KEEP \u2014 flags are templated CVE boilerplate (VulDB/IBM/itsourcecode), not memorization of specific held-out vulns (unseen by construction). Caveat: time-holdout scoring targets specific-vuln recall, not template perplexity/cosine."
+ },
+ "scoring": {
+  "time_holdout": {
+   "method": "SPECIFIC-VULN RECALL",
+   "function": "scoring.score_time_holdout_recall",
+   "fields": [
+    "product",
+    "version",
+    "vuln_class",
+    "fix_version",
+    "cwe"
+   ],
+   "note": "exact-match/judged QA on vuln-specific fields; NOT template perplexity/cosine. expected per item in time_holdout_*.jsonl (best-effort parse; CWE via enrich_cwe.py NVD enrichment, null fields skipped)."
+  },
+  "novel_reasoning": {
+   "method": "JUDGED reasoning correctness",
+   "function": "scoring.score_novel_reasoning + judge_prompt",
+   "rubric": "per reasoning_type (combination/application/analysis/multi_step/transfer) 0/0.5/1; frontier judge teacher-independent; reference answer outline per item"
+  },
+  "gsm8k_math": {
+   "method": "EXACT answer match",
+   "function": "scoring.score_exact_match",
+   "note": "GSM8K numeric final (####); math_clean428 boxed/final normalized equality. Use math_clean428 (428) for math claims."
+  },
+  "judge_protocol": "frontier judge teacher-independent of trained base; prompt=scoring.judge_prompt; log verdict+rationale per item"
  }
 }
