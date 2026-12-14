@@ -58,5 +58,14 @@
   "sha256": "03509eee81a2cfac7158bea7c7b3f6c4d45f128d1f9f1580c851ce838765792b",
   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/math_subset500.jsonl",
   "note": "MATH subset (EleutherAI mirror; hendrycks/competition_math disabled)"
+ },
+ "math_clean428": {
+  "repo": "EleutherAI/hendrycks_math",
+  "config": "algebra",
+  "split": "test[:500] decontam-clean",
+  "count": 428,
+  "sha256": "a0b875ecfc3698f289d5326f713e355eaaae72b696072a97051ad21da5fa566e",
+  "file": "public_ood/math_clean428.jsonl",
+  "note": "428 decontam-clean MATH items (72 contaminated dropped); use THESE for any math claim"
  }
 }

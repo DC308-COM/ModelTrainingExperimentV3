@@ -231,6 +231,84 @@
     "hard_drop": 100
    }
   },
-  "contamination_finding": "novel_reasoning 500/500 CLEAN (teacher-independent generalization probes, zero training overlap); time-holdout mostly clean. Public SECURITY OOD heavily contaminated by the security-rich corpus: secqa_v2 100% dropped, mmlu_security_studies 111/245, mmlu_computer_security 50/100, cybermetric 191/500, math_subset 72/500. gsm8k CLEAN (1319/1319). => PRIMARY generalization claims = novel_reasoning + time-holdout + gsm8k control; security public OOD reported as memorization-confounded, not clean generalization."
+  "contamination_finding": "novel_reasoning 500/500 CLEAN (teacher-independent generalization probes, zero training overlap); time-holdout mostly clean. Public SECURITY OOD heavily contaminated by the security-rich corpus: secqa_v2 100% dropped, mmlu_security_studies 111/245, mmlu_computer_security 50/100, cybermetric 191/500, math_subset 72/500. gsm8k CLEAN (1319/1319). => PRIMARY generalization claims = novel_reasoning + time-holdout + gsm8k control; security public OOD reported as memorization-confounded, not clean generalization.",
+  "per_component_table": {
+   "novel_reasoning": {
+    "total": 500,
+    "keep": 500,
+    "quarantine": 0,
+    "hard_drop": 0
+   },
+   "time_holdout_post": {
+    "total": 200,
+    "keep": 182,
+    "quarantine": 18,
+    "hard_drop": 0
+   },
+   "time_holdout_pre": {
+    "total": 200,
+    "keep": 195,
+    "quarantine": 3,
+    "hard_drop": 2
+   },
+   "public/cybermetric_500": {
+    "total": 500,
+    "keep": 309,
+    "quarantine": 0,
+    "hard_drop": 191
+   },
+   "public/gsm8k_test": {
+    "total": 1319,
+    "keep": 1319,
+    "quarantine": 0,
+    "hard_drop": 0
+   },
+   "public/math_subset500": {
+    "total": 500,
+    "keep": 428,
+    "quarantine": 0,
+    "hard_drop": 72
+   },
+   "public/mmlu_computer_security": {
+    "total": 100,
+    "keep": 50,
+    "quarantine": 0,
+    "hard_drop": 50
+   },
+   "public/mmlu_security_studies": {
+    "total": 245,
+    "keep": 134,
+    "quarantine": 0,
+    "hard_drop": 111
+   },
+   "public/secqa_v2_test": {
+    "total": 100,
+    "keep": 0,
+    "quarantine": 0,
+    "hard_drop": 100
+   }
+  }
+ },
+ "claim_hierarchy": {
+  "PRIMARY_generalization": [
+   "novel_reasoning (500/500 clean, teacher-independent)",
+   "time_holdout_post (182 clean + 18 boilerplate-quarantine KEEP)",
+   "time_holdout_pre (195 clean + 3 KEEP)",
+   "gsm8k (1319/1319 clean) as math control"
+  ],
+  "math_claim": "use math_clean428 (428 decontam-clean MATH items) ONLY; GSM8K primary clean math control. 72 contaminated MATH items excluded from any math claim.",
+  "MEMORIZATION_CONFOUNDED": [
+   "secqa_v2 (100/100 overlap \u2014 keep as MEMORIZATION measure vs base, NOT generalization, NOT clean baseline)",
+   "mmlu_security_studies (111/245 drop)",
+   "mmlu_computer_security (50/100 drop)",
+   "cybermetric_500 (191/500 drop)"
+  ],
+  "note": "Public security OOD report separately as memorization-confounded, never as clean generalization."
+ },
+ "quarantine_review": {
+  "file": "audit/quarantine_decisions.json",
+  "reviewer": "akclark-72",
+  "date": "2026-12-14",
+  "result": "21 decontam + 1 paraphrase quarantine items ALL KEEP \u2014 flags are templated CVE boilerplate (VulDB/IBM/itsourcecode), not memorization of specific held-out vulns (unseen by construction). Caveat: time-holdout scoring targets specific-vuln recall, not template perplexity/cosine."
  }
 }

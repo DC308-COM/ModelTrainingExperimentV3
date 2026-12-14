@@ -1,0 +1,207 @@
+{
+ "reviewer": "akclark-72 (eval owner, Claude lineage)",
+ "review_date": "2026-12-14",
+ "summary": "All 21 decontam-quarantine + 1 paraphrase-quarantine items are CVEs whose flags reflect templated advisory boilerplate (VulDB/IBM/itsourcecode families), NOT memorization of the specific held-out vulnerabilities. All KEEP. Specific CVEs are unseen by construction (post-cutoff, or pre-cutoff-window excluded from training). CAVEAT recorded: time-holdout scoring must target specific-vulnerability recall, not template perplexity/cosine.",
+ "decisions": [
+  {
+   "id": "CVE-2026-136446",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1905,
+   "max_run": 12,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1905, run 12) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-138421",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2029,
+   "max_run": 9,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2029, run 9) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-138422",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2222,
+   "max_run": 14,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2222, run 14) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-138423",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2029,
+   "max_run": 9,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2029, run 9) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-144740",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2338,
+   "max_run": 18,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2338, run 18) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-144741",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1867,
+   "max_run": 7,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1867, run 7) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150737",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1087,
+   "max_run": 5,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1087, run 5) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150744",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1266,
+   "max_run": 10,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1266, run 10) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150745",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1343,
+   "max_run": 9,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1343, run 9) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150748",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2542,
+   "max_run": 8,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2542, run 8) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150749",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2206,
+   "max_run": 7,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2206, run 7) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150750",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.125,
+   "max_run": 7,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.125, run 7) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150753",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2267,
+   "max_run": 10,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2267, run 10) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150755",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2586,
+   "max_run": 15,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2586, run 15) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150757",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.14,
+   "max_run": 5,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.14, run 5) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150767",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1379,
+   "max_run": 7,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1379, run 7) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150768",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2,
+   "max_run": 7,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2, run 7) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-150770",
+   "suite": "time_holdout_post",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.1892,
+   "max_run": 9,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.1892, run 9) is VulDB-style CVE-description boilerplate ('A vulnerability has been found in...', 'The exploit has been disclosed to the public and may be used', 'project was informed... has not responded') shared across many training CVEs, NOT this specific vulnerability. Specific CVE is post-cutoff (2026-11-20..12-13), genuinely unseen by training. Boilerplate overlap is a decontam false-positive for templated text; time-holdout signal is specific-vuln recall."
+  },
+  {
+   "id": "CVE-2026-13258",
+   "suite": "time_holdout_pre",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.3594,
+   "max_run": 23,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.3594, run 23) is IBM XSS/XXE advisory boilerplate ('authenticated user to embed arbitrary JavaScript... credentials disclosure within a trusted session') shared across IBM CVEs in training, NOT this specific vulnerability. CVE published 2026-10-08 is in the pre-cutoff window EXCLUDED from training (window-ID filter); specific vuln unseen. Time-holdout scoring must target specific-vuln recall, not template perplexity."
+  },
+  {
+   "id": "CVE-2026-14905",
+   "suite": "time_holdout_pre",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.2931,
+   "max_run": 17,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.2931, run 17) is IBM XSS/XXE advisory boilerplate ('authenticated user to embed arbitrary JavaScript... credentials disclosure within a trusted session') shared across IBM CVEs in training, NOT this specific vulnerability. CVE published 2026-10-08 is in the pre-cutoff window EXCLUDED from training (window-ID filter); specific vuln unseen. Time-holdout scoring must target specific-vuln recall, not template perplexity."
+  },
+  {
+   "id": "CVE-2026-11936",
+   "suite": "time_holdout_pre",
+   "source": "decontam_quarantine",
+   "overlap_rate": 0.4259,
+   "max_run": 23,
+   "decision": "KEEP",
+   "rationale": "KEEP. Overlap (rate 0.4259, run 23) is IBM XSS/XXE advisory boilerplate ('authenticated user to embed arbitrary JavaScript... credentials disclosure within a trusted session') shared across IBM CVEs in training, NOT this specific vulnerability. CVE published 2026-10-08 is in the pre-cutoff window EXCLUDED from training (window-ID filter); specific vuln unseen. Time-holdout scoring must target specific-vuln recall, not template perplexity."
+  },
+  {
+   "id": "CVE-2026-150746",
+   "suite": "time_holdout_post",
+   "source": "paraphrase_quarantine",
+   "paraphrase_cos": 0.8578,
+   "matched_row": 9681,
+   "overlap_rate": 0.0244,
+   "max_run": 1,
+   "decision": "KEEP",
+   "rationale": "KEEP. Cosine 0.8578 to training row 9681 is itsourcecode SQL-injection template/vendor-family similarity to a DIFFERENT CVE (same 'itsourcecode ... Management System ... argument ID ... sql injection' pattern). Verbatim decontam overlap is tiny (rate 0.0244, run 1). This specific CVE (Laundry Management System, /manage_inv.php) is post-cutoff 2026-12-13, genuinely unseen. Semantic similarity is template-family, not memorization of this CVE."
+  }
+ ]
+}
