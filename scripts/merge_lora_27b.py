@@ -10,7 +10,7 @@ Usage:
   python merge_lora_27b.py --base ~/models/v3-base \
       --soup ~/corpus-work/v3-lora-out/soup_delta_w.pt --out ~/models/v3-merged
 """
-import argparse, os, torch
+import argparse, os, json, torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 ap = argparse.ArgumentParser()
@@ -27,14 +27,24 @@ print("loading base %s (%s)..." % (args.base, args.dtype), flush=True)
 model = AutoModelForCausalLM.from_pretrained(args.base, dtype=dtype, device_map="cpu")
 tok = AutoTokenizer.from_pretrained(args.base)
 # C4: --soup may be a .pt file OR a checkpoint dir (adapter) — compute DeltaW.
+# Inline DeltaW (alpha/r)*B@A from the adapter (NO heavy trainer-module import, which
+# pulls fla/triton CUDA side-effects and segfaults on a CPU-only merge host).
 if os.path.isdir(args.soup):
-    import importlib.util
-    _code = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "code")
-    _spec = importlib.util.spec_from_file_location("q4", os.path.join(_code, "qlora_train_qwen4.py"))
-    _q4 = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_q4)
-    dw = _q4.soup_delta_w([args.soup], lora=True)
-    dw = {k.replace("base_model.model.", ""): v for k, v in dw.items()}
-    print("C4 computed DeltaW from adapter checkpoint %s" % args.soup, flush=True)
+    from safetensors.torch import load_file
+    sd = load_file(os.path.join(args.soup, "adapter_model.safetensors"))
+    cfg = json.load(open(os.path.join(args.soup, "adapter_config.json")))
+    r = cfg.get("r", 32) or 32
+    scaling = cfg.get("lora_alpha", 2 * r) / r
+    dw = {}
+    for ak in [k for k in sd if k.endswith("lora_A.weight")]:
+        base = ak[:-len("lora_A.weight")]
+        bk = base + "lora_B.weight"
+        if bk not in sd:
+            continue
+        A, B = sd[ak].float(), sd[bk].float()
+        dw[base.replace("base_model.model.", "")] = scaling * (B @ A)
+    print("C4 computed DeltaW from adapter checkpoint %s (r=%d scaling=%.2f)"
+          % (args.soup, r, scaling), flush=True)
 else:
     dw = torch.load(args.soup, map_location="cpu", weights_only=True)
 print("soup DeltaW tensors: %d" % len(dw), flush=True)

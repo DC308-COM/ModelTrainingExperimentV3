@@ -749,5 +749,30 @@
   "reason": "sm70/V100 VRAM: PagedAdamW8bit illegal-access (ops.cu:181); non-paged AdamW8bit OOM at r64/seq1024 (29.44GiB) and r64/seq768 (29.21GiB); r32 halves trainable 466M->233M (~0.93GB optimizer+grad savings). Paired arms + full smoke match r32/seq768.",
   "optimizer": "non-paged bnb AdamW8bit (LoRA+ ratio4)",
   "offload_rung": "bnb 0.51.0 AdamW8bit has NO offload param (only is_paged) \u2014 coordinator offload=True rung UNSUPPORTED; fallback if r32/seq768 OOMs = seq512+r32+accum6 (tokens/step 4608). Do NOT disable fused LM head (memory-saving path; plain logits +~11GiB)."
+ },
+ "lr_deviation": {
+  "D2_full_smoke_lr": 0.0001,
+  "pilot_lr": 0.0002,
+  "rationale": "30% general-domain regression in 100 steps at lr 2e-4 (NoRA arm step50 PPL 12.41 -> step100 16.13) = too-fast forgetting; full smoke halves lr to 1e-4. Keep audited replay 20% (selection_hash unchanged 588604dc), r32 seq768 non-paged AdamW8bit (memory ladder), ceiling 600 early-stop patience 3 on general guard (likely halt ~100-250), cooldown 0.12*horizon from best.",
+  "coordinator": "Dix D2"
+ },
+ "general_regression_finding": {
+  "D5": "FINDING not failure \u2014 general guard works. 27B security CPT at lr 2e-4 forgets general domain fast: NoRA arm general_512 PPL 12.41(step50,best) -> 16.13(step100), regression 0.3002 (30%). val_all_loss step50 2.373. Informs 35B Run A full_ft LR (1e-4..2e-5 range planned); 35B LoRA LR reconsider after smoke.",
+  "delivery": "D1 winner+delivery at BEST-GENERAL checkpoint (never final when guard regresses); full smoke = best-general + cooldown-from-best + soup of cooldown ckpts (Lamarck val-aware)."
+ },
+ "pilot_nora_arm": {
+  "steps": 100,
+  "r": 32,
+  "seq": 768,
+  "optimizer": "non-paged AdamW8bit LoRA+ ratio4 NoRA",
+  "step50_general_512_loss": 2.518,
+  "step50_general_512_ppl": 12.41,
+  "step100_general_512_loss": 2.781,
+  "step100_general_512_ppl": 16.13,
+  "regression": 0.3002,
+  "best_checkpoint": "checkpoint-50",
+  "val_all_loss_step50": 2.373,
+  "finalize": "OOM at _load_best_model (fixed batch 16: free optimizer/grads/cache before reload)",
+  "nan": false
  }
 }
