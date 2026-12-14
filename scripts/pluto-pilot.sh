@@ -67,17 +67,21 @@ CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --m
 CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29502 \
   "$TRAIN" $COMMON --output-dir "$OUT/vanilla" --max-steps 100 --no-nora --loraplus-ratio 1.0
 
-echo "=== FULL SMOKE ~600 + cooldown-from-best + soup (winner config) ==="
-# E1/D1/D2: winner = lower general_512 PPL at BEST-general checkpoint (NoRA vs vanilla).
-# lr 1e-4 (D2), r32 seq768 non-paged AdamW8bit, ceiling 600 patience 3 general guard,
-# cooldown 0.12*horizon FROM BEST, soup of cooldown ckpts; delivery at best-general.
-# WINNER_FLAG: set --nora --loraplus-ratio 4.0 (NoRA) OR --no-nora --loraplus-ratio 1.0
-# (vanilla) per paired result. Default NoRA pending paired winner confirmation.
-WINNER_FLAGS="${WINNER_FLAGS:---nora --loraplus-ratio 4.0}"
+echo "=== FULL SMOKE ~600 + cooldown-from-best + soup (VANILLA winner config) ==="
+# D1/D2-revised: winner VANILLA (general_512 PPL 5.098 best@100, zero regression vs NoRA
+# 12.41->16.13 30% forgetting; NoRA hypothesis FALSIFIED). lr 2e-4 PLAN VALUE (D2 halving
+# withdrawn — was NoRA-specific; vanilla stable at 2e-4). r32 seq768 non-paged AdamW8bit
+# (F1 unified), ceiling 600 patience 3 general guard, cooldown 0.12*horizon FROM BEST,
+# soup of cooldown ckpts; delivery at best-general (NEVER final when guard regresses).
+WINNER_FLAGS="${WINNER_FLAGS:---no-nora --loraplus-ratio 1.0}"
+# Disk config (coordinator): save_total_limit=3 (~9GB) fits 19G avail; HARD STOP if <3G.
+smoke_avail=$(( $(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1048576 ))
+disk_avail_gib=$(df -BG --output=avail "$OUT" 2>/dev/null | tail -1 | tr -dc '0-9')
+[ "${disk_avail_gib:-0}" -ge 12 ] || { echo "HARD STOP: disk avail ${disk_avail_gib}G < 12G for smoke (no silent prune)"; exit 1; }
 CUDA_VISIBLE_DEVICES=0,1,2 "$PY" -m torch.distributed.run --nproc_per_node=3 --master_port=29504 \
-  "$TRAIN" $COMMON $WINNER_FLAGS --output-dir "$OUT/smoke" --max-steps 600 --cooldown \
-  --patience 3 --hourly-rate 0.0
+  "$TRAIN" $COMMON $WINNER_FLAGS --lr 2e-4 --output-dir "$OUT/smoke" --max-steps 600 --cooldown \
+  --patience 3 --save-total-limit 3 --hourly-rate 0.0
 # Delivery: best-general checkpoint + cooldown-from-best + DeltaW soup (soup_delta_w.pt);
 # merge via scripts/merge_lora_27b.py (0-missing key contract). NEVER final-step weights
 # when the general guard regresses (D1).
-echo "FULL SMOKE launched (gated: closure 14 clean-27B + paired winner + merge-verify + N10 seq768 re-baseline)"
+echo "FULL SMOKE launched (gated: closure 15 clean-27B + vanilla winner + merge-verify + N10 seq768 re-baseline)"

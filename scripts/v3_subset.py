@@ -41,7 +41,7 @@ if not os.path.exists(marker):
 def passes(o):
     if o.get("source") in HOLD:
         return False
-    if pre_ids and any(c in pre_ids for c in cve_re.findall(o.get("text", ""))):
+    if pre_ids and any(c in pre_ids for c in cve_re.findall(o.get("text") or "")):  # F4 null-text tolerant
         return False
     return True
 

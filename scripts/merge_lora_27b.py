@@ -72,6 +72,9 @@ print("merge loop done: merged=%d missing=%d" % (merged, len(missing)), flush=Tr
 if missing:
     raise RuntimeError("W7 merge: %d soup keys not found in base (first 5: %s) — "
                        "key contract mismatch" % (len(missing), missing[:5]))
+# F2: vacuous-gate fix — merged must be >0 (empty merge = no targets matched).
+if merged == 0:
+    raise RuntimeError("F2 MERGE VACUOUS: 0 tensors merged (dw empty or all keys missing)")
 print("MERGE_LORA_27B merged %d tensors (0 missing)" % merged, flush=True)
 os.makedirs(args.out, exist_ok=True)
 model.save_pretrained(args.out, safe_serialization=True)

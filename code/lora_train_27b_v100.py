@@ -134,17 +134,18 @@ class LoRAPlusWSDTrainer(SFTTrainer):
     wsd_steps = 1000
 
     def create_optimizer(self):
-        if self.optimizer is None and self.loraplus_ratio > 1.0:
+        # F1 OPTIMIZER UNIFICATION: route ALL arms (ratio<=1 too) through NON-PAGED
+        # bnb AdamW8bit. Previously ratio<=1 fell through to adamw_torch (fp32 states)
+        # — vanilla arm empirically FIT at r32 with fp32, but unify so the --time-step
+        # gate exercises the ACTUAL winner optimizer (8bit). ratio1.0 = symmetric.
+        # sm70 paging fix: PagedAdamW8bit illegal-access (ops.cu:181) -> non-paged.
+        if self.optimizer is None:
             import bitsandbytes as bnb
-            # HARD-STOP FIX (coordinator branch 1): PagedAdamW8bit unified-memory
-            # paging illegal-access on sm70/V100 (CUDA_LAUNCH_BLOCKING frame: ops.cu
-            # line 181 at optimizer.step). SWAP to NON-PAGED bnb AdamW8bit (states
-            # ~0.93GB, VRAM ~27.7GiB/card < 30 limit). Keep LoRA+ ratio4.
             self.optimizer = create_loraplus_optimizer(
                 model=self.model, optimizer_cls=bnb.optim.AdamW8bit,
                 lr=self.args.learning_rate, loraplus_lr_ratio=self.loraplus_ratio,
                 weight_decay=self.args.weight_decay)
-            rprint("OPTIMIZER LoRA+ NON-PAGED AdamW8bit ratio=%.1f lr=%.2e (sm70 paging fix)"
+            rprint("OPTIMIZER UNIFIED LoRA+ NON-PAGED AdamW8bit ratio=%.1f lr=%.2e (F1; sm70 paging fix)"
                    % (self.loraplus_ratio, self.args.learning_rate))
             return self.optimizer
         return super().create_optimizer()
@@ -208,6 +209,8 @@ def main():
     ap.add_argument("--loraplus-ratio", type=float, default=4.0)
     ap.add_argument("--eval-steps", type=int, default=50)
     ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--save-total-limit", type=int, default=6,
+                    help="disk config: full smoke uses 3 (~9GB) to fit 19G avail (coordinator)")
     ap.add_argument("--patience", type=int, default=3)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--nora", action="store_true", default=True,
@@ -408,7 +411,7 @@ def main():
         max_length=args.seq_len, packing=False, dataset_text_field="text",
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="adamw_torch", logging_steps=10,
-        save_steps=args.save_steps, save_total_limit=6, eval_strategy="steps",
+        save_steps=args.save_steps, save_total_limit=args.save_total_limit, eval_strategy="steps",
         eval_steps=args.eval_steps, load_best_model_at_end=True,
         restore_callback_states_from_checkpoint=True,  # W4: restore best_general/patience
         # C2 CRITICAL: best-model bookkeeping (DefaultFlowCallback.on_evaluate) runs
@@ -500,6 +503,9 @@ def main():
         cooldown_start = (int(best.rsplit("-", 1)[1]) if best
                           else trainer.state.global_step)
         trainer.args.max_steps = cooldown_start + num_decay
+        # F2: cooldown save cadence max(1, num_decay//3) so >=3 cooldown ckpts for soup
+        # (vacuous-gate fix: save_steps=50 could save 0-1 ckpts if num_decay<50).
+        trainer.args.save_steps = max(1, num_decay // 3)
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
         trainer.args.warmup_steps = 0  # cooldown: no warmup (transformers 5.27.1 warmup_steps)
@@ -527,10 +533,14 @@ def main():
             # E3: cooldown phase BOUNDED [cooldown_start, cooldown_start+num_decay];
             # soup strictly inside (stable-tail AND post-cooldown excluded).
             ph = "cooldown" if cooldown_start < step <= cooldown_start + num_decay else "stable"
-            with open(os.path.join(ck, "phase.json"), "w") as f:
-                json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
+            # F3: rank0-ONLY write (shared-FS race) + barrier before readers.
+            if RANK == 0:
+                with open(os.path.join(ck, "phase.json"), "w") as f:
+                    json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
             if ph == "cooldown":
                 cooldown_ckpts.append(ck)
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()  # F3: phase.json visible to all ranks before soup
 
     trainer.save_model(args.output_dir)
     tok.save_pretrained(args.output_dir)

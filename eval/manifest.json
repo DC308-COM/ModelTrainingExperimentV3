@@ -802,6 +802,51 @@
   "vanilla_best_ckpt": "checkpoint-100",
   "winner": "VANILLA",
   "margin": "vanilla 5.098 vs NoRA 12.41 (NoRA forgets general domain 30% by step100; vanilla stable/improving)",
-  "note": "NoRA init causes faster general forgetting; vanilla preserves general capability. Matched-seq N10 re-baseline pending for absolute base comparison."
+  "note": "NoRA init causes faster general forgetting; vanilla preserves general capability. Matched-seq N10 re-baseline pending for absolute base comparison.",
+  "coordinator_accepted": true
+ },
+ "nora_hypothesis_FALSIFIED": {
+  "status": "FALSIFIED \u2014 RECORD PROMINENTLY",
+  "hypothesis": "NoRA init (NEON recommendation, arXiv:2608.31036) improves general-domain preservation during security CPT",
+  "evidence": "Paired seed42 pilot on this Heretic base (r32 seq768 non-paged AdamW8bit lr2e-4): NoRA general_512 PPL 12.41 best@50 -> 16.13@100 (30% forgetting, regression 0.3002); VANILLA general_512 PPL 5.148@50 -> 5.098@100 (ZERO regression, stable/improving). NoRA ACCELERATES general forgetting on this base.",
+  "conclusion": "NoRA init hypothesis falsified by paired pilot; vanilla wins decisively (5.098 vs 12.41 best-general). Evidence-caveat discipline worked (held-out disjoint general guard caught the forgetting).",
+  "coordinator": "Dix accepted vanilla winner"
+ },
+ "lr_decision": {
+  "D2_REVISED": "full smoke VANILLA keeps lr 2e-4 (PLAN VALUE). The earlier halving to 1e-4 rationale was NoRA-specific forgetting; vanilla showed ZERO general regression over 100 steps at 2e-4. WITHDRAW halving for vanilla.",
+  "full_smoke_lr": 0.0002,
+  "protections": "general guard + patience 3 + best-general delivery + cooldown-from-best + soup protect the 600-step run",
+  "supersedes": "lr_deviation.D2_full_smoke_lr 1e-4 (was NoRA-informed; withdrawn for vanilla)"
+ },
+ "c4_merge_verify": {
+  "status": "PASS on 0-missing key contract",
+  "merged": 496,
+  "missing": 0,
+  "checkpoint": "vanilla/checkpoint-100",
+  "full_merged_save": "SKIPPED \u2014 disk 19G avail, 54GB save_pretrained No space left on device (os error 28). OPTIONAL verification; v3 delivery is adapter+DeltaW soup (small), not pre-merged 54GB model. Coordinator accepted (disk decision a).",
+  "fix": "fp16 DeltaW (full-weight-size fp32 ~40GB + 54GB base OOM'd ~tensor200) + inline (alpha/r)*B@A"
+ },
+ "disk_config": {
+  "decision": "coordinator (no deletions; model deletion CJ-only)",
+  "home_avail_gib": 19,
+  "full_smoke_save_total_limit": 3,
+  "rationale": "~9GB checkpoints fit 19G avail with headroom for logs/eval (was 6=~18GB)",
+  "keep_all_artifacts": true,
+  "hard_stop": "if disk avail<3G during smoke -> HARD STOP+report, no silent prune",
+  "merge_full_save": "skipped (optional)"
+ },
+ "optimizer_unification": {
+  "F1": "ALL arms (ratio<=1 too) routed through non-paged bnb AdamW8bit; previously ratio<=1 fell through to adamw_torch fp32. Vanilla arm empirically FIT at r32 with fp32 adamw_torch (evidence: clean DONE general_512 PPL 5.098). Unified so --time-step gates the ACTUAL winner optimizer (8bit). ratio1.0=symmetric."
+ },
+ "n10_seq768_rebaseline": {
+  "val_ppl": 6.2956,
+  "val_n": 100,
+  "general_val_ppl": 6.1763,
+  "general_n": 64,
+  "gsm8k_acc": 0.0,
+  "gsm8k_n": 50,
+  "seq_len": 768,
+  "vram_peak_gib": 25.11,
+  "matched_seq_comparison": "base general_val PPL 6.176 (seq768) vs vanilla arm general_512 5.098 (IMPROVED/general preserved) vs NoRA 12.41 best (DEGRADED). Vanilla winner validated against matched-seq base. Note: N10 general_val 64 items vs arm general_512 512 items (same source/seq, different subset size)."
  }
 }

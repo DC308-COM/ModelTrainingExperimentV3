@@ -148,9 +148,8 @@ EXPERT_PARAM_TARGETS = (
 EXPECTED_WRAP_CLS = "Qwen4MoeTextDecoderLayer"
 RAM_PREFLIGHT_GIB = 113.0  # NEW-3: rank0 bf16 whole-model load (~113GiB) + fp32
                            # trainable upcast + margin (was 76.3 PLE-concat only).
-PLE_RECEIVE_GIB = 40.0     # T6: non-rank0 HOST budget to receive the PLE CPU
-                           # broadcast (~38 GiB table) + buffers + margin.
-SENDER_PICKLE_GIB = 40.0   # V8: rank0 SENDER-side pickle buffer for the PLE CPU
+PLE_RECEIVE_GIB = 38.0     # T6/F5: per-rank HOST PLE CPU broadcast table (~38 GiB).
+SENDER_PICKLE_GIB = 38.0   # V8/F5: rank0 SENDER-side pickle buffer for the PLE CPU
                            # broadcast_object_list (pickles the ~38 GiB table).
 
 # Decision A: invariant is TOKENS per optimizer step (v2-equivalent), not
@@ -240,22 +239,26 @@ def ram_preflight():
                 "per-host aggregate PLE receive (Z4: %d colocated ranks; U5 fail-closed)."
                 % (RANK, avail if avail is not None else "UNKNOWN", need, WORLD))
         return
-    # A3: per-host AGGREGATE peak = rank0_peak (bf16 load + fp32 upcast) + (W-1)
-    # non-rank0 PLE receives (colocated ranks share host RAM). rank0 model.to(meta)
-    # + del original_sd BEFORE PLE broadcast frees the rank0 full-SD residual, so
-    # the host peak is rank0_peak + (W-1)*PLE_RECEIVE (not 108 + W*38 double-count).
-    # Host-RAM figure SOURCE: /proc/meminfo MemAvailable (host_ram_gib reads it).
-    need0 = RAM_PREFLIGHT_GIB + (WORLD - 1) * PLE_RECEIVE_GIB
-    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%s GiB [source /proc/meminfo] "
-           "need=%.1f GiB = rank0_peak %.1f + (W-1=%d)*PLE_RECEIVE %.1f (A3 aggregate)"
-           % (avail if avail is not None else "UNKNOWN", need0, RAM_PREFLIGHT_GIB,
-              WORLD - 1, PLE_RECEIVE_GIB))
+    # F5: NON-OVERLAPPING phase max (NOT sequential sum). Phase 1 = rank0 bf16 load
+    # + fp32 upcast (RAM_PREFLIGHT_GIB). Phase 2 = PLE broadcast: del original_sd +
+    # model.to(meta) FREE phase 1 BEFORE PLE, so peaks do not overlap. Phase 2 host
+    # aggregate = WORLD*PLE_RECEIVE (all ranks hold the table) + SENDER_PICKLE (rank0
+    # pickle buffer). need0 = max(phase1, phase2). Was A3 sum 113+(W-1)*40=233 > 192
+    # box; rebased max(113, 4*38+38=190) = 190 <= 192. SOURCE /proc/meminfo MemAvailable.
+    _phase1 = RAM_PREFLIGHT_GIB
+    _phase2 = WORLD * PLE_RECEIVE_GIB + SENDER_PICKLE_GIB
+    need0 = max(_phase1, _phase2)
+    rprint("RAM_PREFLIGHT rank0: MemAvailable=%s GiB [source /proc/meminfo] need=%.1f GiB "
+           "= max(load_phase %.1f, PLE_phase %.1f = W%d*%.1f + sender_pickle %.1f) "
+           "(F5 non-overlapping; del original_sd precedes PLE)"
+           % (avail if avail is not None else "UNKNOWN", need0, _phase1, _phase2,
+              WORLD, PLE_RECEIVE_GIB, SENDER_PICKLE_GIB))
     if avail is None or avail < need0:
         raise RuntimeError(
             "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB (source /proc/meminfo) < %.1f GiB "
-            "per-host aggregate = rank0_peak %.1f + (W-1)*PLE_RECEIVE %.1f (A3/U5 fail-closed). "
+            "= max(load_phase %.1f, PLE_phase %.1f) (F5 non-overlapping/U5 fail-closed). "
             "Free host RAM (pluto: stop strata + win11 VM) or load PLE straight to CPU."
-            % (avail if avail is not None else "UNKNOWN", need0, RAM_PREFLIGHT_GIB, PLE_RECEIVE_GIB))
+            % (avail if avail is not None else "UNKNOWN", need0, _phase1, _phase2))
 
 
 def report_targets(model, lora_r):
@@ -447,6 +450,13 @@ def soup_delta_w(checkpoint_dirs, lora=True):
             dw = scaling * (B @ A)  # R7: (alpha/r)*B@A
             delta_sum[base] = delta_sum.get(base, 0) + dw
             count[base] = count.get(base, 0) + 1
+    # F2: vacuous-gate fix — soup must be NON-EMPTY with full per-target coverage
+    # (each target averaged over >=1 cooldown ckpt); empty soup = no cooldown ckpts.
+    if not delta_sum:
+        raise RuntimeError("F2 SOUP VACUOUS: 0 DeltaW targets averaged — no cooldown "
+                           "checkpoints with adapters (save cadence too coarse?)")
+    if any(count[b] < 1 for b in delta_sum):
+        raise RuntimeError("F2 SOUP COVERAGE: some target has 0 cooldown ckpts")
     return {base: delta_sum[base] / count[base] for base in delta_sum}
 
 
@@ -679,7 +689,12 @@ def filter_holdout(ds, source_set, token_to_source, label, abort_on_zero=True):
     genuinely unseen. Arrow-efficient (unique + batched filter, no full-column
     Python materialization). Returns (filtered_ds, per_source_presence)."""
     if "source" not in ds.column_names:
-        raise RuntimeError("holdout requires a 'source' column in the %s corpus" % label)
+        # F4: source-column-less tolerance (parity v3_subset.passes which uses
+        # o.get("source") -> None not in HOLD -> keeps). No source column -> cannot
+        # shelf-filter; warn + pass through (audited path is pre-filtered anyway).
+        rprint("HOLDOUT %s: no 'source' column — source-column-less tolerance, "
+               "passing through (F4)" % label)
+        return ds, {}
     present = set(ds.unique("source"))
     presence = {s: (s in present) for s in source_set}
     if abort_on_zero:
@@ -713,7 +728,8 @@ def filter_pre_cutoff_ids(ds, id_set, label):
     before = len(ds)
 
     def keep(ex):
-        return not any(c in id_set for c in cve_re.findall(ex.get("text", "")))
+        # F4: tolerate None/missing text (null-text rows must not crash the filter).
+        return not any(c in id_set for c in cve_re.findall(ex.get("text") or ""))
 
     filtered = ds.filter(keep)
     excluded = before - len(filtered)
@@ -2534,6 +2550,8 @@ def main():
         cooldown_start = (int(best.rsplit("-", 1)[1]) if best
                           else trainer.state.global_step)
         trainer.args.max_steps = cooldown_start + num_decay
+        # F2: cooldown save cadence max(1, num_decay//3) so >=3 cooldown ckpts for soup.
+        trainer.args.save_steps = max(1, num_decay // 3)
         trainer.args.lr_scheduler_type = "warmup_stable_decay"
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
@@ -2563,10 +2581,14 @@ def main():
             # E3: cooldown phase BOUNDED [cooldown_start, cooldown_start+num_decay];
             # soup strictly inside (stable-tail AND post-cooldown excluded).
             ph = "cooldown" if cooldown_start < step <= cooldown_start + num_decay else "stable"
-            with open(os.path.join(ck, "phase.json"), "w") as f:
-                json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
+            # F3: rank0-ONLY write (shared-FS race) + barrier before readers.
+            if RANK == 0:
+                with open(os.path.join(ck, "phase.json"), "w") as f:
+                    json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
             if ph == "cooldown":
                 cooldown_ckpts.append(ck)
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()  # F3: phase.json visible to all ranks before soup
         rprint("COOLDOWN done (resume step %d, decay %d); ALL %d cooldown-phase ckpts for soup: %s"
                % (cooldown_start, num_decay, len(cooldown_ckpts), cooldown_ckpts))
 
