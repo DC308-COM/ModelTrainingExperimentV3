@@ -469,7 +469,7 @@
    "fla CUDA kernel",
    "selection_hash==audit_v2"
   ],
-  "audit_v2": "PENDING \u2014 re-run decontam+paraphrase on REAL selection (weighted-sampled main + Wikipedia replay) once sampler+replay land; record old+new per-component rates (shift measured)"
+  "audit_v2_status": "DONE \u2014 selection_hash 588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e; decontam+paraphrase on REAL 39992-text selection complete (audit_v2 data object below + audit_v2_by_component.json); old/new per-component rates recorded"
  },
  "null_expected_counts": {
   "time_holdout_post": {
@@ -738,5 +738,16 @@
   "hard_stops": "no NaN/Inf; VRAM 26.74<30; hash bound; disjoint ok",
   "kernel_note": "causal_conv1d reference fallback (conv1d kernel, sm70, correct-but-slower) \u2014 NOT the packed fla pure-torch hard-stop; pilot unpacked seq1024",
   "env": "HF_HUB_OFFLINE=1 cached kernels; warmup_steps + current_gradient_accumulation_steps fixes (batch 12/13)"
+ },
+ "rank_deviation": {
+  "accepted_by": "coordinator Dix (closure 10 delegation)",
+  "plan_rank": 64,
+  "actual_rank": 32,
+  "seq_len": 768,
+  "grad_accum": 3,
+  "tokens_per_step": 6912,
+  "reason": "sm70/V100 VRAM: PagedAdamW8bit illegal-access (ops.cu:181); non-paged AdamW8bit OOM at r64/seq1024 (29.44GiB) and r64/seq768 (29.21GiB); r32 halves trainable 466M->233M (~0.93GB optimizer+grad savings). Paired arms + full smoke match r32/seq768.",
+  "optimizer": "non-paged bnb AdamW8bit (LoRA+ ratio4)",
+  "offload_rung": "bnb 0.51.0 AdamW8bit has NO offload param (only is_paged) \u2014 coordinator offload=True rung UNSUPPORTED; fallback if r32/seq768 OOMs = seq512+r32+accum6 (tokens/step 4608). Do NOT disable fused LM head (memory-saving path; plain logits +~11GiB)."
  }
 }

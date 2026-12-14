@@ -389,7 +389,11 @@ def main():
         save_steps=args.save_steps, save_total_limit=6, eval_strategy="steps",
         eval_steps=args.eval_steps, load_best_model_at_end=True,
         restore_callback_states_from_checkpoint=True,  # W4: restore best_general/patience
-        metric_for_best_model="eval_general_512_ppl", greater_is_better=False,
+        # C2 CRITICAL: best-model bookkeeping (DefaultFlowCallback.on_evaluate) runs
+        # BEFORE CadenceCallback injects eval_general_512_ppl, so that key was never
+        # seen -> best never set -> cooldown/soup dead. Use eval_val_general_512_loss
+        # (exists pre-callback from dict-eval; ppl=exp(loss) monotone => identical argmin).
+        metric_for_best_model="eval_val_general_512_loss", greater_is_better=False,
         report_to="none", seed=args.seed, ddp_find_unused_parameters=False,
         # PLUTO LAUNCH CHECKLIST (mandatory): dataloader_num_workers=0 — pluto
         # OOM-wedged once from 80 pt_data_worker forks x10GB (memory 2026-09-30).
@@ -426,13 +430,15 @@ def main():
         # GATE GAP FIX (#3): exercise optimizer.step()+scheduler.step() at the gate
         # (>=2x) so optimizer-path crashes (e.g. PagedAdamW8bit sm70 illegal access)
         # are caught HERE, not step 4 of a paid arm.
-        trainer.create_scheduler(num_training_steps=args.max_steps, optimizer=trainer.optimizer)
+        # C1: capture lr_scheduler (attribute is lr_scheduler, NOT scheduler).
+        trainer.lr_scheduler = trainer.create_scheduler(
+            num_training_steps=args.max_steps, optimizer=trainer.optimizer)
         for _ in range(2):
             trainer.training_step(trainer.model, batch)
             trainer.optimizer.step()
-            trainer.scheduler.step()
+            trainer.lr_scheduler.step()
             trainer.model.zero_grad(set_to_none=True)
-        rprint("GATE optimizer.step()+scheduler.step() x2 exercised (optimizer-path crash gate)")
+        rprint("GATE optimizer.step()+lr_scheduler.step() x2 exercised (optimizer-path crash gate)")
         times = []
         for _ in range(5):
             torch.cuda.synchronize(); t1 = time.time()
@@ -481,6 +487,13 @@ def main():
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
+        # C6: cooldown resume re-restored callbacks (trainer=None) — re-attach BEFORE
+        # cooldown-phase eval/soup uses them (Y9 ordering).
+        for _cb in trainer.callback_handler.callbacks:
+            if isinstance(_cb, GeneralGuardCallback):
+                _cb.trainer = trainer
+            elif hasattr(_cb, "trainer") and getattr(_cb, "trainer", None) is None:
+                _cb.trainer = trainer
         # T3/V4: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag phase.
         all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)

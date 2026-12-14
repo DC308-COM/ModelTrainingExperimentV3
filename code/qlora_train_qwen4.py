@@ -385,7 +385,9 @@ def trainable_state_dict(model):
         t = p.detach()
         if hasattr(t, "full_tensor"):  # FSDP2 DTensor → gather full
             t = t.full_tensor()
-        sd[n] = t.cpu()
+        # C3: strip wrapper prefixes so non-cooldown full_ft delivery FQNs match the
+        # base model (mergeable); AC/FSDP wrappers nest _checkpoint/_fsdp_wrapped_module.
+        sd[strip_wrapper_prefixes(n)] = t.cpu()
     return sd
 
 
@@ -2243,7 +2245,11 @@ def main():
         eval_strategy="steps",
         eval_steps=args.eval_steps,
         load_best_model_at_end=True,
-        metric_for_best_model="eval_general_512_ppl",  # codex B: 512 general slice
+        # C2 CRITICAL: best-model handler (DefaultFlowCallback.on_evaluate) runs BEFORE
+        # CadenceCallback injects eval_general_512_ppl -> best never set -> cooldown/soup
+        # dead. Use eval_val_general_512_loss (pre-callback dict-eval key; ppl=exp(loss)
+        # monotone => identical argmin). 512 general slice.
+        metric_for_best_model="eval_val_general_512_loss",
         greater_is_better=False,
         report_to="none",
         seed=args.seed,
@@ -2369,13 +2375,15 @@ def main():
         # GATE GAP FIX (#3): exercise optimizer.step()+scheduler.step() >=2x at the
         # gate so optimizer-path crashes (fp32-master/AdamW sm70) are caught HERE,
         # not step 4 of a paid arm. Added to hard-stop checklist.
-        trainer.create_scheduler(num_training_steps=eff_max_steps, optimizer=trainer.optimizer)
+        # C1: capture lr_scheduler (attribute is lr_scheduler, NOT scheduler).
+        trainer.lr_scheduler = trainer.create_scheduler(
+            num_training_steps=eff_max_steps, optimizer=trainer.optimizer)
         for _ in range(2):
             trainer.training_step(trainer.model, batch)
             trainer.optimizer.step()
-            trainer.scheduler.step()
+            trainer.lr_scheduler.step()
             trainer.model.zero_grad(set_to_none=True)
-        rprint("GATE optimizer.step()+scheduler.step() x2 exercised (optimizer-path crash gate)")
+        rprint("GATE optimizer.step()+lr_scheduler.step() x2 exercised (optimizer-path crash gate)")
         peak, avail = host_ram_gib()
         rprint("SETUP host_rss_peak=%.1f GiB MemAvailable=%.1f GiB"
                % (peak, avail if avail is not None else -1))
@@ -2501,6 +2509,13 @@ def main():
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
+        # C6: cooldown resume re-restored callbacks (trainer=None) — re-attach BEFORE
+        # cooldown-phase eval/soup uses them (Y9 ordering).
+        for _cb in trainer.callback_handler.callbacks:
+            if isinstance(_cb, CadenceCallback):
+                _cb.trainer = trainer; _cb.router_hook = router_hook
+            elif hasattr(_cb, "trainer") and getattr(_cb, "trainer", None) is None:
+                _cb.trainer = trainer
         # T3/V4: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag each.
         # V4: include EARLY cooldown ckpts too (all cooldown-phase, not just last-3).
         all_ckpts = sorted(

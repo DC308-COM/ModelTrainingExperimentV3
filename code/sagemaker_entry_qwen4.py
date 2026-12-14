@@ -5,7 +5,7 @@ FSDP recipe (2026-12-13): FSDP2 manual fully_shard (Qwen4MoeTextDecoderLayer
 only, bf16 param/fp32 reduce), PLE NGramEmbedding AlignDevicesHook cpu +
 ignored_params (default ON), Run A r=64/alpha=128 (~82M trainable), expert
 LoRA OFF (peft#4161 OPEN — Run B only), ceiling 1000, D1 20% trainer-side
-replay + 3% LR re-warm, host-RAM >=76.3 GiB preflight.
+replay + 3% LR re-warm, host-RAM >=113 GiB rank0 preflight (A3 per-host aggregate).
 Decision A: TOKENS/step held at 8192 (bf16 4-rank seq1024 b2 accum1 / 2-rank
 seq2048 b2 accum1 / 1-rank seq2048 b2 accum2; V100/fp16 1024 no-packing).
 Decision B: save_only_model=False (full optimizer/scheduler resume).
@@ -202,14 +202,20 @@ if str(hp.get("setup_only", "false")).lower() == "true":
     cmd.append("--setup-only")
 if str(hp.get("time_step", "false")).lower() == "true":
     cmd.append("--time-step")
+# C7: forward --time-warmup/--time-reps (were declared, never forwarded).
+if hp.get("time_warmup"):
+    cmd += ["--time-warmup", str(hp["time_warmup"])]
+if hp.get("time_reps"):
+    cmd += ["--time-reps", str(hp["time_reps"])]
 
-# F5/F6: SageMaker volume sizing — pruned checkpoint (~8 GB full_ft / ~1 GB lora)
-# x save_total_limit + margin. Set VolumeSizeInGB >= this on CreateTrainingJob.
-_pruned_gb = 1 if hp.get("param_path") == "lora" else 8
+# F5/F6/C5: SageMaker volume sizing — full_ft checkpoint = pruned trainable (~8GB)
+# + masters.pt (1.326B*4B fp32 ~5.3GB) + inner_state.pt (AdamW exp_avg+exp_avg_sq
+# fp32 ~10.6GB) ≈ 24GB; lora ~1GB. x save_total_limit + margin.
+_pruned_gb = 1 if hp.get("param_path") == "lora" else 24  # C5: +masters+inner_state
 _limit = int(hp.get("save_total_limit", "6"))
 _vol_gb = _pruned_gb * _limit + 20
-print("=== F5/F6 volume sizing: VolumeSizeInGB >= %d (pruned ~%dGB x %d + 20 margin) ==="
-      % (_vol_gb, _pruned_gb, _limit), flush=True)
+print("=== F5/F6/C5 volume sizing: VolumeSizeInGB >= %d (~%dGB/ckpt x %d + 20 margin; "
+      "full_ft includes masters.pt+inner_state.pt) ===" % (_vol_gb, _pruned_gb, _limit), flush=True)
 
 print("=== running:", " ".join(cmd), flush=True)
 subprocess.check_call(cmd)

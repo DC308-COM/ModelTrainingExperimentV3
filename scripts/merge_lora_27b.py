@@ -15,7 +15,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--base", required=True, help="Heretic base model path (text-only Qwen3_5)")
-ap.add_argument("--soup", required=True, help="soup_delta_w.pt (base-FQN keys, prefix stripped)")
+ap.add_argument("--soup", required=True,
+                help="soup_delta_w.pt (base-FQN keys) OR a checkpoint dir with adapter_model.safetensors "
+                     "(C4: DeltaW computed via soup_delta_w; one-command verification)")
 ap.add_argument("--out", required=True, help="merged model output dir")
 ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16", "float32"])
 args = ap.parse_args()
@@ -24,7 +26,17 @@ dtype = getattr(torch, args.dtype)
 print("loading base %s (%s)..." % (args.base, args.dtype), flush=True)
 model = AutoModelForCausalLM.from_pretrained(args.base, dtype=dtype, device_map="cpu")
 tok = AutoTokenizer.from_pretrained(args.base)
-dw = torch.load(args.soup, map_location="cpu", weights_only=True)
+# C4: --soup may be a .pt file OR a checkpoint dir (adapter) — compute DeltaW.
+if os.path.isdir(args.soup):
+    import importlib.util
+    _code = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "code")
+    _spec = importlib.util.spec_from_file_location("q4", os.path.join(_code, "qlora_train_qwen4.py"))
+    _q4 = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_q4)
+    dw = _q4.soup_delta_w([args.soup], lora=True)
+    dw = {k.replace("base_model.model.", ""): v for k, v in dw.items()}
+    print("C4 computed DeltaW from adapter checkpoint %s" % args.soup, flush=True)
+else:
+    dw = torch.load(args.soup, map_location="cpu", weights_only=True)
 print("soup DeltaW tensors: %d" % len(dw), flush=True)
 
 params = dict(model.named_parameters())
