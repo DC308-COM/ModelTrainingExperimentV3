@@ -1,0 +1,82 @@
+{
+  "TrainingJobName": "qwen-benchmark-4way-g6e4-20261121c",
+  "RoleArn": "arn:aws:iam::809446733755:role/SageMakerExecutionRole",
+  "AlgorithmSpecification": {
+    "TrainingImage": "763104351884.dkr.ecr.us-east-1.amazonaws.com/pytorch-training:2.4.0-gpu-py311-cu124-ubuntu22.04-sagemaker-v1.13",
+    "TrainingInputMode": "File",
+    "ContainerEntrypoint": [
+      "python3",
+      "/opt/ml/input/data/code/sagemaker_entry_benchmark.py"
+    ]
+  },
+  "ResourceConfig": {
+    "InstanceCount": 1,
+    "InstanceType": "ml.g6e.4xlarge",
+    "VolumeSizeInGB": 300
+  },
+  "InputDataConfig": [
+    {
+      "ChannelName": "base_model",
+      "DataSource": {
+        "S3DataSource": {
+          "S3DataType": "S3Prefix",
+          "S3Uri": "s3://ronin48-model-training-lab-us-east-1/base-models/Huihui-Qwen3.8-27B-abliterated/",
+          "S3DataDistributionType": "FullyReplicated"
+        }
+      }
+    },
+    {
+      "ChannelName": "training",
+      "ContentType": "application/jsonlines",
+      "DataSource": {
+        "S3DataSource": {
+          "S3DataType": "S3Prefix",
+          "S3Uri": "s3://ronin48-model-training-lab-us-east-1/corpus/",
+          "S3DataDistributionType": "FullyReplicated"
+        }
+      }
+    },
+    {
+      "ChannelName": "run2_output",
+      "DataSource": {
+        "S3DataSource": {
+          "S3DataType": "S3Prefix",
+          "S3Uri": "s3://ronin48-model-training-lab-us-east-1/checkpoints/qwen-qlora-full-r32-g6e4-20261119a/output/",
+          "S3DataDistributionType": "FullyReplicated"
+        }
+      }
+    },
+    {
+      "ChannelName": "run3_output",
+      "DataSource": {
+        "S3DataSource": {
+          "S3DataType": "S3Prefix",
+          "S3Uri": "s3://ronin48-model-training-lab-us-east-1/checkpoints/qwen-qlora-v2-r32-g6e4-20261120b/output/",
+          "S3DataDistributionType": "FullyReplicated"
+        }
+      }
+    },
+    {
+      "ChannelName": "code",
+      "InputMode": "File",
+      "DataSource": {
+        "S3DataSource": {
+          "S3DataType": "S3Prefix",
+          "S3Uri": "s3://ronin48-model-training-lab-us-east-1/code/benchmark-src/",
+          "S3DataDistributionType": "FullyReplicated"
+        }
+      }
+    }
+  ],
+  "OutputDataConfig": {
+    "S3OutputPath": "s3://ronin48-model-training-lab-us-east-1/checkpoints/"
+  },
+  "HyperParameters": {
+    "model_path": "/opt/ml/input/data/base_model",
+    "corpus_file": "combined_full_corpus.jsonl"
+  },
+  "StoppingCondition": {
+    "MaxRuntimeInSeconds": 14400
+  },
+  "EnableNetworkIsolation": false
+}

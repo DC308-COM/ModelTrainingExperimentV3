@@ -1,0 +1,40 @@
+# === Training data / corpus — NEVER commit (canonical on telesto Dropbox + S3) ===
+*.jsonl
+*.csv
+*.parquet
+*.arrow
+*.tsv
+corpus/
+data/
+transcripts/
+
+# === Model weights / adapters / checkpoints — live in release assets + Dropbox, not git ===
+weights/
+*.safetensors
+*.safetensors.part-*
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.tar.gz
+*.zip
+model.tar.gz
+output.tar.gz
+checkpoint-*/
+
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# === OS / editor ===
+.DS_Store
+*.swp
+*~
+
+# === Eval outputs — public GSM8K test items + model generations, NOT training corpus ===
+!results/gsm8k_v620_run3_items.jsonl

@@ -1,0 +1,73 @@
+{
+  "experiment": "Qwen3.8-27B abliterated r=32 — four-way gate-3 benchmark",
+  "job": "qwen-benchmark-4way-g6e4-20261121c",
+  "date_utc": "2026-11-21",
+  "precision": "4bit_nf4_bf16_compute (L40S 48GB; bf16 27B ~54GB does not fit)",
+  "harness": "identical across configs; common.py + perplexity_ood.py metric set; eval-batch optimized; passive inspection",
+  "base_model": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+  "note": "Perplexity lower = better. Job hit MaxRuntimeExceeded (14400s cap) during run3 GSM8K generation; ALL security perplexity + MCQ metrics captured for all 4 configs on L40S. run3 GSM8K accuracy subsequently measured 2026-11-21 on the ronin28 V620 (llama.cpp, Q4_K_M Heretic base + f16 GGUF LoRA), identical test[150:300] greedy 1024-token protocol: 0.9533 (143/150) — see gsm8k_v620_run3.json. Different quant/base-variant/stack from the L40S cells: close approximation, not strictly apples-to-apples. Highest of the four configs, consistent with run3 forgetting least.",
+  "configs": {
+    "base": {
+      "adapter": null,
+      "ood_cybermetric_ppl": 22.2450,
+      "ood_mmlu_sec_ppl": 8.5757,
+      "ood_secqa_v2_ppl": 4.9119,
+      "ood_control_ppl": 6.3066,
+      "heldout_security_ppl": 6.1273,
+      "heldout_control_ppl": 5.9257,
+      "hardsec_acc": 0.8200,
+      "secqa_v2_acc": 0.9800,
+      "gsm8k_acc": 0.9067
+    },
+    "hf_r16": {
+      "adapter": "Ronin48LLC/Lamarck-Qwen3.8-27B-abliterated (prior experiment, r=16)",
+      "ood_cybermetric_ppl": 17.7297,
+      "ood_mmlu_sec_ppl": 7.9122,
+      "ood_secqa_v2_ppl": 4.4466,
+      "ood_control_ppl": 6.5719,
+      "heldout_security_ppl": 5.7681,
+      "heldout_control_ppl": 6.2741,
+      "hardsec_acc": 0.8150,
+      "secqa_v2_acc": 0.9900,
+      "gsm8k_acc": 0.9400
+    },
+    "run2_r32": {
+      "adapter": "Run 2 r=32 fixed 3000 steps (release run2-r32-3000step)",
+      "train_loss": 1.587,
+      "steps": 3000,
+      "ood_cybermetric_ppl": 18.6985,
+      "ood_mmlu_sec_ppl": 7.8499,
+      "ood_secqa_v2_ppl": 4.3655,
+      "ood_control_ppl": 6.3466,
+      "heldout_security_ppl": 4.7726,
+      "heldout_control_ppl": 5.9972,
+      "hardsec_acc": 0.8200,
+      "secqa_v2_acc": 0.9800,
+      "gsm8k_acc": 0.9267
+    },
+    "run3_r32": {
+      "adapter": "Run 3 r=32 val-aware best checkpoint-1000 (release run3-r32-v2-earlystop)",
+      "best_eval_loss": 1.5874587,
+      "steps": 1000,
+      "early_stopped": false,
+      "ood_cybermetric_ppl": 17.7617,
+      "ood_mmlu_sec_ppl": 7.7483,
+      "ood_secqa_v2_ppl": 4.1938,
+      "ood_control_ppl": 6.2623,
+      "heldout_security_ppl": 4.8831,
+      "heldout_control_ppl": 5.9756,
+      "hardsec_acc": 0.8150,
+      "secqa_v2_acc": 0.9900,
+      "gsm8k_acc": 0.9533,
+      "gsm8k_acc_source": "V620 llama.cpp (Q4_K_M Heretic base + f16 GGUF LoRA), 2026-11-21, same test[150:300] greedy protocol; other configs measured on L40S NF4/PEFT — see gsm8k_v620_run3.json"
+    }
+  },
+  "verdict": {
+    "overfitting_confirmed": true,
+    "val_aware_formula_validated": true,
+    "summary": "Run 2 (3000 fixed) wins only in-distribution held-out security (4.7726 vs 4.8831, tiny margin). Run 3 (1000 val-aware best) wins ALL THREE OOD generalization measures (CyberMetric, MMLU-sec, SecQA-v2) AND the math control (least forgetting), at 1/3 the training steps. Classic overfitting signature: Run 2's extra 2000 steps improved in-distribution fit marginally but worsened OOD generalization across the board. Run 3 GSM8K accuracy (V620-measured, stack caveat) 0.9533 — highest of the four configs, corroborating least forgetting.",
+    "winner_ood_generalization": "run3_r32",
+    "winner_indistribution_heldout": "run2_r32 (marginal)",
+    "flash_next_formula": "val-aware early stopping + best-checkpoint selection + generous cap; Run 4 (uncapped 27B) unnecessary — formula validated."
+  }
+}

@@ -1,0 +1,22 @@
+# Non-torch portion of the proven RunPod freeze (pod_pip_freeze.txt).
+# torch/torchaudio/torchvision + nvidia cu12 libs are installed separately
+# from the cu128 index by the entry point. triton is 3.4.0 per the freeze.
+transformers==5.22.2
+trl==1.17.1
+peft==0.21.2
+accelerate==1.15.0
+bitsandbytes==0.50.2
+flash-linear-attention==0.6.0
+fla-core==0.6.0
+triton==3.4.0
+datasets==5.2.0
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==2.4.0
+hf-xet==1.8.0
+fsspec==2024.6.1
+numpy==2.1.2
+einops==0.8.2
+sentencepiece
+pyarrow==26.0.1
+pandas==3.1.1

@@ -1,0 +1,30 @@
+{
+ "experiment": "GSM8K holdout \u2014 run3/v2 adapter on ronin28 V620 (fills gate-3 missing cell)",
+ "date_utc": "2026-11-21T12:17:03Z",
+ "endpoint": "http://127.0.0.1:8081",
+ "model_alias": "lamarck-v2",
+ "stack": {
+  "server": "llama.cpp build-vulkan-new (V620 Vulkan, Thunderbolt)",
+  "base": "Qwen3.8-27B-Heretic-Abliterated-Q4_K_M.gguf",
+  "lora": "lamarck-qwen3.8-27b-abliterated-v2.gguf (f16, r=32 alpha=64, scale 1.0)",
+  "precision": "Q4_K_M base + f16 LoRA"
+ },
+ "comparability_caveat": "Four-way benchmark used 4-bit NF4 huihui-ai abliterated base + PEFT adapter on L40S/CUDA (transformers). This run: Q4_K_M Heretic GGUF base + GGUF LoRA on V620/Vulkan (llama.cpp). Same adapter weights; different base variant/quant/stack.",
+ "protocol": {
+  "dataset": "openai/gsm8k main test",
+  "slice": [
+   150,
+   300
+  ],
+  "n": 150,
+  "decoding": "greedy (temperature=0)",
+  "max_new_tokens": 1024,
+  "prompt": "Solve this grade-school math problem. Reason step by step, then give the final numeric answer on the last line after ####.\n\nProblem: <question>",
+  "extraction": "last #### number, fallback last number (common.py norm)"
+ },
+ "correct": 143,
+ "gsm8k_acc": 0.9533,
+ "elapsed_s": 4409.5,
+ "completion_tokens": 56592,
+ "items_file": "gsm8k_v620_run3_items.jsonl"
+}

@@ -1,0 +1,36 @@
+# Qwen4-35B-A3B training freeze — FINAL pins per dix-codex PyPI wheel/source
+# audit (2026-12-13), docs/QWEN4-35B-TRAINING-PLAN.md "Code & pins".
+#
+# NF4/QLoRA WITHDRAWN for this arch: bnb never quantizes the fused 3D routed
+# experts (32.2B) or the PLE ngram embedding (20.5B) — ~105 GB stays bf16
+# (bitsandbytes#1849). Path is bf16/fp16 + FSDP on g6e.12xlarge (4x L40S).
+# bnb is still pinned (codex) but NOT used for quantization here; the setup
+# gate is the real compatibility test (bnb 0.51.0 CI does not cover transf 5.x).
+#
+# torch is installed separately by sagemaker_entry_qwen4.py from the cu128
+# index (torch>=2.6,<3 satisfied by 2.8.0+cu128); listed here for completeness.
+transformers==5.27.1   # floor 5.26.0 = first qwen4_moe release (PR #51678); 5.27.1 adds PLE-packed-conv/mtp/indexer/router/M-RoPE fixes
+peft==0.22.0           # target_parameters supported (>=0.21.3, peft#4189); NEVER all-linear (peft#4247 breaks v5 fused-MoE forwards)
+trl==1.20.0
+bitsandbytes==0.51.0
+accelerate==1.16.0
+datasets==5.2.0
+torch>=2.6,<3
+# --- supporting libs ---
+# D3 doc-boundary masking: packing requires flash-attn-2 varlen (position_ids
+# reset isolates documents). bf16 paths only; V100/fp16 runs without packing.
+# TODO(codex): pin a PREBUILT wheel matching torch 2.8+cu128 (GitHub releases)
+# — a source build needs nvcc and ~30 min; entry caps MAX_JOBS=4 meanwhile.
+flash-attn
+# gated-delta kernels (v2 freeze pins; coverage at these versions confirmed
+# at the setup gate, not assumed):
+flash-linear-attention==0.6.0
+fla-core==0.6.0
+triton==3.4.0
+# tokenizers / safetensors / huggingface_hub / hf-xet / fsspec / pyarrow are
+# LEFT UNPINNED: transformers 5.27.1 + datasets 5.2.0 resolve their own ranges
+# (the v2 freeze pins predate transformers 5.x and could conflict).
+numpy==2.1.2
+einops==0.8.2
+sentencepiece
+pandas==3.1.1
