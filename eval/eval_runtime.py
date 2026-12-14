@@ -108,6 +108,9 @@ def batch_generate(model, tok, prompts, kind, device=None):
     tok.padding_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
+    # R6: generation in eval() mode (dropout off, deterministic); restore after.
+    was_training = model.training
+    model.eval()
     enc = tok(prompts, return_tensors="pt", padding=True, truncation=True,
               max_length=2048).to(device or next(model.parameters()).device)
     gen_kwargs = dict(max_new_tokens=MAX_NEW_TOKENS.get(kind, 512), do_sample=False,
@@ -119,6 +122,8 @@ def batch_generate(model, tok, prompts, kind, device=None):
     with torch.no_grad():
         out = model.generate(**enc, **gen_kwargs)
     tok.padding_side = prev_side
+    if was_training:
+        model.train()
     new = out[:, enc["input_ids"].shape[1]:]
     return tok.batch_decode(new, skip_special_tokens=True)
 

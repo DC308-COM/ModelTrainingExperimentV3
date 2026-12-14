@@ -365,10 +365,18 @@ def soup_delta_w(checkpoint_dirs, lora=True):
         sds = [load_file(os.path.join(d, "trainable_only.safetensors")) for d in checkpoint_dirs]
         keys = sds[0].keys()
         return {k: sum(sd[k].float() for sd in sds) / len(sds) for k in keys}
-    # LoRA: pair lora_A/lora_B by base module, compute B@A, average DeltaW
+    # LoRA: pair lora_A/lora_B by base module, compute (alpha/r)*B@A, average DeltaW.
     delta_sum, count = {}, {}
     for d in checkpoint_dirs:
         sd = load_file(os.path.join(d, "adapter_model.safetensors"))
+        # R7: LoRA effective update is (alpha/r)*B@A — omitting the scaling
+        # under-applies the adapter by alpha/r (=2 for alpha=2r) at merge.
+        scaling = 2.0
+        cfg_path = os.path.join(d, "adapter_config.json")
+        if os.path.exists(cfg_path):
+            cfg = json.load(open(cfg_path))
+            r = cfg.get("r", 64) or 64
+            scaling = cfg.get("lora_alpha", 2 * r) / r
         a_keys = [k for k in sd if k.endswith("lora_A.weight")]
         for ak in a_keys:
             base = ak[:-len("lora_A.weight")]
@@ -376,7 +384,7 @@ def soup_delta_w(checkpoint_dirs, lora=True):
             if bk not in sd:
                 continue
             A, B = sd[ak].float(), sd[bk].float()
-            dw = B @ A  # DeltaW = B@A (rank-r update)
+            dw = scaling * (B @ A)  # R7: (alpha/r)*B@A
             delta_sum[base] = delta_sum.get(base, 0) + dw
             count[base] = count.get(base, 0) + 1
     return {base: delta_sum[base] / count[base] for base in delta_sum}
@@ -410,7 +418,11 @@ def apply_ple_cpu_hook(model, append=False):
         raise RuntimeError("No %s wrapper module found — layout surprise" % PLE_WRAPPER_CLS)
     detail = []
     for n, m in mods:
-        m.to("cpu")
+        # R1: skip m.to('cpu') on META tensors (non-rank0 pre-broadcast holds a
+        # meta model → 'Cannot copy out of meta tensor'). Only materialized ranks
+        # move PLE to CPU here; post-broadcast re-attach runs after materialization.
+        if not any(p.device.type == "meta" for p in m.parameters()):
+            m.to("cpu")
         add_hook_to_module(m, AlignDevicesHook(
             execution_device=torch.device("cpu"), io_same_device=True, offload=False),
             append=append)
@@ -1218,10 +1230,13 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if gsm8k_val_path and os.path.exists(gsm8k_val_path):
             self.gsm8k_val = [json.loads(l) for l in open(gsm8k_val_path) if l.strip()]
         if frozen_suite_dir and os.path.isdir(frozen_suite_dir):
-            for fn in os.listdir(frozen_suite_dir):
-                if fn.endswith(".jsonl"):
-                    self.suite[fn[:-6]] = [json.loads(l) for l in
-                                           open(os.path.join(frozen_suite_dir, fn)) if l.strip()]
+            # R6: walk subdirs too (public_ood/* nested components must load).
+            for root, _dirs, files in os.walk(frozen_suite_dir):
+                for fn in files:
+                    if fn.endswith(".jsonl"):
+                        full = os.path.join(root, fn)
+                        rel = os.path.relpath(full, frozen_suite_dir)[:-6]
+                        self.suite[rel] = [json.loads(l) for l in open(full) if l.strip()]
         rprint("FROZEN_SUITE_EVAL gsm8k_val=%d suite_components=%s"
                % (len(self.gsm8k_val), list(self.suite)))
 
@@ -1817,7 +1832,7 @@ def main():
         # NEON Bug #5: broadcast PLE ignored_params on CPU from rank0.
         if args.ple_on_cpu:
             ple_list = [ple_sd if RANK == 0 else None]
-            torch.distributed.broadcast_object_list(ple_list, src=0)
+            torch.distributed.broadcast_object_list(ple_list, src=0, device=torch.device('cpu'))  # R2: CPU not CUDA (38GiB)
             bcast_ple = ple_list[0] or {}
             for n, p in trainer.model.named_parameters():
                 if n in bcast_ple:
@@ -1827,7 +1842,7 @@ def main():
         # NEON Bug #4: materialize non-persistent buffers (RoPE inv_freq) that
         # stayed on meta on ranks 1..N-1.
         buf_list = [meta_buf_sd if RANK == 0 else None]
-        torch.distributed.broadcast_object_list(buf_list, src=0)
+        torch.distributed.broadcast_object_list(buf_list, src=0, device=torch.device('cpu'))  # R2: CPU
         bcast_bufs = buf_list[0] or {}
         dev = trainer.accelerator.device
         for mod_name, mod in trainer.model.named_modules():
@@ -1937,7 +1952,10 @@ def main():
     if param_path == "full_ft":
         # Codex A: prune checkpoints to trainable-only (~8 GB not 113 GB).
         trainer.add_callback(TrainableOnlySave(
-            trainer, lambda name: re.fullmatch(LORA_TARGETS, name.rsplit(".", 1)[0]) is not None))
+            trainer, lambda name: re.fullmatch(
+                LORA_TARGETS,
+                name.replace("._checkpoint_wrapped_module.", ".").replace(
+                    "_checkpoint_wrapped_module.", "").rsplit(".", 1)[0]) is not None))
 
     # NEW-4: default FRESH; resume only with --resume.
     resume = None

@@ -126,6 +126,11 @@ if hp.get("param_path"):
     cmd += ["--param-path", str(hp["param_path"])]
 if hp.get("val_eval_samples"):
     cmd += ["--val-eval-samples", str(hp["val_eval_samples"])]
+# R10: forward WSD knobs.
+if hp.get("wsd_steps"):
+    cmd += ["--wsd-steps", str(hp["wsd_steps"])]
+if hp.get("wsd_decay_steps"):
+    cmd += ["--wsd-decay-steps", str(hp["wsd_decay_steps"])]
 # F1: recipe knobs only as explicit overrides (trainer auto-resolves lr/ceiling/
 # cadence by param_path; entry defaults must NOT override).
 if hp.get("max_steps"):

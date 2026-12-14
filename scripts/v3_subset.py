@@ -20,7 +20,14 @@ args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 HOLD = {"satellite", "2600"}
 cve_re = re.compile(r"CVE-\d{4}-\d+")
-pre_ids = set(json.load(open(args.pre_cutoff_ids))) if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids) else set()
+# R8: supplied-but-missing pre-cutoff file HARD aborts (no silent set() skip).
+if args.pre_cutoff_ids:
+    if not os.path.exists(args.pre_cutoff_ids):
+        raise SystemExit("R8: --pre-cutoff-ids supplied but missing: %s — hard abort "
+                         "(silent skip would leak the window)" % args.pre_cutoff_ids)
+    pre_ids = set(json.load(open(args.pre_cutoff_ids)))
+else:
+    pre_ids = set()
 
 # N6: MERGE_QWEN4_DONE gate — abort if merge incomplete.
 marker = os.path.join(os.path.dirname(args.src), "MERGE_QWEN4_DONE")

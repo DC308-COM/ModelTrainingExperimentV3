@@ -64,8 +64,10 @@ def rprint(*a, **k):
 
 class GeneralGuardCallback(TrainerCallback, ExportableState):
     """Cherry-pick staged: held-out Wikipedia 512 PPL general guard, persists
-    best_general across resume, hard-stops on >2% general-domain regression."""
-    KEY = "eval_general_512_loss"
+    best_general across resume, hard-stops on >2% general-domain regression.
+    R4: dict-eval yields eval_val_general_512_loss (metric_key_prefix 'eval' +
+    dict key 'val_general_512' + '_loss'); KEY must match that prefix."""
+    KEY = "eval_val_general_512_loss"
 
     def __init__(self, trainer):
         self.trainer = trainer
@@ -78,6 +80,17 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
     def load_state_dict(self, sd):
         self.best_general = sd.get("best_general")
         self.last_general_ppl = sd.get("last_general_ppl")
+
+    # R4: ExportableState contract (state/from_state) so best_general survives resume.
+    def state(self):
+        return self.state_dict()
+
+    @classmethod
+    def from_state(cls, state):
+        inst = cls.__new__(cls)
+        inst.best_general = state.get("best_general")
+        inst.last_general_ppl = state.get("last_general_ppl")
+        return inst
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
         if self.KEY not in metrics:
@@ -160,6 +173,8 @@ def main():
     ap.add_argument("--shelf-weights", default=None)
     ap.add_argument("--replay-corpus", default=None)
     ap.add_argument("--replay-fraction", type=float, default=0.2)
+    ap.add_argument("--no-replay", dest="replay_fraction", action="store_const", const=0.0,
+                    help="R5: explicitly disable replay (else missing replay file hard-aborts)")
     ap.add_argument("--general-val-corpus", default=None)
     ap.add_argument("--gsm8k-val", default=None)
     ap.add_argument("--frozen-suite-dir", default=None)
@@ -237,7 +252,11 @@ def main():
     train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
     weights = json.loads(args.shelf_weights) if args.shelf_weights else _shared.SHELF_WEIGHTS_D1
     train_main = _shared.weighted_sample(train_pool, args.max_samples, args.seed, weights)
-    if args.replay_fraction > 0 and args.replay_corpus and os.path.exists(args.replay_corpus):
+    if args.replay_fraction > 0:
+        # R5: missing replay file HARD aborts (never silent skip); --no-replay disables.
+        if not args.replay_corpus or not os.path.exists(args.replay_corpus):
+            raise RuntimeError("R5: replay_fraction>0 but --replay-corpus missing (%r) — "
+                               "hard abort (no silent skip); pass --no-replay to disable" % args.replay_corpus)
         n_rep = int(math.ceil(args.max_samples * args.replay_fraction))
         rds = load_dataset("json", data_files=args.replay_corpus, split="train")
         train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
@@ -255,6 +274,9 @@ def main():
         general_512 = val_ds.select(range(min(512, len(val_ds))))
         rprint("GENERAL_GUARD WARNING: no --general-val-corpus; using val slice (not true general)")
     eval_dataset = {"val_all": val_ds, "val_general_512": general_512}
+    # R4: wire --gsm8k-val (GSM8K accuracy general-control eval key).
+    if args.gsm8k_val and os.path.exists(args.gsm8k_val):
+        eval_dataset["val_gsm8k"] = load_dataset("json", data_files=args.gsm8k_val, split="train")
 
     LoRAPlusWSDTrainer.loraplus_ratio = args.loraplus_ratio
     LoRAPlusWSDTrainer.wsd_steps = args.max_steps
@@ -285,6 +307,10 @@ def main():
     trainer.add_callback(GeneralGuardCallback(trainer))
     trainer.add_callback(EarlyStopOnGeneral(early_stopping_patience=args.patience,
                                             early_stopping_threshold=0.0))
+    # R4: wire --frozen-suite-dir via the shared FrozenSuiteEvalCallback (R6 fixes).
+    if args.frozen_suite_dir:
+        trainer.add_callback(_shared.FrozenSuiteEvalCallback(
+            trainer, gsm8k_val_path=args.gsm8k_val, frozen_suite_dir=args.frozen_suite_dir))
 
     if args.time_step:
         import statistics
