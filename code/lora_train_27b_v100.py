@@ -198,7 +198,12 @@ def main():
     ap.add_argument("--cooldown", action="store_true", default=True,
                     help="S1: cooldown continuation on early stop (resume best + decay to min_lr)")
     ap.add_argument("--no-cooldown", dest="cooldown", action="store_false")
-    ap.add_argument("--general-val-corpus", default=None)
+    _default_general = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "eval", "general_val.jsonl")
+    ap.add_argument("--general-val-corpus", default=_default_general,
+                    help="V1: HELD-OUT general_val.jsonl (disjoint from train); REQUIRED on real runs")
+    ap.add_argument("--allow-train-guard", action="store_true",
+                    help="V1 LOUD escape: general guard on TRAINED text (invalid)")
     ap.add_argument("--gsm8k-val", default=None)
     ap.add_argument("--frozen-suite-dir", default=None)
     args = ap.parse_args()
@@ -298,22 +303,30 @@ def main():
             train_ds = train_main
         if args.val_corpus and os.path.exists(args.val_corpus):
             val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
+    # V11: val must NOT be a subset of train (leakage). Hard-abort on overlap.
+    _val_overlap = set(val_ds["text"]) & set(train_ds["text"])
+    if _val_overlap:
+        raise RuntimeError("V11 VAL/TRAIN OVERLAP: %d val texts also in train — hard abort"
+                           % len(_val_overlap))
     _shared.assert_selection_hash(train_ds["text"], args.audited_selection_hash,
                                   allow_missing=args.time_step)
-    # General guard: held-out Wikipedia 512 (true general domain), dict eval key.
-    # U3: carve from the AUDITED general replay/val files, NOT the weighted main
-    # tail / security val slice (that is not true general domain).
+    # V1: general guard MUST be HELD-OUT general text (eval/general_val.jsonl,
+    # disjoint from the audited replay selection). Replay head is TRAINED — invalid.
+    # --general-val-corpus REQUIRED on real runs; --allow-train-guard loud escape.
     if args.general_val_corpus and os.path.exists(args.general_val_corpus):
         gds = load_dataset("json", data_files=args.general_val_corpus, split="train")
         general_512 = gds.select(range(min(512, len(gds))))
-    elif args.replay_texts and os.path.exists(args.replay_texts):
-        # audited Wikipedia general replay is the true-general source
-        gds = load_dataset("json", data_files=args.replay_texts, split="train")
+        rprint("V1 GENERAL_GUARD using HELD-OUT general_val %d chunks (disjoint from train)"
+               % len(general_512))
+    elif args.allow_train_guard:
+        src = args.replay_texts or args.general_val_corpus
+        gds = load_dataset("json", data_files=src, split="train") if src else val_ds
         general_512 = gds.select(range(min(512, len(gds))))
-        rprint("U3 GENERAL_GUARD: carved 512 from audited general replay %s" % args.replay_texts)
+        rprint("V1 WARNING --allow-train-guard: general guard on TRAINED text (INVALID)")
     else:
-        raise RuntimeError("U3 GENERAL_GUARD: need --general-val-corpus OR --replay-texts "
-                           "(audited Wikipedia general); security val slice is NOT general domain")
+        raise RuntimeError("V1 GENERAL_GUARD: --general-val-corpus REQUIRED (held-out "
+                           "eval/general_val.jsonl disjoint from train); replay head is TRAINED. "
+                           "Pass --allow-train-guard to override (loud, invalid).")
     eval_dataset = {"val_all": val_ds, "val_general_512": general_512}
     # R4: wire --gsm8k-val (GSM8K accuracy general-control eval key).
     if args.gsm8k_val and os.path.exists(args.gsm8k_val):
@@ -385,18 +398,21 @@ def main():
         best = trainer.state.best_model_checkpoint
         rprint("COOLDOWN early stop %d/%d; resume best %s, decay %d steps to min_lr"
                % (trainer.state.global_step, args.max_steps, best, num_decay))
-        trainer.args.max_steps = trainer.state.global_step + num_decay
+        # V4: cooldown_start = POST-RESUME step (best ckpt step); decay num_decay
+        # measured FROM the resume step. Soup includes ALL cooldown-phase ckpts.
+        cooldown_start = (int(best.rsplit("-", 1)[1]) if best
+                          else trainer.state.global_step)
+        trainer.args.max_steps = cooldown_start + num_decay
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
         trainer.args.warmup_ratio = 0.0
         trainer.wsd_steps = num_decay
         trainer.lr_scheduler = None
         trainer._cooldown_mode = True
-        cooldown_start = trainer.state.global_step  # T3: phase boundary
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
-        # T3: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag phase.
+        # T3/V4: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag phase.
         all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
              if d.startswith("checkpoint-")),
@@ -409,7 +425,6 @@ def main():
                 json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
             if ph == "cooldown":
                 cooldown_ckpts.append(ck)
-        cooldown_ckpts = cooldown_ckpts[-3:]
 
     trainer.save_model(args.output_dir)
     tok.save_pretrained(args.output_dir)

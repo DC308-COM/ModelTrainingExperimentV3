@@ -177,6 +177,12 @@ if hp.get("merge_done_marker"):
 if hp.get("pre_cutoff_ids"):
     cmd += ["--pre-cutoff-ids",
             os.path.join("/opt/ml/input/data/training", str(hp["pre_cutoff_ids"]))]
+# V10: forward --no-pre-cutoff (explicit opt-out); merge-marker default resolves to
+# repo eval/MERGE_QWEN4_DONE which SHIPS WITH CODE (committed sentinel).
+if str(hp.get("no_pre_cutoff", "false")).lower() == "true":
+    cmd.append("--no-pre-cutoff")
+if str(hp.get("allow_train_guard", "false")).lower() == "true":
+    cmd.append("--allow-train-guard")
 if hp.get("audited_selection_hash"):
     cmd += ["--audited-selection-hash", str(hp["audited_selection_hash"])]
 if hp.get("target_tokens_per_step"):

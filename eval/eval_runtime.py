@@ -128,18 +128,21 @@ def batch_generate(model, tok, prompts, kind, device=None):
     return tok.batch_decode(new, skip_special_tokens=True)
 
 
-def score_exact_components(model, tok, suite, device=None):
+def score_exact_components(model, tok, suite, device=None, component_kinds=None):
     """Score the cheap exact-match components. suite = {name: [items]}. Returns
-    {name: {accuracy/recall, n}}. time_holdout uses field recall; others exact match."""
+    {name: {accuracy/recall, n}}. time_holdout uses field recall; others exact match.
+    V2: kind from MANIFEST component kind (component_kinds={id:kind}); scores keys ==
+    manifest component ids. Falls back to name prefix only if kind not provided."""
     results = {}
     for name, items in suite.items():
-        if name.startswith("novel"):
+        kind = (component_kinds or {}).get(name)
+        if kind is None:
+            kind = ("time_holdout" if name.startswith("time_holdout") else
+                    "gsm8k" if name.startswith("gsm8k") else
+                    "math" if name.startswith("math") else
+                    "novel" if name.startswith("novel") else "mcq")
+        if kind == "novel":
             continue  # judged separately at final/best
-        # T5: prefix match startswith('time_holdout') covers post AND pre (an
-        # exact-name whitelist would drop time_holdout_pre).
-        kind = ("time_holdout" if name.startswith("time_holdout") else
-                "gsm8k" if name.startswith("gsm8k") else
-                "math" if name.startswith("math") else "mcq")
         prompts = [it.get("text") or it.get("question") or "" for it in items]
         gens = batch_generate(model, tok, prompts, kind, device)
         scores = []

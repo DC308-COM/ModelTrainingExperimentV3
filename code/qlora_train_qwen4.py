@@ -148,6 +148,8 @@ RAM_PREFLIGHT_GIB = 113.0  # NEW-3: rank0 bf16 whole-model load (~113GiB) + fp32
                            # trainable upcast + margin (was 76.3 PLE-concat only).
 PLE_RECEIVE_GIB = 40.0     # T6: non-rank0 HOST budget to receive the PLE CPU
                            # broadcast (~38 GiB table) + buffers + margin.
+SENDER_PICKLE_GIB = 40.0   # V8: rank0 SENDER-side pickle buffer for the PLE CPU
+                           # broadcast_object_list (pickles the ~38 GiB table).
 
 # Decision A: invariant is TOKENS per optimizer step (v2-equivalent), not
 # sequence counts. seq/batch/accum resolved to hit this across rank counts.
@@ -232,14 +234,19 @@ def ram_preflight():
                 "needed to receive the PLE CPU broadcast (T6/U5 fail-closed)."
                 % (RANK, avail if avail is not None else "UNKNOWN", need))
         return
-    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%s GiB need=%.1f GiB"
-           % (avail if avail is not None else "UNKNOWN", RAM_PREFLIGHT_GIB))
-    if avail is None or avail < RAM_PREFLIGHT_GIB:
+    # V8: rank0 SENDER also pickles the PLE table for the CPU broadcast (+~38 GiB
+    # transient sender-side pickle buffer) when multi-rank.
+    need0 = RAM_PREFLIGHT_GIB + (SENDER_PICKLE_GIB if WORLD > 1 else 0.0)
+    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%s GiB need=%.1f GiB "
+           "(load %.1f + sender-pickle %.1f)"
+           % (avail if avail is not None else "UNKNOWN", need0, RAM_PREFLIGHT_GIB,
+              SENDER_PICKLE_GIB if WORLD > 1 else 0.0))
+    if avail is None or avail < need0:
         raise RuntimeError(
             "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB < %.1f GiB needed "
-            "for the rank0 bf16 whole-model load + fp32 trainable upcast (U5 fail-closed). "
+            "for rank0 bf16 load + fp32 upcast + V8 sender-pickle buffer (U5 fail-closed). "
             "Free host RAM (pluto: stop strata + win11 VM) or load PLE straight to CPU."
-            % (avail if avail is not None else "UNKNOWN", RAM_PREFLIGHT_GIB))
+            % (avail if avail is not None else "UNKNOWN", need0))
 
 
 def report_targets(model, lora_r):
@@ -345,6 +352,16 @@ def apply_full_ft_mask(model):
     rprint("FULL_FT_MASK recurrent-state params frozen OK (A_log/dt_bias/conv1d); "
            "trainable=%d (expected ~%d)" % (total, FULL_FT_TRAINABLE_EXPECTED))
     return per_module, total
+
+
+def strip_wrapper_prefixes(name):
+    """V5: strip BOTH _checkpoint_wrapped_module. and _fsdp_wrapped_module. wrapper
+    prefixes (FSDP2 + activation-checkpoint wrappers nest in FQNs). Used by the
+    prune filter AND soup so partial-match cannot miss/delete real trainable keys."""
+    for pref in ("._checkpoint_wrapped_module.", "_checkpoint_wrapped_module.",
+                 "._fsdp_wrapped_module.", "_fsdp_wrapped_module."):
+        name = name.replace(pref, "." if pref.startswith(".") else "")
+    return name
 
 
 def trainable_state_dict(model):
@@ -1257,10 +1274,22 @@ class Fp32MasterOptimizer:
         return loss
 
     def state_dict(self):
-        return self.opt.state_dict()
+        # V3: include the fp32 MASTERS so resume restores them (not just opt state).
+        return {"opt": self.opt.state_dict(),
+                "masters": [m.detach().cpu().clone() for m in self.masters]}
 
     def load_state_dict(self, sd):
-        self.opt.load_state_dict(sd)
+        # V3: restore opt state AND fp32 masters; re-sync masters->shards.
+        import torch
+        if isinstance(sd, dict) and "masters" in sd:
+            self.opt.load_state_dict(sd["opt"])
+            with torch.no_grad():
+                for m, saved in zip(self.masters, sd["masters"]):
+                    m.copy_(saved.to(m.device))
+                for (_, p), m in zip(self.trainable, self.masters):
+                    p.data.copy_(m.to(p.dtype))
+        else:
+            self.opt.load_state_dict(sd)  # legacy opt-only state dict
 
     def master_dtype(self):
         return str(self.masters[0].dtype) if self.masters else "none"
@@ -1334,14 +1363,22 @@ class FrozenSuiteEvalCallback(TrainerCallback):
     hard-stops (general guard, with Wikipedia PPL in CadenceCallback).
     TODO(live-verify): generation harness (model.generate on each item) + judge
     endpoint wiring; scores recorded to manifest. Args wired here."""
-    def __init__(self, trainer, gsm8k_val_path=None, frozen_suite_dir=None):
+    def __init__(self, trainer, gsm8k_val_path=None, frozen_suite_dir=None, train_index=None):
         self.trainer = trainer
         self.frozen_suite_dir = frozen_suite_dir
+        # V7: prebuilt decontam index from RAW selected texts (built in main() BEFORE
+        # TRL preprocessing, rank0+broadcast); avoids rebuilding from processed data.
+        self.train_index = train_index
         self.gsm8k_val = []
         self.suite = {}
         self.best_gsm8k_acc = None
         if gsm8k_val_path and os.path.exists(gsm8k_val_path):
             self.gsm8k_val = [json.loads(l) for l in open(gsm8k_val_path) if l.strip()]
+            # V7: normalize gsm8k val to a 'text' column (question->text) so it is
+            # usable for generation; items without text are excluded from loss-eval.
+            for it in self.gsm8k_val:
+                if "text" not in it and "question" in it:
+                    it["text"] = it["question"]
         if frozen_suite_dir and os.path.isdir(frozen_suite_dir):
             # R6: walk subdirs too (public_ood/* nested components must load).
             for root, _dirs, files in os.walk(frozen_suite_dir):
@@ -1385,10 +1422,13 @@ class FrozenSuiteEvalCallback(TrainerCallback):
             cutoff = m.get("knowledge_cutoff") or m.get("cutoff") or m.get("corpus_cutoff")
         else:
             cutoff = None
-        # build train ngram index once from the selected training texts
+        # V7: use the prebuilt index from RAW selected texts (main(), before TRL
+        # preprocessing). Fall back to building from train_dataset only if absent.
         sc = self._runtime_scoring()
-        texts = self.trainer.train_dataset["text"]
-        idx = sc.build_train_ngram_index(texts, sc.DECONTAM_NGRAM) if hasattr(sc, "build_train_ngram_index") else None
+        idx = self.train_index
+        if idx is None and hasattr(sc, "build_train_ngram_index"):
+            texts = self.trainer.train_dataset["text"]
+            idx = sc.build_train_ngram_index(texts, sc.DECONTAM_NGRAM)
         if idx is not None:
             for name in list(self.suite):
                 kept, quar, drop, stats = sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)
@@ -1404,9 +1444,12 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if cutoff:
             for name in list(self.suite):
                 if name.startswith("time_holdout"):
-                    is_post = name.endswith("post")
                     gated = []
                     for it in self.suite[name]:
+                        # V6: post/pre from the item's ACTUAL jsonl 'suite' value
+                        # (time_holdout_post / time_holdout_pre), not just the name.
+                        suite_tag = it.get("suite", name)
+                        is_post = suite_tag.endswith("post")
                         pub = it.get("published") or it.get("pub_date") or ""
                         post_cutoff = bool(pub) and pub > cutoff
                         if is_post and not post_cutoff:
@@ -1414,7 +1457,12 @@ class FrozenSuiteEvalCallback(TrainerCallback):
                         it["_cutoff_gate"] = "post" if post_cutoff else "pre"
                         gated.append(it)
                     self.suite[name] = gated
-                    rprint("U4 cutoff gate %s (cutoff %s): %d items" % (name, cutoff, len(gated)))
+                    rprint("U4/V6 cutoff gate %s (cutoff %s): %d items" % (name, cutoff, len(gated)))
+        # V2: component kinds from manifest (scores keys == manifest component ids).
+        self.component_kinds = {}
+        if man and os.path.exists(man):
+            self.component_kinds = {n: c.get("kind") for n, c in
+                                    json.load(open(man)).get("components", {}).items()}
         self._decontamed = True
 
     def _runtime_scoring(self):
@@ -1433,16 +1481,22 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         self._decontam_suite(rt)  # (n): score decontaminated sha-verified items
         tok = self.trainer.processing_class
         suite = dict(self.suite)
+        kinds = dict(getattr(self, "component_kinds", {}))
         if self.gsm8k_val:
             suite["gsm8k_val"] = self.gsm8k_val
+            kinds["gsm8k_val"] = "gsm8k"  # V2: gsm8k cap 512 + numeric parser
         try:
-            scores = rt.score_exact_components(self.trainer.model, tok, suite)
+            # V2: route kind from manifest component kinds; scores keys == ids.
+            scores = rt.score_exact_components(self.trainer.model, tok, suite,
+                                               component_kinds=kinds)
         except Exception as e:
             rprint("FROZEN_SUITE_EVAL save error (non-fatal): %r" % e)
             return
         self.trainer.log({f"suite_{k}": v["value"] for k, v in scores.items()
                           if v["value"] is not None} | {"step": state.global_step})
-        acc = scores.get("gsm8k_val", scores.get("gsm8k_test", {})).get("value")
+        # V2: regression guard reads the gsm8k component key (val or manifest id).
+        acc = scores.get("gsm8k_val", scores.get("public_ood/gsm8k_test",
+                          scores.get("gsm8k_test", {}))).get("value")
         if acc is not None:
             if self.best_gsm8k_acc is None or acc > self.best_gsm8k_acc:
                 self.best_gsm8k_acc = acc
@@ -1506,9 +1560,14 @@ def main():
     ap.add_argument("--val-eval-samples", type=int, default=512,
                     help="Frequent eval (every 100 steps) on this val subset; full "
                          "2000 at save points (roundtable cadence).")
-    ap.add_argument("--general-val-corpus", default=None,
-                    help="F2: held-out WIKIPEDIA 512-chunk JSONL (true general domain) "
-                         "for the general-guard PPL. Replaces security-val as 'general'.")
+    _default_general = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "eval", "general_val.jsonl")
+    ap.add_argument("--general-val-corpus", default=_default_general,
+                    help="V1: HELD-OUT general_val.jsonl (512 Wikipedia chunks DISJOINT from "
+                         "the audited replay selection). Defaults to repo eval/general_val.jsonl. "
+                         "REQUIRED on real runs (replay head is TRAINED).")
+    ap.add_argument("--allow-train-guard", action="store_true",
+                    help="V1 LOUD escape: allow general guard on TRAINED text (invalid guard)")
     ap.add_argument("--val-corpus", default=None,
                     help="F2/F3: explicit val corpus JSONL (subset handoff fix).")
     ap.add_argument("--gsm8k-val", default=None,
@@ -1886,6 +1945,11 @@ def main():
             train_ds = train_main
     rprint("corpus main=%d replay=%d val=%d seed=%d (val=EARLY-STOP SIGNAL ONLY, D10)"
            % (len(train_main), n_replay, len(val_ds), args.seed))
+    # V11: val must NOT be a subset of train (leakage). Hard-abort on any overlap.
+    _val_overlap = set(val_ds["text"]) & set(train_ds["text"])
+    if _val_overlap:
+        raise RuntimeError("V11 VAL/TRAIN OVERLAP: %d val texts also in train — "
+                           "val-subset-of-train fallback is leakage; hard abort" % len(_val_overlap))
     # HARD GATE: bind the frozen audit to the exact train+replay selection.
     assert_selection_hash(train_ds["text"], args.audited_selection_hash,
                           allow_missing=(args.setup_only or args.time_step))
@@ -1897,6 +1961,7 @@ def main():
     # the real run (heavy on 4 ranks). Correct as wired; optimize before launch.
     frozen_items, frozen_sha = load_frozen_eval(args.frozen_eval, args.frozen_eval_sha256)
     decontam_stats, quarantine_items = None, []
+    train_index = None  # V7: prebuilt decontam index (raw texts, before TRL preprocess)
     if frozen_items:
         rprint("DECONTAM building %d-gram index over %d SELECTED training texts..."
                % (args.decontam_ngram, len(train_ds)))
@@ -1912,20 +1977,25 @@ def main():
     eval_dataset = build_val_by_domain(val_ds)
     # F2: general guard = held-out WIKIPEDIA 512 (true general domain), NOT security
     # val. NEW-1: general_512 as a dict KEY so EarlyStopping ticks once.
-    # U3: carve general val from AUDITED general replay/val files, NOT weighted
-    # main tail / security val slice (not true general domain).
+    # V1: general guard MUST be HELD-OUT general text (eval/general_val.jsonl,
+    # disjoint from the audited replay selection). The replay file head is TRAINED
+    # — using it as the guard is invalid. --general-val-corpus REQUIRED on real runs;
+    # --allow-train-guard is a LOUD escape (records the guard is on trained text).
     if args.general_val_corpus and os.path.exists(args.general_val_corpus):
         gds = load_dataset("json", data_files=args.general_val_corpus, split="train")
         general_512 = gds.select(range(min(args.val_eval_samples, len(gds))))
-        rprint("GENERAL_GUARD using held-out Wikipedia %d chunks (true general)" % len(general_512))
-    elif args.replay_texts and os.path.exists(args.replay_texts):
-        gds = load_dataset("json", data_files=args.replay_texts, split="train")
+        rprint("V1 GENERAL_GUARD using HELD-OUT general_val %d chunks (disjoint from train)"
+               % len(general_512))
+    elif args.allow_train_guard:
+        gds = load_dataset("json", data_files=args.replay_texts or args.general_val_corpus,
+                           split="train") if (args.replay_texts or args.general_val_corpus) else val_ds
         general_512 = gds.select(range(min(args.val_eval_samples, len(gds))))
-        rprint("U3 GENERAL_GUARD: carved %d from audited general replay %s"
-               % (len(general_512), args.replay_texts))
+        rprint("V1 WARNING --allow-train-guard: general guard is on TRAINED text "
+               "(INVALID as a generalization guard; escape explicitly requested)")
     else:
-        raise RuntimeError("U3 GENERAL_GUARD: need --general-val-corpus OR --replay-texts "
-                           "(audited Wikipedia general); security val slice is NOT general domain")
+        raise RuntimeError("V1 GENERAL_GUARD: --general-val-corpus REQUIRED (held-out "
+                           "eval/general_val.jsonl, disjoint from train). Replay head is "
+                           "TRAINED — pass --allow-train-guard to override (loud, invalid).")
     if isinstance(eval_dataset, dict):
         eval_dataset["val_general_512"] = general_512
     else:
@@ -2035,10 +2105,15 @@ def main():
         from accelerate.utils.fsdp_utils import fsdp2_load_full_state_dict
         fsdp2_load_full_state_dict(trainer.accelerator, trainer.model, original_sd, cpu_offload=False)
         del original_sd  # NEW-3: free rank0 full SD residual after broadcast
+        # V8: PLE/buffer CPU object broadcasts go over a GLOO CPU subgroup (NCCL
+        # does not handle host-object broadcast reliably). All ranks must create it.
+        # TODO(live-verify): gloo subgroup init at the gate on the 4-rank AWS path.
+        gloo_cpu_group = torch.distributed.new_group(backend="gloo")
         # NEON Bug #5: broadcast PLE ignored_params on CPU from rank0.
         if args.ple_on_cpu:
             ple_list = [ple_sd if RANK == 0 else None]
-            torch.distributed.broadcast_object_list(ple_list, src=0, device=torch.device('cpu'))  # R2: CPU not CUDA (38GiB)
+            torch.distributed.broadcast_object_list(
+                ple_list, src=0, device=torch.device('cpu'), group=gloo_cpu_group)  # V8 gloo CPU
             bcast_ple = ple_list[0] or {}
             for n, p in trainer.model.named_parameters():
                 if n in bcast_ple:
@@ -2048,7 +2123,8 @@ def main():
         # NEON Bug #4: materialize non-persistent buffers (RoPE inv_freq) that
         # stayed on meta on ranks 1..N-1.
         buf_list = [meta_buf_sd if RANK == 0 else None]
-        torch.distributed.broadcast_object_list(buf_list, src=0, device=torch.device('cpu'))  # R2: CPU
+        torch.distributed.broadcast_object_list(
+            buf_list, src=0, device=torch.device('cpu'), group=gloo_cpu_group)  # V8 gloo CPU
         bcast_bufs = buf_list[0] or {}
         dev = trainer.accelerator.device
         for mod_name, mod in trainer.model.named_modules():
@@ -2093,6 +2169,13 @@ def main():
     # GATES — setup-only / time-step. No training, no optimizer commitment.
     # -------------------------------------------------------------------------
     if args.setup_only or args.time_step:
+        # V9: INSTANTIATE optimizer at the gate so T7/fp32-master claims are
+        # gate-checked here (not first contact at paid step 1).
+        trainer.create_optimizer()
+        if getattr(trainer, "_full_ft", False):
+            rprint("V9 GATE optimizer instantiated: %s master_dtype=%s"
+                   % (type(trainer.optimizer).__name__,
+                      getattr(trainer.optimizer, "master_dtype", lambda: "n/a")()))
         dl = trainer.get_train_dataloader()
         batch = next(iter(dl))
         rprint("GATE batch keys=%s position_ids_present=%s (packing boundary "
@@ -2165,14 +2248,17 @@ def main():
     ))
     # F3/NEW-D: frozen-suite eval (cheap exact-match at saves, judged novel at final).
     if args.gsm8k_val or args.frozen_suite_dir:
-        trainer.add_callback(FrozenSuiteEvalCallback(trainer, args.gsm8k_val, args.frozen_suite_dir))
+        trainer.add_callback(FrozenSuiteEvalCallback(
+            trainer, args.gsm8k_val, args.frozen_suite_dir, train_index=train_index))
     if param_path == "full_ft":
         # Codex A: prune checkpoints to trainable-only (~8 GB not 113 GB).
+        # V5: strip BOTH _checkpoint_wrapped_module. AND _fsdp_wrapped_module.
+        # prefixes (FSDP2 + AC wrappers nest); partial-match must not miss real
+        # trainable tensors (F5 non-empty assert guards against delete-on-miss).
         trainer.add_callback(TrainableOnlySave(
             trainer, lambda name: re.fullmatch(
                 LORA_TARGETS,
-                name.replace("._checkpoint_wrapped_module.", ".").replace(
-                    "_checkpoint_wrapped_module.", "").rsplit(".", 1)[0]) is not None))
+                strip_wrapper_prefixes(name).rsplit(".", 1)[0]) is not None))
 
     # NEW-4: default FRESH; resume only with --resume.
     resume = None
@@ -2207,7 +2293,11 @@ def main():
         # (WSD clamps past decay — no cosine re-inflation). Reset scheduler so it
         # is rebuilt for the cooldown horizon. TODO(live-verify): gradual vs clamped
         # decay endpoint at the gate; unit test asserts endpoint == min_lr.
-        trainer.args.max_steps = trainer.state.global_step + num_decay
+        # V4: cooldown_start = POST-RESUME step (best ckpt step), NOT the early-stop
+        # step; decay length num_decay (fixed 0.12*max) measured FROM the resume step.
+        cooldown_start = (int(best.rsplit("-", 1)[1]) if best
+                          else trainer.state.global_step)
+        trainer.args.max_steps = cooldown_start + num_decay
         trainer.args.lr_scheduler_type = "warmup_stable_decay"
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
@@ -2215,12 +2305,11 @@ def main():
         trainer.wsd_steps = num_decay    # horizon = cooldown_steps (instance override)
         trainer.lr_scheduler = None      # force rebuild for cooldown horizon
         trainer._cooldown_mode = True    # S3: rebuild scheduler after resume-from-best
-        cooldown_start = trainer.state.global_step  # T3: phase boundary step
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
-        # T3: soup ONLY cooldown-phase checkpoints (step > cooldown_start); tag each
-        # with a phase marker. Stable-tail ckpts (step <= cooldown_start) excluded.
+        # T3/V4: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag each.
+        # V4: include EARLY cooldown ckpts too (all cooldown-phase, not just last-3).
         all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
              if d.startswith("checkpoint-")),
@@ -2233,9 +2322,8 @@ def main():
                 json.dump({"phase": ph, "step": step, "cooldown_start": cooldown_start}, f)
             if ph == "cooldown":
                 cooldown_ckpts.append(ck)
-        cooldown_ckpts = cooldown_ckpts[-3:]  # top-3 cooldown ckpts for soup
-        rprint("COOLDOWN done (start step %d); cooldown-phase ckpts for soup: %s"
-               % (cooldown_start, cooldown_ckpts))
+        rprint("COOLDOWN done (resume step %d, decay %d); ALL %d cooldown-phase ckpts for soup: %s"
+               % (cooldown_start, num_decay, len(cooldown_ckpts), cooldown_ckpts))
 
     best_ckpt = trainer.state.best_model_checkpoint
     if best_ckpt:
