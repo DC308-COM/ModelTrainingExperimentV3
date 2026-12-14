@@ -143,7 +143,9 @@ EXPERT_PARAM_TARGETS = (
 
 # Codex: wrap ONLY this class (text decoder layers), never vision blocks.
 EXPECTED_WRAP_CLS = "Qwen4MoeTextDecoderLayer"
-RAM_PREFLIGHT_GIB = 76.3  # PLE concat hazard (transformers#51981)
+RAM_PREFLIGHT_GIB = 113.0  # NEW-3: rank0 bf16 whole-model load (~113GiB) + fp32
+                           # trainable upcast + margin (was 76.3 PLE-concat only).
+                           # non-rank0 skip (meta-init, no weight load).
 
 # Decision A: invariant is TOKENS per optimizer step (v2-equivalent), not
 # sequence counts. seq/batch/accum resolved to hit this across rank counts.
@@ -210,7 +212,12 @@ def host_ram_gib():
 
 
 def ram_preflight():
-    """Codex: abort BEFORE load if host RAM can't survive the PLE concat peak."""
+    """Codex: abort BEFORE load if host RAM can't survive the PLE concat peak.
+    NEON (b): only rank0 loads weights when use_fsdp+multi (others meta-init), so
+    the full-load RAM requirement applies to rank0 only."""
+    if WORLD > 1 and RANK != 0:
+        rprint("RAM_PREFLIGHT rank%d skipped (meta-init, no weight load)" % RANK)
+        return
     _, avail = host_ram_gib()
     if avail is not None and avail < RAM_PREFLIGHT_GIB:
         raise RuntimeError(
@@ -285,6 +292,10 @@ def apply_full_ft_mask(model):
         cnt = 0
         for p in mods[n].parameters(recurse=False):
             p.requires_grad_(True)
+            # NEON (a): upcast ONLY trainable modules to fp32 master (frozen base
+            # stays bf16). Avoids the ~224 GiB/rank whole-model fp32 load.
+            if p.dtype != torch.float32:
+                p.data = p.data.float()
             cnt += p.numel()
         per_module[n] = cnt
         total += cnt
@@ -465,16 +476,20 @@ def selection_hash(texts):
     return h.hexdigest()
 
 
-def assert_selection_hash(train_texts, audited_hash):
+def assert_selection_hash(train_texts, audited_hash, allow_missing=False):
     """HARD GATE (coordinator): the frozen audit must bind to the EXACT training
-    selection. Abort if the loaded train+replay hash != the audited hash. No
-    launch until audit_v2 matches the real (weighted-sampler + Wikipedia-replay)
-    selection."""
+    selection. Abort if the loaded train+replay hash != the audited hash. NEON (f):
+    also HARD ABORT when the hash is OMITTED, except --setup-only/--time-step
+    (allow_missing). No launch until audit_v2 matches the real selection."""
     actual = selection_hash(train_texts)
     if not audited_hash:
-        rprint("SELECTION_GATE WARNING: no --audited-selection-hash; audit not bound "
-               "to selection (actual=%s). Set it before launch." % actual)
-        return actual
+        if allow_missing:
+            rprint("SELECTION_GATE skipped (setup-only/time-step); actual=%s" % actual)
+            return actual
+        raise RuntimeError(
+            "SELECTION GATE ABORT: --audited-selection-hash REQUIRED (audit must bind "
+            "to the exact training selection). Actual=%s. Pass the audit_v2 hash, or "
+            "--setup-only/--time-step to skip." % actual)
     if actual != audited_hash:
         raise RuntimeError(
             "SELECTION GATE ABORT: loaded selection hash %s != audited %s. The frozen "
@@ -485,50 +500,59 @@ def assert_selection_hash(train_texts, audited_hash):
     return actual
 
 
-def fsdp2_wrap(model, ignored_params):
-    """Codex recipe: manual FSDP2 fully_shard — accelerate plugin cannot do
-    ignored_params. Wrap ONLY text decoder layers (never vision blocks),
-    bf16 params + fp32 reduce, activation checkpointing on the wrapped units.
-
-    TODO(codex): his full snippet finalizes (a) ignored_params exact names
-    (shard headers show ngram_embedding.shard_0..127.weight — his text says
-    {ngram_embedding.weight}), (b) checkpoint_wrapper vs plugin AC flag,
-    (c) Trainer/accelerate handoff so prepare() does NOT re-wrap the model.
-    """
-    from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
+def apply_ac_wrappers(model):
+    """NEON Reviewer Bug #1: apply checkpoint_wrapper on ALL ranks BEFORE capturing
+    original_sd on rank0 so state_dict FQNs (_checkpoint_wrapped_module.) match
+    1-to-1 during fsdp2_load_full_state_dict(). AC separated from fully_shard."""
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         checkpoint_wrapper, CheckpointImpl)
-    mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     mods = dict(model.named_modules())
-    # NEW-B: suffix match so PeftModel-prefixed names (base_model.model.model.
-    # language_model.layers.N) are discovered for multi-rank LoRA (else RuntimeError).
-    layers = [(n, m) for n, m in mods.items()
-              if re.search(r"(?:^|\.)model\.language_model\.layers\.\d+$", n)]
+    layer_re = re.compile(r"^(?:base_model\.model\.)?model\.language_model\.layers\.\d+$")
+    layers = [(n, m) for n, m in mods.items() if layer_re.fullmatch(n)]
     if not layers:
-        raise RuntimeError("No language_model.layers.N modules found for FSDP wrap")
-    cls_names = {type(m).__name__ for _, m in layers}
-    rprint("FSDP2 wrap classes=%s (codex expects %s; vision blocks NOT wrapped)"
-           % (sorted(cls_names), EXPECTED_WRAP_CLS))
-    n_ignored = 0
+        raise RuntimeError("No language_model.layers.N modules found for AC/FSDP wrap")
     for n, layer in layers:
-        # FSDP2 fully_shard(ignored_params=...) takes nn.Parameter OBJECTS.
-        # Collect THIS layer's ngram_embedding params directly from the live
-        # module (robust to the name-vs-object API question; TODO(codex) confirm).
-        ign_objs = {p for pn, p in layer.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
-        n_ignored += len(ign_objs)
-        # TODO(codex): confirm AC mechanism — args gradient_checkpointing=False,
-        # FSDP-side AC=true per recipe; checkpoint_wrapper is the manual equivalent.
         wrapped = checkpoint_wrapper(layer, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
         mods_parent = model
         *path, last = n.split(".")
         for part in path:
             mods_parent = getattr(mods_parent, part)
         setattr(mods_parent, last, wrapped)
-        fully_shard(wrapped, mp_policy=mp, ignored_params=ign_objs or None)
-    fully_shard(model, mp_policy=mp)
-    rprint("FSDP2 wrapped %d decoder layers + root (bf16 param / fp32 reduce); "
+    rprint("AC_WRAP applied to %d decoder layers (all ranks, before SD capture)" % len(layers))
+    return model
+
+
+def fsdp2_wrap(model, ignored_params, expected_cls=None, param_dtype=torch.bfloat16):
+    """NEON NEW-5: manual FSDP2 fully_shard on already-AC-wrapped text decoder
+    layers + root with PLE ignored_params. param_dtype=compute_dtype (fp16 multi
+    support). expected_cls (--fsdp-layer-cls, NEW-D): validate wrap class.
+    AC is applied separately by apply_ac_wrappers BEFORE SD capture (Bug #1)."""
+    from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
+    mp = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32)
+    mods = dict(model.named_modules())
+    layer_re = re.compile(r"^(?:base_model\.model\.)?model\.language_model\.layers\.\d+$")
+    layers = [(n, m) for n, m in mods.items() if layer_re.fullmatch(n)]
+    if not layers:
+        raise RuntimeError("No language_model.layers.N modules found for FSDP wrap")
+    cls_names = {type(m).__name__ for _, m in layers}
+    _expect = expected_cls or EXPECTED_WRAP_CLS
+    rprint("FSDP2 wrap classes=%s (expect %s; vision blocks NOT wrapped)"
+           % (sorted(cls_names), _expect))
+    if expected_cls and cls_names != {expected_cls}:
+        raise RuntimeError("NEW-D: --fsdp-layer-cls=%s but discovered wrap classes=%s "
+                           "— mismatch; aborting" % (expected_cls, sorted(cls_names)))
+    all_ign = set()
+    for n, layer in layers:
+        ign_objs = {p for pn, p in layer.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
+        all_ign.update(ign_objs)
+        fully_shard(layer, mp_policy=mp, ignored_params=ign_objs or None)
+    # Reviewer Bug #5: also pass PLE ignored_params to root fully_shard.
+    root_ign = {p for pn, p in model.named_parameters() if pn.endswith(PLE_PARAM_SUFFIX)}
+    all_ign.update(root_ign)
+    fully_shard(model, mp_policy=mp, ignored_params=all_ign or None)
+    rprint("FSDP2 wrapped %d decoder layers + root (%s param / fp32 reduce); "
            "ignored_params objects=%d (PLE ngram, left unsharded on CPU)"
-           % (len(layers), n_ignored))
+           % (len(layers), param_dtype, len(all_ign)))
     return model
 
 
@@ -894,9 +918,11 @@ def fused_head_gate(trainer, batch=None, single_card=False):
     if batch is not None:
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
-        # B4: production path trainer.model(...), fused_lm_head=True + labels,
-        # drop use_cache (SFTTrainer does).
-        inputs = {k: v for k, v in batch.items() if k != "use_cache"}
+        # B4 + NEON: _prepare_inputs moves the CPU dataloader batch to CUDA before
+        # the dry forward; production path trainer.model(...), fused_lm_head=True
+        # + labels, drop use_cache (SFTTrainer does).
+        prep = trainer._prepare_inputs(batch)
+        inputs = {k: v for k, v in prep.items() if k != "use_cache"}
         inputs["fused_lm_head"] = True
         with torch.no_grad():
             out = trainer.model(**inputs)
@@ -980,6 +1006,11 @@ class TrainableOnlySave(TrainerCallback):
         if not acc.is_main_process:
             return
         keep = {k: v.contiguous() for k, v in sd.items() if self.is_trainable_name(k)}
+        # F5: ASSERT non-empty BEFORE writing/deleting — a name-filter miss would
+        # otherwise write 0 tensors then delete the real checkpoint (data loss).
+        if not keep:
+            raise RuntimeError("F5: trainable-only prune matched 0 tensors (is_trainable_name "
+                               "filter miss) — refusing to delete full artifacts at %s" % ckpt)
         save_file(keep, os.path.join(ckpt, "trainable_only.safetensors"), metadata={"format": "pt"})
         torch.save(keep, os.path.join(ckpt, "pytorch_model_fsdp.bin"))
         # F5/F6: delete the FULL FSDP model artifacts after the pruned save; KEEP
@@ -1025,20 +1056,28 @@ class RouterLoadHook:
                     bc = torch.bincount(idx.reshape(-1), minlength=self.num_experts)
                     self.counts[name] = self.counts.get(name, 0) + bc.cpu()
             return hook
+        # NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH
+        # Experts and TopKRouter double-counts the same routing decision.
         for n, m in model.named_modules():
-            if type(m).__name__ in ("Qwen4MoeTextExperts", "Qwen4MoeTextTopKRouter"):
+            if type(m).__name__ == "Qwen4MoeTextExperts":
                 self._handles.append(m.register_forward_hook(mk(n)))
-        rprint("ROUTER_HOOK attached to %d expert/router modules" % len(self._handles))
+        self._window_tokens = 0
+        rprint("ROUTER_HOOK attached to %d Experts modules (once; router NOT hooked)" % len(self._handles))
 
     def load_cv(self):
         import torch
         cvs = []
+        total = 0
         for name, c in self.counts.items():
             c = c.float()
+            total += int(c.sum())
             if c.sum() > 0:
                 cvs.append((c.std() / (c.mean() + 1e-9)).item())
-        self.counts = {}  # F14: reset per eval (CV reflects this eval window only)
-        return round(sum(cvs) / len(cvs), 4) if cvs else None
+        self.counts = {}  # F14: reset per eval — CV labels THIS eval window only
+        cv = round(sum(cvs) / len(cvs), 4) if cvs else None
+        rprint("ROUTER_LOAD_CV=%s window_routed_tokens=%d layers=%d (per-eval window)"
+               % (cv, total, len(cvs)))
+        return cv
 
 
 class EarlyStopOnceCallback(EarlyStoppingCallback):
@@ -1104,12 +1143,11 @@ class CadenceCallback(TrainerCallback, ExportableState):
         for k, v in list(metrics.items()):
             if k.startswith("eval_val_") and k.endswith("_loss"):
                 metrics[k.replace("_loss", "_ppl")] = math.exp(v)
-        # NEW-2: Trainer.log at trainer.py:2941 runs BEFORE on_evaluate and appends
-        # a COPY; mutating metrics here does not reach log_history. Explicitly log
-        # the merged metrics ONCE per step (dedupe across the N per-domain calls).
-        if self._logged_step != state.global_step:
-            self._logged_step = state.global_step
-            self.trainer.log(dict(metrics))
+        # NEW-2 + NEON (e): Trainer.log runs BEFORE on_evaluate (copy semantics),
+        # so injected metrics need explicit logging. Log EVERY domain sub-eval
+        # (not first-only) so each domain's PPL reaches log_history. General key
+        # carries the eval_ prefix (eval_general_512_ppl) for metric_for_best_model.
+        self.trainer.log(dict(metrics))
         # general_512 domain call ONLY → inject best-model metric + regression stop
         if self.GENERAL_KEY in metrics:
             ppl = math.exp(metrics[self.GENERAL_KEY])
@@ -1173,6 +1211,7 @@ class FrozenSuiteEvalCallback(TrainerCallback):
     endpoint wiring; scores recorded to manifest. Args wired here."""
     def __init__(self, trainer, gsm8k_val_path=None, frozen_suite_dir=None):
         self.trainer = trainer
+        self.frozen_suite_dir = frozen_suite_dir
         self.gsm8k_val = []
         self.suite = {}
         self.best_gsm8k_acc = None
@@ -1193,12 +1232,49 @@ class FrozenSuiteEvalCallback(TrainerCallback):
             sys.path.insert(0, evaldir)
         return importlib.import_module("eval_runtime")
 
+    def _decontam_suite(self, rt):
+        """F3 deeper (n): score the DECONTAMINATED sha-verified frozen_items, NOT
+        raw dir files. SHA-verify suite vs manifest.json, then 13-gram decontam
+        each component against the SELECTED training texts; keep only kept items.
+        Cached after first call."""
+        if getattr(self, "_decontamed", False):
+            return
+        import hashlib
+        # sha-verify against manifest if present
+        man = os.path.join(self.frozen_suite_dir, "manifest.json") if self.frozen_suite_dir else None
+        if man and os.path.exists(man):
+            m = json.load(open(man))
+            for name, comp in m.get("components", {}).items():
+                f = os.path.join(self.frozen_suite_dir, os.path.basename(comp["file"]))
+                if os.path.exists(f) and comp.get("sha256"):
+                    actual = hashlib.sha256(open(f, "rb").read()).hexdigest()
+                    if actual != comp["sha256"]:
+                        raise RuntimeError("F3: frozen suite %s sha256 MISMATCH — not frozen" % name)
+        # build train ngram index once from the selected training texts
+        sc = self._runtime_scoring()
+        texts = self.trainer.train_dataset["text"]
+        idx = sc.build_train_ngram_index(texts, sc.DECONTAM_NGRAM) if hasattr(sc, "build_train_ngram_index") else None
+        if idx is not None:
+            for name in list(self.suite):
+                kept, quar, drop, stats = sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)
+                self.suite[name] = kept  # score decontaminated kept items only
+                rprint("F3 decontam %s: kept=%d quar=%d drop=%d" % (name, len(kept), len(quar), len(drop)))
+        self._decontamed = True
+
+    def _runtime_scoring(self):
+        import sys, importlib
+        evaldir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval")
+        if evaldir not in sys.path:
+            sys.path.insert(0, evaldir)
+        return importlib.import_module("scoring")
+
     def on_save(self, args, state, control, **kwargs):
         # F3: cheap exact-match components via model.generate (left padding,
         # per-component max_new_tokens, stop strings). GSM8K accuracy = general guard.
         if not self.suite and not self.gsm8k_val:
             return
         rt = self._runtime()
+        self._decontam_suite(rt)  # (n): score decontaminated sha-verified items
         tok = self.trainer.processing_class
         suite = dict(self.suite)
         if self.gsm8k_val:
@@ -1305,6 +1381,10 @@ def main():
                          "resume best ckpt + short cosine decay (~12%% horizon) to "
                          "min_lr before delivery; soups from this phase. --no-cooldown disables.")
     ap.add_argument("--no-cooldown", dest="cooldown", action="store_false")
+    ap.add_argument("--wsd-steps", type=int, default=2500,
+                    help="WSD total horizon (clamped to eff_max_steps for shorter runs).")
+    ap.add_argument("--wsd-decay-steps", type=int, default=None,
+                    help="WSD cooldown length (default max(1, int(0.15 * wsd_steps))).")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--model-path", default=None)
     # --- D1 replay (trainer-side; merge excludes combined* files) ---
@@ -1369,14 +1449,21 @@ def main():
     # selectable but will NO-GO at gate — correct). full_ft multi-rank comfortable.
     param_path = args.param_path or ("full_ft" if multi else "lora")
     lr = args.lr if args.lr is not None else (2e-5 if param_path == "full_ft" else 2e-4)
-    # F17: bf16 full-FT has NO fp32 master weights → updates below bf16 ulp round
-    # to zero (silent no-op run). Load fp32 master; FSDP2 MixedPrecisionPolicy
-    # (param_dtype=bf16, reduce_dtype=fp32) does bf16 compute off fp32 shards.
-    # LoRA path keeps bf16/fp16 load (adapter updates are large enough).
-    if param_path == "full_ft":
-        compute_dtype = torch.float32
+    # F17 + NEON (a): full-FT needs fp32 MASTER for the trainable modules (bf16
+    # updates below ulp round to zero), but loading the WHOLE model fp32 = ~224
+    # GiB/rank host RAM. Fix: load base BF16, upcast ONLY the 1.326B trainable
+    # modules to fp32 in apply_full_ft_mask (frozen base stays bf16). FSDP2
+    # MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32) computes off the
+    # fp32 trainable shards. LoRA path keeps bf16/fp16 load.
+    # (compute_dtype stays bf16/fp16 here; trainable upcast happens in the mask.)
     # First full-FT gate ceiling <=1000 (not 4000); lora keeps the 4000 ceiling.
     eff_max_steps = min(args.max_steps, 1000) if param_path == "full_ft" else args.max_steps
+    # WSD knobs (cherry-pick staged): horizon clamped to eff_max_steps for short
+    # runs/pilots so they actually cool down; decay default 15% of horizon.
+    wsd_steps = min(eff_max_steps, args.wsd_steps)
+    _warmup_steps = max(1, int(0.03 * wsd_steps))
+    wsd_decay_steps = args.wsd_decay_steps if args.wsd_decay_steps is not None else max(1, int(0.15 * wsd_steps))
+    wsd_decay_steps = min(wsd_decay_steps, max(1, wsd_steps - _warmup_steps))
     # F4: save_steps must be a multiple of eval_steps (EarlyStopping/save alignment).
     if args.save_steps % args.eval_steps != 0:
         raise RuntimeError("F4: save_steps (%d) must be a multiple of eval_steps (%d)"
@@ -1476,7 +1563,18 @@ def main():
         load_kwargs["attn_implementation"] = "flash_attention_2"
     rprint("loading %s base (no quant, attn=%s)..."
            % (args.dtype, load_kwargs.get("attn_implementation", "default")))
-    model = Qwen4MoeForConditionalGeneration.from_pretrained(model_path, **load_kwargs)
+    # NEON (b): from_pretrained ONLY on rank0 when use_fsdp+multi; other ranks
+    # from_config under meta device (avoids N×113 GB host RAM). rank0 full SD is
+    # broadcast into the FSDP2 shards after wrap (fsdp2_load_full_state_dict).
+    if use_fsdp and multi and RANK != 0:
+        from transformers import AutoConfig
+        from accelerate import init_empty_weights
+        _cfg = AutoConfig.from_pretrained(model_path)
+        with init_empty_weights():
+            model = Qwen4MoeForConditionalGeneration.from_config(_cfg)
+        rprint("rank%d meta-init from_config (no weight load)" % RANK)
+    else:
+        model = Qwen4MoeForConditionalGeneration.from_pretrained(model_path, **load_kwargs)
     peak, avail = host_ram_gib()
     rprint("base loaded %.1fs host_rss_peak=%.1f GiB MemAvailable=%.1f GiB"
            % (time.time() - t0, peak, avail if avail is not None else -1))
@@ -1521,7 +1619,11 @@ def main():
             ds, holdout_sources, token_to_source, "main", abort_on_zero=True)
     # Roundtable: exclude the 90-day PRE-cutoff window from training (time-holdout).
     pre_cutoff_excluded = 0
-    if args.pre_cutoff_ids and os.path.exists(args.pre_cutoff_ids):
+    if args.pre_cutoff_ids:
+        # NEW-3: supplied-but-missing must HARD abort, not silently skip exclusion.
+        if not os.path.exists(args.pre_cutoff_ids):
+            raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing: %s "
+                               "— hard abort (silent skip would leak the window)" % args.pre_cutoff_ids)
         _pre_ids = set(json.load(open(args.pre_cutoff_ids)))
         ds, pre_cutoff_excluded = filter_pre_cutoff_ids(ds, _pre_ids, "main")
     frac = args.replay_fraction
@@ -1540,11 +1642,14 @@ def main():
         needed = available
         rprint("WARNING: corpus only %d rows, adjusted main=%d val=%d"
                % (available, n_main, args.val_samples))
-    # F12: weighted curriculum sample (D1 shelf weights) replaces prefix select.
+    # F12 + NEON (c): carve val UNIFORMLY first (shuffle then head), NOT the
+    # tail-of-weighted-sorted (distribution-skewed). Then weighted-sample train
+    # from the remainder (D1 shelf weights).
     shelf_weights = json.loads(args.shelf_weights) if args.shelf_weights else SHELF_WEIGHTS_D1
-    sel = weighted_sample(ds, needed, args.seed, shelf_weights)
-    train_main = sel.select(range(n_main))
-    val_ds = sel.select(range(n_main, n_main + args.val_samples))
+    ds_shuf = ds.shuffle(seed=args.seed)
+    val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+    train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+    train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
     # NEW-D: --val-corpus handoff (explicit val set overrides the split slice).
     if args.val_corpus and os.path.exists(args.val_corpus):
         val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
@@ -1569,7 +1674,8 @@ def main():
     rprint("corpus main=%d replay=%d val=%d seed=%d (val=EARLY-STOP SIGNAL ONLY, D10)"
            % (len(train_main), n_replay, len(val_ds), args.seed))
     # HARD GATE: bind the frozen audit to the exact train+replay selection.
-    assert_selection_hash(train_ds["text"], args.audited_selection_hash)
+    assert_selection_hash(train_ds["text"], args.audited_selection_hash,
+                          allow_missing=(args.setup_only or args.time_step))
 
     # D10 frozen generalization suite: load + sha256 verify + decontam vs training.
     # Synthesis is later (file absent now → wiring only). When present, the
@@ -1613,21 +1719,32 @@ def main():
     # then args.fsdp stays unset and the gate surfaces any double-wrap.
     # -------------------------------------------------------------------------
     original_sd = None
+    ple_sd = None
+    meta_buf_sd = None
     if use_fsdp and multi:
-        # F21 (codex): PEFT BEFORE checkpoint_wrapper/fully_shard (lora path);
-        # peft_config omitted from SFTTrainer for multi-rank lora (applied here).
+        # F21: PEFT BEFORE AC/fully_shard (lora path); peft_config omitted from
+        # SFTTrainer for multi-rank lora (applied here).
         if param_path == "lora":
             from peft import get_peft_model
             model = get_peft_model(model, lora)
-        # F15 (codex): rank0 holds full CPU state; non-main ranks meta-init.
-        # accelerate skips fsdp2_load_full_state_dict on pre-wrapped roots, so we
-        # call it ourselves after trainer construction (broadcast replaces the
-        # obsolete sync_module_states). Capture BEFORE meta-init.
+        # NEON Bug #1: AC on ALL ranks BEFORE capturing original_sd (FQN match).
+        model = apply_ac_wrappers(model)
         if RANK == 0:
-            original_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        else:
+            # NEON Bug #5/#6: split PLE ignored_params out of original_sd
+            # (fsdp2_load_full_state_dict expects DTensors), capture non-persistent
+            # buffers (Bug #4, RoPE inv_freq), then rank0 → meta before fully_shard.
+            full_sd = model.state_dict()
+            original_sd = {k: v.detach().cpu().clone() for k, v in full_sd.items()
+                           if not k.endswith(PLE_PARAM_SUFFIX)}
+            ple_sd = {k: v.detach().cpu().clone() for k, v in full_sd.items()
+                      if k.endswith(PLE_PARAM_SUFFIX)}
+            meta_buf_sd = {n: b.detach().cpu().clone() for n, b in model.named_buffers()
+                           if n not in full_sd}
+            del full_sd
             model = model.to(torch.device("meta"))
-        model = fsdp2_wrap(model, ignored_params)
+        # non-rank0 already meta from from_config (fix b).
+        model = fsdp2_wrap(model, ignored_params, expected_cls=args.fsdp_layer_cls,
+                           param_dtype=compute_dtype)
 
     sft = SFTConfig(
         output_dir=args.output_dir,
@@ -1643,7 +1760,7 @@ def main():
         lr_scheduler_type="warmup_stable_decay",
         # NEW-E: decay sized from eff_max_steps (15%), not hardcoded 500 (which
         # leaves full_ft ceiling-1000 with zero decay). warmup_ratio 0.03 relative.
-        lr_scheduler_kwargs={"num_decay_steps": max(1, int(0.15 * eff_max_steps)),
+        lr_scheduler_kwargs={"num_decay_steps": wsd_decay_steps,
                              "min_lr_ratio": 0.1, "decay_type": "cosine"},
         warmup_ratio=0.03,  # D1 re-warm ~3% (KEPT against dissent)
         max_grad_norm=1.0,  # full-FT grad clip
@@ -1676,9 +1793,9 @@ def main():
     )
 
     # WSDTrainer mixin: create_scheduler WSD (F8) + pruned full-FT resume override.
-    # NEW-E: wsd_steps sized from eff_max_steps (not hardcoded 2500). MRO → SFTTrainer.
+    # wsd_steps clamped to eff_max_steps (WSD knobs); cooldown overrides per-instance.
     class _QwenTrainer(WSDTrainer, SFTTrainer):
-        wsd_steps = eff_max_steps
+        wsd_steps = wsd_steps
     trainer = _QwenTrainer(
         model=model,
         args=sft,
@@ -1693,10 +1810,34 @@ def main():
     # ignored params on accelerator.device (codex caveat). TODO(live-verify):
     # confirm fsdp2_load_full_state_dict signature + PLE device at the gate.
     if use_fsdp and multi:
+        import gc
         from accelerate.utils.fsdp_utils import fsdp2_load_full_state_dict
         fsdp2_load_full_state_dict(trainer.accelerator, trainer.model, original_sd, cpu_offload=False)
+        del original_sd  # NEW-3: free rank0 full SD residual after broadcast
+        # NEON Bug #5: broadcast PLE ignored_params on CPU from rank0.
         if args.ple_on_cpu:
+            ple_list = [ple_sd if RANK == 0 else None]
+            torch.distributed.broadcast_object_list(ple_list, src=0)
+            bcast_ple = ple_list[0] or {}
+            for n, p in trainer.model.named_parameters():
+                if n in bcast_ple:
+                    p.data = bcast_ple[n].to("cpu").contiguous()
+            del ple_sd, ple_list, bcast_ple
             apply_ple_cpu_hook(trainer.model, append=False)
+        # NEON Bug #4: materialize non-persistent buffers (RoPE inv_freq) that
+        # stayed on meta on ranks 1..N-1.
+        buf_list = [meta_buf_sd if RANK == 0 else None]
+        torch.distributed.broadcast_object_list(buf_list, src=0)
+        bcast_bufs = buf_list[0] or {}
+        dev = trainer.accelerator.device
+        for mod_name, mod in trainer.model.named_modules():
+            for bn, buf in list(mod._buffers.items()):
+                if buf is not None and buf.device.type == "meta":
+                    fqn = f"{mod_name}.{bn}" if mod_name else bn
+                    if fqn in bcast_bufs:
+                        mod._buffers[bn] = bcast_bufs[fqn].to(dev)
+        del meta_buf_sd, buf_list, bcast_bufs
+        gc.collect()  # NEW-3
         if RANK == 0:
             ple_dev = next((str(p.device) for n, p in trainer.model.named_parameters()
                             if n.endswith(PLE_PARAM_SUFFIX)), "?")
@@ -1825,12 +1966,19 @@ def main():
         best = trainer.state.best_model_checkpoint
         rprint("COOLDOWN early stop %d/%d; resume best %s, cosine decay %d steps to min_lr"
                % (trainer.state.global_step, eff_max_steps, best, num_decay))
-        # Reconfigure for a short cosine-decay continuation from the best ckpt.
-        # TODO(live-verify): scheduler sized to num_decay (cosine_with_min_lr),
-        # optimizer state restored from best, run num_decay steps, collect ckpts.
+        # NEW-2: cooldown MUST anneal to min_lr. The create_scheduler override pins
+        # horizon=wsd_steps; for the cooldown phase set horizon=cooldown_steps
+        # (num_decay), warmup 0, WSD num_decay_steps=num_decay so LR reaches min_lr
+        # (WSD clamps past decay — no cosine re-inflation). Reset scheduler so it
+        # is rebuilt for the cooldown horizon. TODO(live-verify): gradual vs clamped
+        # decay endpoint at the gate; unit test asserts endpoint == min_lr.
         trainer.args.max_steps = trainer.state.global_step + num_decay
-        trainer.args.lr_scheduler_type = "cosine_with_min_lr"
-        trainer.args.lr_scheduler_kwargs = {"min_lr_rate": 0.1}
+        trainer.args.lr_scheduler_type = "warmup_stable_decay"
+        trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
+                                            "min_lr_ratio": 0.1, "decay_type": "cosine"}
+        trainer.args.warmup_ratio = 0.0  # cooldown: no warmup, decay immediately
+        trainer.wsd_steps = num_decay    # horizon = cooldown_steps (instance override)
+        trainer.lr_scheduler = None      # force rebuild for cooldown horizon
         if best:
             trainer.train(resume_from_checkpoint=best)
         cooldown_ckpts = sorted(
@@ -1846,23 +1994,26 @@ def main():
         cks = [d for d in os.listdir(args.output_dir) if d.startswith("checkpoint-")]
         keep_name = max(cks, key=lambda d: int(d.split("-")[1])) if cks else None
 
-    for d in os.listdir(args.output_dir):
-        if d.startswith("checkpoint-") and d != keep_name:
-            shutil.rmtree(os.path.join(args.output_dir, d), ignore_errors=True)
-    rprint("kept best checkpoint %s in %s (others synced via CheckpointConfig)"
-           % (keep_name, args.output_dir))
+    # NEW-4: synchronize ranks; guard filesystem cleanup/saves to RANK==0.
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+    if RANK == 0:
+        os.makedirs(args.final_dir, exist_ok=True)
 
-    os.makedirs(args.final_dir, exist_ok=True)
+    # NEW-1: SOUP FIRST, BEFORE cleanup — cleanup rmtree of non-best cooldown
+    # ckpts would otherwise delete them before soup_delta_w loads them
+    # (FileNotFoundError on default lora+early-stop+cooldown path).
+    if param_path == "lora" and cooldown_ckpts:
+        dw = soup_delta_w(cooldown_ckpts, lora=True)  # NEON #2: avg DeltaW=B@A, not A/B files
+        if RANK == 0:
+            torch.save(dw, os.path.join(args.final_dir, "soup_delta_w.pt"))
+            rprint("SOUP averaged DeltaW across %d cooldown ckpts → soup_delta_w.pt "
+                   "(merge into base at serve; never average A/B files)" % len(cooldown_ckpts))
+
     if param_path == "full_ft":
-        # Full-FT delivery = TRAINED MODULE WEIGHTS ONLY (mergeable into the
-        # frozen base at serve time), NOT the 113 GB full model.
-        # TODO(codex): intermediate Trainer checkpoints still save the full
-        # model under FSDP2 — needs a save callback that gathers + prunes to
-        # trainable-only (summon_full_params/DTensor full_tensor) so checkpoints
-        # are ~264 MB not 113 GB. Scaffold: final delivery is trainable-only;
-        # codex confirms the per-checkpoint gather/prune mechanics before launch.
-        # F5/F6: full_tensor gather is COLLECTIVE (all ranks call); rank0 saves +
-        # barrier. Per-checkpoint prune handled by TrainableOnlySave.
+        # Full-FT delivery = TRAINED MODULE WEIGHTS ONLY (mergeable into frozen
+        # base), NOT the 113 GB full model. F5/F6: full_tensor gather COLLECTIVE
+        # (all ranks call); rank0 saves + barrier. Per-ckpt prune: TrainableOnlySave.
         sd = trainable_state_dict(trainer.model)
         if RANK == 0:
             torch.save(sd, os.path.join(args.final_dir, "trainable_weights.pt"))
@@ -1872,20 +2023,21 @@ def main():
             torch.distributed.barrier()
     else:
         trainer.save_model(args.final_dir)
-        # NEON #2: soup = average DeltaW=B@A across top cooldown ckpts (NOT A/B
-        # files). Merge into base at delivery (exact) or SVD-truncate to rank r.
-        if cooldown_ckpts:
-            dw = soup_delta_w(cooldown_ckpts, lora=True)
-            if RANK == 0:
-                torch.save(dw, os.path.join(args.final_dir, "soup_delta_w.pt"))
-                rprint("SOUP averaged DeltaW across %d cooldown ckpts → soup_delta_w.pt "
-                       "(merge into base at serve; never average A/B files)" % len(cooldown_ckpts))
+
+    # NEW-1/NEW-4: cleanup AFTER soup, RANK==0 guarded.
     if RANK == 0:
+        for d in os.listdir(args.output_dir):
+            if d.startswith("checkpoint-") and d != keep_name:
+                shutil.rmtree(os.path.join(args.output_dir, d), ignore_errors=True)
+        rprint("kept best checkpoint %s in %s (others synced via CheckpointConfig)"
+               % (keep_name, args.output_dir))
         tok.save_pretrained(args.final_dir)
-    if best_ckpt and os.path.isdir(best_ckpt) and param_path == "lora":
-        shutil.copytree(best_ckpt, os.path.join(args.final_dir, "best_checkpoint"),
-                        dirs_exist_ok=True)
-        rprint("copied best checkpoint into %s/best_checkpoint" % args.final_dir)
+        if best_ckpt and os.path.isdir(best_ckpt) and param_path == "lora":
+            shutil.copytree(best_ckpt, os.path.join(args.final_dir, "best_checkpoint"),
+                            dirs_exist_ok=True)
+            rprint("copied best checkpoint into %s/best_checkpoint" % args.final_dir)
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
 
     # Token budget (roundtable): mean sample length + corpus tokens (rank0).
     mean_sample_tokens, corpus_tokens_est = 0.0, 0

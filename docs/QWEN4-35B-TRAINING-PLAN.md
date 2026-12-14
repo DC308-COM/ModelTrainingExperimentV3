@@ -26,7 +26,7 @@ of the 29 GB canonical corpus. Placement: new folder
    free account before, so do NOT plan around approval. Lab account quotas are
    also 0 (verified live 2026-12-13); the Nov "APPROVED g5.12xlarge" did not
    survive. No-ceremony compute alternatives (both need **PLE on CPU** to fit,
-   mirroring llama.cpp): pluto 3×V100-32GB fp16+ZeRO-3 (free, slow, inference
+   mirroring llama.cpp): pluto 3×V100-32GB fp16+FSDP2 full_shard (free, slow, inference
    down; ~72 GB GPU weights /3 = 24 GB/card + activations fits, BUT the ~76 GiB
    load-time RAM peak needs pluto's RAM freed first — stop strata AND the win11
    VM or load PLE straight to CPU) or RunPod 1×A100-80GB with PLE on CPU (paid
@@ -468,3 +468,25 @@ It is not on ronin28; do not plan local V100 training around it.
    paid setup-only/time-step gate before the full run. Keep BOTH paths.
 EVA = highest-value technique for the hybrid arch (Proteus) but calibration-costly:
 pilot-only candidate, NOT in the smoke. DoRA/rsLoRA/Astra skipped (VRAM/LR/calibration).
+
+## Compute pick + launch authorization (2026-12-14)
+**compute_pick = pluto** (3× V100-32GB). **launch_authorization = CJ-2026-12-14**
+(CJ's earlier "run v3 first" go-ahead landed in the wrong window; relay confirmed
+by coordinator). Lamarck v3 27B smoke runs FIRST (NF4 fp16 DDP, NoRA+LoRA+ paired
+pilot) before any Qwen4-35B paid spend. Inference-down trade approved (stop strata).
+**27B smoke base = TEXT-ONLY Qwen3_5ForCausalLM** (qwen3_5_text, 64 layers = 48
+linear_attention + 16 full_attention interval 4, hidden 5120, vocab 248320,
+model.layers.N, NO visual) — loaded via AutoModelForCausalLM; prefix-optional
+LORA_TARGETS; recurrent-state params (A_log/dt_bias/conv1d) frozen. The earlier
+"48 layers/2048 multimodal ConditionalGeneration" was the huihui variant — v2
+comparisons are non-apples-to-apples until the N10 Heretic re-baseline. Kernel gates
+CLOSED sm70 (fla triton==3.5.0 + NF4 bnb 0.51.0 fp16); pure-torch fallback not needed.
+**Launch gate: closure round 3 must close clean** (no surviving code defect).
+Mandatory pluto checklist (scripts/pluto-prelaunch-check.sh): dataloader_num_workers=0
++ earlyoom active (pluto OOM-wedged from 80 worker forks ×10GB, 2026-09-30); stop
+strata; MemAvailable ≥ rank0 bf16 load (~54GB) + fp32 trainable upcast + margin;
+**if RAM short after strata stop → HOLD + report, DO NOT stop win11 VM** (state-changing
+fleet actions need explicit per-action CJ authorization, standing correction 2026-11-13);
+NF4 sm70 + fla sm70 smokes PASS; --time-step 100-step pilot (25-29 GiB/card); paired
+NoRA-vs-vanilla pilot (50-100 steps, seed 42); full ~600 + cooldown; Heretic base
+re-baseline (N10) BEFORE arms; selection_hash == audit_v2 or abort.

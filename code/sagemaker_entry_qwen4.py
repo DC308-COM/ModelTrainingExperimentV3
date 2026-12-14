@@ -150,6 +150,17 @@ if hp.get("frozen_eval_sha256"):
     cmd += ["--frozen-eval-sha256", str(hp["frozen_eval_sha256"])]
 if hp.get("decontam_ngram"):
     cmd += ["--decontam-ngram", str(hp["decontam_ngram"])]
+# NEON (d): forward eval/val/sampler/resume args (were declared, never forwarded).
+for _flag in ("general_val_corpus", "val_corpus", "gsm8k_val", "frozen_suite_dir", "shelf_weights"):
+    if hp.get(_flag):
+        _v = str(hp[_flag])
+        if _flag in ("general_val_corpus", "val_corpus", "gsm8k_val", "frozen_suite_dir"):
+            _v = os.path.join("/opt/ml/input/data/training", _v)
+        cmd += ["--" + _flag.replace("_", "-"), _v]
+if str(hp.get("resume", "false")).lower() == "true":
+    cmd.append("--resume")
+if str(hp.get("cooldown", "")).lower() == "false":
+    cmd.append("--no-cooldown")
 if hp.get("merge_done_marker"):
     cmd += ["--merge-done-marker", str(hp["merge_done_marker"])]
 if hp.get("pre_cutoff_ids"):

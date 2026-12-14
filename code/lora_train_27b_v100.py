@@ -1,12 +1,18 @@
 """N1 / NEON §3.1 — dedicated Qwen3.8-27B LoRA CPT on 3x Tesla V100 (sm_70, pluto).
 
-NOT overloaded onto qlora_train_qwen4.py (that is Qwen4-35B MoE). 27B is DENSE
-Qwen3_5ForConditionalGeneration (36 DeltaNet + 12 full-attn), no fused MoE / PLE,
-so NF4 IS valid here (NF4 was withdrawn only for Qwen4's unquantizable experts/PLE).
+NOT overloaded onto qlora_train_qwen4.py (that is Qwen4-35B MoE). Heretic v3-base
+is TEXT-ONLY Qwen3_5ForCausalLM (model_type qwen3_5_text): 64 layers (48
+linear_attention + 16 full_attention, interval 4), hidden 5120, vocab 248320,
+model.layers.N structure (NO language_model prefix, NO visual). Hybrid SSM present
+(fla kernels relevant). No fused MoE / PLE → NF4 IS valid here. Loaded via
+AutoModelForCausalLM. (The earlier '48 layers/2048 multimodal ConditionalGeneration'
+description was the huihui variant; v2 comparisons are non-apples-to-apples until
+the N10 Heretic re-baseline.)
 
-PRIMARY path: 4-bit NF4 + fp16 compute + DDP across 3x V100 (~18-22 GiB/card, no
-PCIe weight all-gathers). V100 has NO native bf16 / FA2 → fp16 throughout. FSDP2
-fp16 is a fallback only if NF4+fp16 shows quant degradation.
+PRIMARY path: 4-bit NF4 + fp16 compute + DDP across 3x V100. VRAM: 64x5120 text-only
+~54GB bf16, NF4 ~14GB/card + activations — DDP 3xV100 fine (no PCIe weight
+all-gathers). V100 has NO native bf16 / FA2 → fp16 throughout, unpacked seq1024.
+FSDP2 fp16 is a fallback only if NF4+fp16 shows quant degradation.
 
 LoRA stack (peft 0.22.0, NEON §2/§3.1):
   * init_lora_weights="nora" (NoRA, arXiv:2608.31036), lora_alpha = r.
@@ -26,10 +32,10 @@ Re-baseline the Heretic base BEFORE comparing arms (N10; v2 used huihui variant)
 """
 import argparse, json, os, re, time, math
 import torch
-from datasets import load_dataset
+from datasets import load_dataset, concatenate_datasets
 from transformers import (
-    AutoTokenizer, Qwen3_5ForConditionalGeneration, BitsAndBytesConfig,
-    EarlyStoppingCallback, set_seed,
+    AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig,
+    EarlyStoppingCallback, TrainerCallback, ExportableState, set_seed,
 )
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from peft.optimizers import create_loraplus_optimizer
@@ -40,11 +46,15 @@ WORLD = int(os.environ.get("WORLD_SIZE", "1"))
 LOCAL_RANK = int(os.environ.get("LOCAL_RANK", "0"))
 
 # Dense 27B targets: self_attn + linear_attn + DENSE mlp (no shared_expert).
+# Prefix-OPTIONAL: Heretic v3-base is TEXT-ONLY Qwen3_5ForCausalLM (model.layers.N,
+# 64 layers 48 linear_attn+16 full_attn, hidden 5120); '.*layers' matches both
+# model.layers.N (text-only) and model.language_model.layers.N (multimodal).
 LORA_TARGETS = (
-    r".*language_model\.layers\.\d+\.(self_attn|linear_attn|mlp)\."
+    r".*layers\.\d+\.(self_attn|linear_attn|mlp)\."
     r"(q_proj|k_proj|v_proj|o_proj|in_proj_a|in_proj_b|in_proj_qkv|"
     r"in_proj_z|out_proj|gate_proj|up_proj|down_proj)"
 )
+RECURRENT_STATE_SUFFIXES = ("A_log", "dt_bias", "conv1d.weight", "conv1d.bias")
 
 
 def rprint(*a, **k):
@@ -52,18 +62,66 @@ def rprint(*a, **k):
         print(*a, **k, flush=True)
 
 
+class GeneralGuardCallback(TrainerCallback, ExportableState):
+    """Cherry-pick staged: held-out Wikipedia 512 PPL general guard, persists
+    best_general across resume, hard-stops on >2% general-domain regression."""
+    KEY = "eval_general_512_loss"
+
+    def __init__(self, trainer):
+        self.trainer = trainer
+        self.best_general = None
+        self.last_general_ppl = None
+
+    def state_dict(self):
+        return {"best_general": self.best_general, "last_general_ppl": self.last_general_ppl}
+
+    def load_state_dict(self, sd):
+        self.best_general = sd.get("best_general")
+        self.last_general_ppl = sd.get("last_general_ppl")
+
+    def on_evaluate(self, args, state, control, metrics, **kwargs):
+        if self.KEY not in metrics:
+            return
+        ppl = math.exp(metrics[self.KEY])
+        self.last_general_ppl = ppl
+        if self.best_general is None or ppl < self.best_general:
+            self.best_general = ppl
+        regress = ppl / self.best_general - 1.0
+        metrics["eval_general_512_ppl"] = ppl
+        metrics["eval_general_512_regression"] = regress
+        self.trainer.log({"eval_general_512_ppl": ppl, "eval_general_512_regression": regress})
+        if regress > 0.02:
+            rprint("GENERAL_GUARD HARD STOP: general_512 regression %.4f > 0.02" % regress)
+            control.should_training_stop = True
+
+
+class EarlyStopOnGeneral(EarlyStoppingCallback):
+    """Cherry-pick staged: patience on the general_512 metric, dedupe by step."""
+    def on_evaluate(self, args, state, control, metrics, **kwargs):
+        if "eval_general_512_ppl" not in metrics:
+            return
+        if getattr(self, "_last_step", None) == state.global_step:
+            return
+        self._last_step = state.global_step
+        return super().on_evaluate(args, state, control, metrics, **kwargs)
+
+
 class LoRAPlusWSDTrainer(SFTTrainer):
-    """LoRA+ optimizer (asymmetric A/B LR) + WSD sized to eff_max_steps."""
+    """LoRA+ optimizer (asymmetric A/B LR, PagedAdamW8bit cherry-pick) + WSD."""
     loraplus_ratio = 4.0
     wsd_steps = 1000
 
     def create_optimizer(self):
-        if self.optimizer is None:
+        if self.optimizer is None and self.loraplus_ratio > 1.0:
+            import bitsandbytes as bnb
             self.optimizer = create_loraplus_optimizer(
-                model=self.model, optimizer_cls=torch.optim.AdamW,
+                model=self.model, optimizer_cls=bnb.optim.PagedAdamW8bit,
                 lr=self.args.learning_rate, loraplus_lr_ratio=self.loraplus_ratio,
                 weight_decay=self.args.weight_decay)
-        return self.optimizer
+            rprint("OPTIMIZER LoRA+ PagedAdamW8bit ratio=%.1f lr=%.2e"
+                   % (self.loraplus_ratio, self.args.learning_rate))
+            return self.optimizer
+        return super().create_optimizer()
 
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
@@ -93,7 +151,26 @@ def main():
     ap.add_argument("--no-nora", dest="nora", action="store_false")
     ap.add_argument("--time-step", action="store_true")
     ap.add_argument("--hourly-rate", type=float, default=0.0)  # pluto free
+    # ND-6: D10 gates (shared with the 35B trainer) — v3 smoke must be scientifically
+    # valid next to 35B claims (merge gate / holdout / pre-cutoff / selection hash).
+    ap.add_argument("--holdout-shelves", default="satellite_corpus,digest2600")
+    ap.add_argument("--pre-cutoff-ids", default=None)
+    ap.add_argument("--merge-done-marker", default=None)
+    ap.add_argument("--audited-selection-hash", default=None)
+    ap.add_argument("--shelf-weights", default=None)
+    ap.add_argument("--replay-corpus", default=None)
+    ap.add_argument("--replay-fraction", type=float, default=0.2)
+    ap.add_argument("--general-val-corpus", default=None)
+    ap.add_argument("--gsm8k-val", default=None)
+    ap.add_argument("--frozen-suite-dir", default=None)
     args = ap.parse_args()
+
+    # ND-6: import shared D10 helpers from the 35B trainer (same dir).
+    import importlib.util
+    _sp = importlib.util.spec_from_file_location(
+        "qwen4_shared", os.path.join(os.path.dirname(os.path.abspath(__file__)), "qlora_train_qwen4.py"))
+    _shared = importlib.util.module_from_spec(_sp)
+    _sp.loader.exec_module(_shared)
 
     set_seed(args.seed)
     torch.cuda.set_device(LOCAL_RANK)
@@ -109,11 +186,23 @@ def main():
 
     bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                              bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        args.model_path, quantization_config=bnb, torch_dtype=torch.float16,
+    # AutoModelForCausalLM auto-selects Qwen3_5ForCausalLM (text-only Heretic base).
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_path, quantization_config=bnb, dtype=torch.float16,
         device_map={"": LOCAL_RANK})
     model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     model.enable_input_require_grads()
+
+    # ASSERT target regex matches >0 modules + per-family counts (text-only model.layers).
+    import re as _re
+    _mods = dict(model.named_modules())
+    _matched = [n for n in _mods if _re.fullmatch(LORA_TARGETS, n)]
+    if not _matched:
+        raise RuntimeError("27B LORA_TARGETS matched ZERO modules — check text-only model.layers structure")
+    _fam = {"self_attn": sum(1 for n in _matched if ".self_attn." in n),
+            "linear_attn": sum(1 for n in _matched if ".linear_attn." in n),
+            "mlp": sum(1 for n in _matched if ".mlp." in n)}
+    rprint("27B TARGETS matched=%d per_family=%s" % (len(_matched), _fam))
 
     lora = LoraConfig(
         r=args.lora_r, lora_alpha=args.lora_r if args.nora else 2 * args.lora_r,
@@ -122,18 +211,50 @@ def main():
         init_lora_weights="nora" if args.nora else True,
     )
     model = get_peft_model(model, lora)  # PEFT before DDP wrap
+    # ASSERT recurrent-state params (A_log/dt_bias/conv1d) stay FROZEN.
+    _rec_trainable = [n for n, p in model.named_parameters()
+                      if p.requires_grad and any(n.endswith(s) for s in RECURRENT_STATE_SUFFIXES)]
+    if _rec_trainable:
+        raise RuntimeError("27B recurrent-state params trainable (must be frozen): %s" % _rec_trainable[:5])
+    rprint("27B recurrent-state params frozen OK (A_log/dt_bias/conv1d)")
     tp = sum(p.numel() for p in model.parameters() if p.requires_grad)
     rprint("TRAIN trainable=%d (NoRA adds zero extra params)" % tp)
 
+    # ND-6: D10 gates shared with the 35B trainer.
+    _shared.assert_merge_complete(args.corpus, args.merge_done_marker)
     ds = load_dataset("json", data_files=args.corpus, split="train")
+    hold_src, t2s = (_shared.resolve_holdout_sources(args.holdout_shelves)
+                     if args.holdout_shelves else (set(), {}))
+    if hold_src:
+        ds, _ = _shared.filter_holdout(ds, hold_src, t2s, "main", abort_on_zero=True)
+    if args.pre_cutoff_ids:
+        if not os.path.exists(args.pre_cutoff_ids):
+            raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but missing: %s" % args.pre_cutoff_ids)
+        ds, _ = _shared.filter_pre_cutoff_ids(ds, set(json.load(open(args.pre_cutoff_ids))), "main")
+    # uniform val carve BEFORE weighted training sampling (NEON c)
+    ds_shuf = ds.shuffle(seed=args.seed)
+    val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+    train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+    weights = json.loads(args.shelf_weights) if args.shelf_weights else _shared.SHELF_WEIGHTS_D1
+    train_main = _shared.weighted_sample(train_pool, args.max_samples, args.seed, weights)
+    if args.replay_fraction > 0 and args.replay_corpus and os.path.exists(args.replay_corpus):
+        n_rep = int(math.ceil(args.max_samples * args.replay_fraction))
+        rds = load_dataset("json", data_files=args.replay_corpus, split="train")
+        train_ds = concatenate_datasets([train_main, rds.select(range(min(n_rep, len(rds))))]).shuffle(seed=args.seed)
+    else:
+        train_ds = train_main
     if args.val_corpus and os.path.exists(args.val_corpus):
         val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
-        train_ds = ds.select(range(min(args.max_samples, len(ds))))
+    _shared.assert_selection_hash(train_ds["text"], args.audited_selection_hash,
+                                  allow_missing=args.time_step)
+    # General guard: held-out Wikipedia 512 (true general domain), dict eval key.
+    if args.general_val_corpus and os.path.exists(args.general_val_corpus):
+        gds = load_dataset("json", data_files=args.general_val_corpus, split="train")
+        general_512 = gds.select(range(min(512, len(gds))))
     else:
-        need = args.max_samples + args.val_samples
-        ds = ds.select(range(min(need, len(ds))))
-        train_ds = ds.select(range(min(args.max_samples, len(ds))))
-        val_ds = ds.select(range(args.max_samples, min(need, len(ds))))
+        general_512 = val_ds.select(range(min(512, len(val_ds))))
+        rprint("GENERAL_GUARD WARNING: no --general-val-corpus; using val slice (not true general)")
+    eval_dataset = {"val_all": val_ds, "val_general_512": general_512}
 
     LoRAPlusWSDTrainer.loraplus_ratio = args.loraplus_ratio
     LoRAPlusWSDTrainer.wsd_steps = args.max_steps
@@ -152,13 +273,18 @@ def main():
         optim="adamw_torch", logging_steps=10,
         save_steps=args.save_steps, save_total_limit=6, eval_strategy="steps",
         eval_steps=args.eval_steps, load_best_model_at_end=True,
-        metric_for_best_model="eval_loss", greater_is_better=False,
+        metric_for_best_model="eval_general_512_ppl", greater_is_better=False,
         report_to="none", seed=args.seed, ddp_find_unused_parameters=False,
+        # PLUTO LAUNCH CHECKLIST (mandatory): dataloader_num_workers=0 — pluto
+        # OOM-wedged once from 80 pt_data_worker forks x10GB (memory 2026-09-30).
+        dataloader_num_workers=0, dataloader_persistent_workers=False,
     )
     trainer = LoRAPlusWSDTrainer(model=model, args=sft, train_dataset=train_ds,
-                                 eval_dataset=val_ds, processing_class=tok)
-    trainer.add_callback(EarlyStoppingCallback(early_stopping_patience=args.patience,
-                                               early_stopping_threshold=0.0))
+                                 eval_dataset=eval_dataset, processing_class=tok)
+    # GeneralGuard BEFORE EarlyStopOnGeneral (shared metrics dict; general_512 PPL).
+    trainer.add_callback(GeneralGuardCallback(trainer))
+    trainer.add_callback(EarlyStopOnGeneral(early_stopping_patience=args.patience,
+                                            early_stopping_threshold=0.0))
 
     if args.time_step:
         import statistics
@@ -177,7 +303,9 @@ def main():
                % (micro, step_s, tokens_per_step / step_s,
                   torch.cuda.max_memory_allocated() / 2**30))
         for s in (50, 100, 600):
-            rprint("TIME_STEP steps=%d hours=%.2f" % (s, s * step_s / 3600))
+            h = s * step_s / 3600
+            rprint("TIME_STEP steps=%d hours=%.2f cost=$%.2f @ $%.2f/h"
+                   % (s, h, h * args.hourly_rate, args.hourly_rate))
         return
 
     trainer.train()

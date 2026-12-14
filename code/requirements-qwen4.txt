@@ -26,7 +26,7 @@ flash-attn
 # at the setup gate, not assumed):
 flash-linear-attention==0.6.0
 fla-core==0.6.0
-triton==3.4.0
+triton==3.5.0
 # tokenizers / safetensors / huggingface_hub / hf-xet / fsspec / pyarrow are
 # LEFT UNPINNED: transformers 5.27.1 + datasets 5.2.0 resolve their own ranges
 # (the v2 freeze pins predate transformers 5.x and could conflict).
