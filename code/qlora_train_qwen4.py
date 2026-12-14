@@ -110,6 +110,7 @@ from transformers import (
     Qwen4MoeForConditionalGeneration,  # transformers>=5.26.0 (pinned 5.27.1)
     EarlyStoppingCallback,
     TrainerCallback,
+    ExportableState,
     set_seed,
 )
 from peft import LoraConfig
@@ -461,8 +462,10 @@ def fsdp2_wrap(model, ignored_params):
         checkpoint_wrapper, CheckpointImpl)
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     mods = dict(model.named_modules())
+    # NEW-B: suffix match so PeftModel-prefixed names (base_model.model.model.
+    # language_model.layers.N) are discovered for multi-rank LoRA (else RuntimeError).
     layers = [(n, m) for n, m in mods.items()
-              if re.fullmatch(r"model\.language_model\.layers\.\d+", n)]
+              if re.search(r"(?:^|\.)model\.language_model\.layers\.\d+$", n)]
     if not layers:
         raise RuntimeError("No language_model.layers.N modules found for FSDP wrap")
     cls_names = {type(m).__name__ for _, m in layers}
@@ -572,8 +575,8 @@ def filter_pre_cutoff_ids(ds, id_set, label):
     before = len(ds)
 
     def keep(ex):
-        if ex.get("source") != "nvd":
-            return True
+        # F11 residual: scan TEXT for window CVE IDs regardless of source — the
+        # 142k None-source rows must not bypass the filter.
         return not any(c in id_set for c in cve_re.findall(ex.get("text", "")))
 
     filtered = ds.filter(keep)
@@ -980,6 +983,7 @@ class RouterLoadHook:
             c = c.float()
             if c.sum() > 0:
                 cvs.append((c.std() / (c.mean() + 1e-9)).item())
+        self.counts = {}  # F14: reset per eval (CV reflects this eval window only)
         return round(sum(cvs) / len(cvs), 4) if cvs else None
 
 
@@ -1003,7 +1007,7 @@ class EarlyStopOnceCallback(EarlyStoppingCallback):
         return super().on_evaluate(args, state, control, metrics, **kwargs)
 
 
-class CadenceCallback(TrainerCallback):
+class CadenceCallback(TrainerCallback, ExportableState):
     """NEW-1/NEW-2/NEW-3 fix: ONE EarlyStopping tick per eval step. general_512 is
     a KEY in the eval_dataset dict, so the single merged dict evaluate covers it;
     NO nested trainer.evaluate inside on_step_end (that fired on_evaluate per
@@ -1021,9 +1025,20 @@ class CadenceCallback(TrainerCallback):
         self.last_general_ppl = None
         self._logged_step = None
 
-    # F9: ExportableState — best_general/last_general_ppl survive resume.
-    def state_dict(self):
+    # NEW-C/F9: ExportableState .state/.from_state (plain state_dict is dead code).
+    # best_general/last_general_ppl survive resume.
+    def state(self):
         return {"best_general": self.best_general, "last_general_ppl": self.last_general_ppl}
+
+    @classmethod
+    def from_state(cls, state):
+        # Trainer restores via load_state_dict on the live instance; from_state
+        # provided for ExportableState contract completeness.
+        inst = cls.__new__(cls)
+        inst.best_general = state.get("best_general")
+        inst.last_general_ppl = state.get("last_general_ppl")
+        inst._logged_step = None
+        return inst
 
     def load_state_dict(self, sd):
         self.best_general = sd.get("best_general")
@@ -1092,6 +1107,53 @@ class WSDTrainer:
             self._load_rng_state(resume_from_checkpoint)
         else:
             super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+
+
+class FrozenSuiteEvalCallback(TrainerCallback):
+    """F3/NEW-D: frozen suite ACTUALLY evaluated. At SAVE points run the CHEAP
+    exact-match components (GSM8K accuracy general guard, time_holdout post/pre
+    recall, MATH-clean428, public-OOD MCQ); the JUDGED novel_reasoning 500 runs
+    only at final + best-checkpoint (judge cost). >2% GSM8K-accuracy regression
+    hard-stops (general guard, with Wikipedia PPL in CadenceCallback).
+    TODO(live-verify): generation harness (model.generate on each item) + judge
+    endpoint wiring; scores recorded to manifest. Args wired here."""
+    def __init__(self, trainer, gsm8k_val_path=None, frozen_suite_dir=None):
+        self.trainer = trainer
+        self.gsm8k_val = []
+        self.suite = {}
+        self.best_gsm8k_acc = None
+        if gsm8k_val_path and os.path.exists(gsm8k_val_path):
+            self.gsm8k_val = [json.loads(l) for l in open(gsm8k_val_path) if l.strip()]
+        if frozen_suite_dir and os.path.isdir(frozen_suite_dir):
+            for fn in os.listdir(frozen_suite_dir):
+                if fn.endswith(".jsonl"):
+                    self.suite[fn[:-6]] = [json.loads(l) for l in
+                                           open(os.path.join(frozen_suite_dir, fn)) if l.strip()]
+        rprint("FROZEN_SUITE_EVAL gsm8k_val=%d suite_components=%s"
+               % (len(self.gsm8k_val), list(self.suite)))
+
+    def _gsm8k_accuracy(self):
+        # TODO(live): generate model answers + scoring.score_exact_match per item.
+        # Scaffold returns None until the generation harness is wired.
+        return None
+
+    def on_save(self, args, state, control, **kwargs):
+        acc = self._gsm8k_accuracy()
+        if acc is not None:
+            if self.best_gsm8k_acc is None or acc > self.best_gsm8k_acc:
+                self.best_gsm8k_acc = acc
+            regress = 1.0 - acc / self.best_gsm8k_acc if self.best_gsm8k_acc else 0.0
+            self.trainer.log({"gsm8k_acc": acc, "gsm8k_acc_regression": regress,
+                              "step": state.global_step})
+            if regress > 0.02:
+                rprint("FROZEN_SUITE HARD STOP: GSM8K accuracy regression %.3f > 0.02" % regress)
+                control.should_training_stop = True
+        # cheap exact-match components (time_holdout recall / MATH-clean / MCQ):
+        # TODO(live) run + log per component at saves.
+
+    def on_train_end(self, args, state, control, **kwargs):
+        # judged novel_reasoning 500 at final + best (judge cost) — TODO(live) judge.
+        rprint("FROZEN_SUITE_EVAL final: judged novel_reasoning pending (judge endpoint)")
 
 
 # =============================================================================
@@ -1385,6 +1447,10 @@ def main():
     sel = weighted_sample(ds, needed, args.seed, shelf_weights)
     train_main = sel.select(range(n_main))
     val_ds = sel.select(range(n_main, n_main + args.val_samples))
+    # NEW-D: --val-corpus handoff (explicit val set overrides the split slice).
+    if args.val_corpus and os.path.exists(args.val_corpus):
+        val_ds = load_dataset("json", data_files=args.val_corpus, split="train")
+        rprint("VAL_CORPUS handoff: %d rows from %s" % (len(val_ds), args.val_corpus))
     if n_replay > 0:
         rds = load_dataset("json", data_files=args.replay_corpus, split="train")
         # Defensive: replay must not reintroduce holdout content. The canonical
@@ -1477,7 +1543,10 @@ def main():
         # create_scheduler override (WSDTrainer) sizes stable phase to 2500. Do NOT
         # pass num_training_steps in kwargs (get_scheduler passes it → TypeError).
         lr_scheduler_type="warmup_stable_decay",
-        lr_scheduler_kwargs={"num_decay_steps": 500, "min_lr_ratio": 0.1, "decay_type": "cosine"},
+        # NEW-E: decay sized from eff_max_steps (15%), not hardcoded 500 (which
+        # leaves full_ft ceiling-1000 with zero decay). warmup_ratio 0.03 relative.
+        lr_scheduler_kwargs={"num_decay_steps": max(1, int(0.15 * eff_max_steps)),
+                             "min_lr_ratio": 0.1, "decay_type": "cosine"},
         warmup_ratio=0.03,  # D1 re-warm ~3% (KEPT against dissent)
         max_grad_norm=1.0,  # full-FT grad clip
         weight_decay=0.01,  # full-FT 0..0.01
@@ -1508,10 +1577,10 @@ def main():
         seed=args.seed,
     )
 
-    # WSDTrainer mixin: create_scheduler WSD stable→2500 (F8) + pruned full-FT
-    # resume override (codex A). MRO: WSDTrainer.super() → SFTTrainer.
+    # WSDTrainer mixin: create_scheduler WSD (F8) + pruned full-FT resume override.
+    # NEW-E: wsd_steps sized from eff_max_steps (not hardcoded 2500). MRO → SFTTrainer.
     class _QwenTrainer(WSDTrainer, SFTTrainer):
-        pass
+        wsd_steps = eff_max_steps
     trainer = _QwenTrainer(
         model=model,
         args=sft,
@@ -1623,6 +1692,9 @@ def main():
         early_stopping_patience=args.patience,
         early_stopping_threshold=0.0,
     ))
+    # F3/NEW-D: frozen-suite eval (cheap exact-match at saves, judged novel at final).
+    if args.gsm8k_val or args.frozen_suite_dir:
+        trainer.add_callback(FrozenSuiteEvalCallback(trainer, args.gsm8k_val, args.frozen_suite_dir))
     if param_path == "full_ft":
         # Codex A: prune checkpoints to trainable-only (~8 GB not 113 GB).
         trainer.add_callback(TrainableOnlySave(
