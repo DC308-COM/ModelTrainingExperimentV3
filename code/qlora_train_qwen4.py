@@ -224,17 +224,21 @@ def ram_preflight():
     broadcast_object_list cpu) + buffer broadcast; budget + print per-rank."""
     _, avail = host_ram_gib()
     if WORLD > 1 and RANK != 0:
-        # T6: non-rank0 meta-init (no weight load) but receives PLE (~38 GiB) +
-        # buffers on HOST via broadcast_object_list(device=cpu).
-        need = PLE_RECEIVE_GIB
-        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%s GiB, PLE-receive "
-               "budget need=%.1f GiB" % (RANK, avail if avail is not None else "UNKNOWN", need))
+        # T6/Z4: non-rank0 meta-init receives PLE (~38 GiB) on HOST. Z4: ranks are
+        # COLOCATED on one host (pluto 3xV100 / AWS 4xL40S share host RAM), so the
+        # per-host AGGREGATE receive = WORLD x PLE_RECEIVE_GIB (e.g. 4x38=152<=192).
+        # rank0 model.to(meta) + del original_sd BEFORE the PLE broadcast frees the
+        # rank0 full-SD residual so host peak is the aggregate receive, not 108+152.
+        need = PLE_RECEIVE_GIB * WORLD  # Z4 per-host aggregate (colocated ranks)
+        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%s GiB, per-host PLE-receive "
+               "aggregate need=%.1f GiB (%d ranks x %.1f)"
+               % (RANK, avail if avail is not None else "UNKNOWN", need, WORLD, PLE_RECEIVE_GIB))
         # U5: fail-CLOSED — missing/low MemAvailable hard-aborts, never warn-continue.
         if avail is None or avail < need:
             raise RuntimeError(
                 "HOST-RAM PREFLIGHT ABORT rank%d: MemAvailable %s GiB < %.1f GiB "
-                "needed to receive the PLE CPU broadcast (T6/U5 fail-closed)."
-                % (RANK, avail if avail is not None else "UNKNOWN", need))
+                "per-host aggregate PLE receive (Z4: %d colocated ranks; U5 fail-closed)."
+                % (RANK, avail if avail is not None else "UNKNOWN", need, WORLD))
         return
     # V8: rank0 SENDER also pickles the PLE table for the CPU broadcast (+~38 GiB
     # transient sender-side pickle buffer) when multi-rank.
@@ -1099,11 +1103,12 @@ class TrainableOnlySave(TrainerCallback):
 
 
 class MastersSaveCallback(TrainerCallback):
-    """Y4: persist the fp32 MASTERS into checkpoint-<step>/masters.pt. accelerate
-    save_fsdp_optimizer reads the OUTER Optimizer.state (empty — real state is in
-    Fp32MasterOptimizer.inner), so masters would never persist via the optimizer
-    path. This callback writes them explicitly; _load_from_checkpoint restores them
-    (fallback: rebuild from restored shards + warn)."""
+    """Y4/Z1/Z3: persist fp32 MASTERS + inner optimizer momentum into the checkpoint.
+    Z1: masters are FSDP2 DTensor SHARDS — saving rank0's local shard only (N-1 bug)
+    loses the other ranks' weights. Gather full_tensor() COLLECTIVELY (all ranks call)
+    then rank0 saves the FULL masters. Z3: accelerate save_fsdp_optimizer reads the
+    OUTER Optimizer.state (empty — real AdamW momentum is in .inner), so save the
+    inner state explicitly (inner_state.pt). _load_from_checkpoint restores both."""
     def __init__(self, trainer):
         self.trainer = trainer
 
@@ -1112,19 +1117,28 @@ class MastersSaveCallback(TrainerCallback):
         opt = self.trainer.optimizer
         if not isinstance(opt, Fp32MasterOptimizer):
             return
+        # Z1: full_tensor() gather is COLLECTIVE — ALL ranks must call (not rank0-only).
+        full_masters = []
+        for m in opt.masters:
+            t = m.detach()
+            if hasattr(t, "full_tensor"):
+                t = t.full_tensor()  # collective gather across ranks
+            full_masters.append(t.cpu())
         if not self.trainer.accelerator.is_main_process:
             return
         ckpt = os.path.join(args.output_dir, "checkpoint-%d" % state.global_step)
         os.makedirs(ckpt, exist_ok=True)
-        torch.save([m.detach().cpu().clone() for m in opt.masters],
-                   os.path.join(ckpt, "masters.pt"))
-        rprint("MASTERS_SAVE step=%d wrote %d fp32 masters → %s/masters.pt"
-               % (state.global_step, len(opt.masters), ckpt))
+        torch.save(full_masters, os.path.join(ckpt, "masters.pt"))
+        # Z3: inner AdamW momentum (outer .state is empty under FSDP2).
+        torch.save(opt.inner.state_dict(), os.path.join(ckpt, "inner_state.pt"))
+        rprint("MASTERS_SAVE step=%d wrote %d FULL fp32 masters + inner momentum → %s"
+               % (state.global_step, len(full_masters), ckpt))
 
 
 def restore_masters(optimizer, checkpoint_path):
-    """Y4: restore fp32 masters from masters.pt; fallback rebuild from restored
-    shards + warn (masters then equal shards, fp32-upcast). Returns True if restored."""
+    """Y4/Z1/Z3: restore FULL fp32 masters from masters.pt + inner momentum; reshard
+    to each rank's local DTensor shard (collective-safe). Fallback: rebuild from
+    restored shards + warn. Returns True if masters restored from disk."""
     import torch
     if not isinstance(optimizer, Fp32MasterOptimizer):
         return False
@@ -1132,17 +1146,33 @@ def restore_masters(optimizer, checkpoint_path):
     if os.path.exists(mp):
         saved = torch.load(mp, map_location="cpu", weights_only=True)
         with torch.no_grad():
-            for m, s in zip(optimizer.masters, saved):
-                m.copy_(s.to(m.device))
+            for m, full in zip(optimizer.masters, saved):
+                full = full.to(m.device)
+                if hasattr(m, "to_local"):
+                    # Z1: m is a DTensor shard — copy this rank's slice of the full
+                    # tensor into the local shard (FSDP2 shard(0): rank-offset slice).
+                    local = m.to_local()
+                    n = local.shape[0]
+                    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                    m.to_local().copy_(full[rank * n:(rank + 1) * n].to(local.dtype))
+                else:
+                    m.copy_(full.to(m.dtype))
             for (_, p), m in zip(optimizer.trainable, optimizer.masters):
-                p.data.copy_(m.to(p.dtype))
-        rprint("Y4 MASTERS_RESTORE from %s (%d masters)" % (mp, len(saved)))
+                if hasattr(p, "to_local"):
+                    p.to_local().copy_(m.to_local().to(p.dtype))
+                else:
+                    p.data.copy_(m.to(p.dtype))
+        # Z3: restore inner AdamW momentum if present.
+        ip = os.path.join(checkpoint_path, "inner_state.pt")
+        if os.path.exists(ip):
+            optimizer.inner.load_state_dict(torch.load(ip, map_location="cpu", weights_only=True))
+        rprint("Z1 MASTERS_RESTORE FULL masters + inner momentum from %s (%d)" % (mp, len(saved)))
         return True
-    # fallback: rebuild masters from restored shards (warn — momentum may be stale)
     with torch.no_grad():
         for (_, p), m in zip(optimizer.trainable, optimizer.masters):
-            m.copy_(p.detach().float())
-    rprint("Y4 MASTERS_RESTORE WARNING: masters.pt absent in %s — rebuilt masters "
+            src = p.to_local() if hasattr(p, "to_local") else p
+            (m.to_local() if hasattr(m, "to_local") else m).copy_(src.detach().float())
+    rprint("Z1 MASTERS_RESTORE WARNING: masters.pt absent in %s — rebuilt masters "
            "from restored shards (fp32 upcast)" % checkpoint_path)
     return False
 

@@ -165,7 +165,13 @@ def score_exact_components(model, tok, suite, device=None, component_kinds=None)
             if kind == "mcq" and it.get("choices"):
                 ch = it["choices"]
                 letters = "ABCD"
-                opts = "\n".join("%s. %s" % (letters[i], c) for i, c in enumerate(ch[:4]))
+                # Z2: choices may be a LIST (MMLU) or a DICT (CyberMetric {"A":..}).
+                # ch[:4] on a dict raises TypeError — handle both, enumerate letters.
+                if isinstance(ch, dict):
+                    keys = sorted(ch.keys())[:4]
+                    opts = "\n".join("%s. %s" % (k, ch[k]) for k in keys)
+                else:
+                    opts = "\n".join("%s. %s" % (letters[i], c) for i, c in enumerate(list(ch)[:4]))
                 base = "%s\n%s\nAnswer with a letter." % (base, opts)
             prompts.append(base)
         gens = batch_generate(model, tok, prompts, kind, device)
