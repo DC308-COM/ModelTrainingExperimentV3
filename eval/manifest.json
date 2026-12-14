@@ -634,5 +634,22 @@
   "val_texts": "audit_v2 val_texts.jsonl (2000 rows)",
   "selection_hash": "588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e",
   "consume_via": "--train-texts/--val-texts (T2; trainers do NOT re-sample when given)"
+ },
+ "quarantine_decisions": {
+  "policy": "ALL-KEEP",
+  "detail": "U6: decontam quarantine items (13-gram rate [0.1,0.5) OR run [50,100)) are KEPT and scored, flagged _quarantined=True in output; only hard_dropped (rate>=0.5 OR run>=100) excluded. Frozen-suite guard fails CLOSED on sha mismatch/missing file.",
+  "paraphrase": "quarantine [0.85,0.9) kept+flagged; >=0.9 dropped"
+ },
+ "replay_filtering": {
+  "source": "Wikipedia general (v3_replay_general.jsonl / audit_v2 replay_texts)",
+  "holdout_shelves": "none BY CONSTRUCTION (Wikipedia has no satellite/2600 shelves)",
+  "cve_ids": "none BY CONSTRUCTION (Wikipedia general prose carries no CVE ids)",
+  "conclusion": "U9: holdout + pre-cutoff filtering on the audited replay is a NO-OP BY CONSTRUCTION; documented here instead of dead filters. If the replay source ever changes, the selection_hash gate forces re-audit.",
+  "gate": "selection_hash binds the exact audited replay; source change -> hash mismatch -> abort"
+ },
+ "fp32_master_design": {
+  "decision": "U7 classic master-weight scheme (resolves SHODAN/Neuromancer contradiction)",
+  "detail": "MixedPrecisionPolicy(param_dtype=bf16) casts trainable FSDP shards to bf16; a naive fp32 upcast of shards is VOID. Fp32MasterOptimizer holds a separate fp32 MASTER copy of trainable params (1.326B*4B=5.3GB total, ~1.3GB/card); grads accumulated fp32; optimizer steps masters; after each step cast master->bf16 into the FSDP shard. Frozen base stays bf16 shards (memory unchanged).",
+  "T7_gate": "assert fp32 MASTER exists + master dtype fp32 (NOT shard dtype); print evidence at create_optimizer"
  }
 }

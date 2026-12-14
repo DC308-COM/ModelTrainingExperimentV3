@@ -223,21 +223,23 @@ def ram_preflight():
         # T6: non-rank0 meta-init (no weight load) but receives PLE (~38 GiB) +
         # buffers on HOST via broadcast_object_list(device=cpu).
         need = PLE_RECEIVE_GIB
-        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%.1f GiB, PLE-receive "
-               "budget need=%.1f GiB" % (RANK, avail if avail is not None else -1, need))
-        if avail is not None and avail < need:
+        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%s GiB, PLE-receive "
+               "budget need=%.1f GiB" % (RANK, avail if avail is not None else "UNKNOWN", need))
+        # U5: fail-CLOSED — missing/low MemAvailable hard-aborts, never warn-continue.
+        if avail is None or avail < need:
             raise RuntimeError(
-                "HOST-RAM PREFLIGHT ABORT rank%d: MemAvailable %.1f GiB < %.1f GiB "
-                "needed to receive the PLE CPU broadcast (T6)." % (RANK, avail, need))
+                "HOST-RAM PREFLIGHT ABORT rank%d: MemAvailable %s GiB < %.1f GiB "
+                "needed to receive the PLE CPU broadcast (T6/U5 fail-closed)."
+                % (RANK, avail if avail is not None else "UNKNOWN", need))
         return
-    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%.1f GiB need=%.1f GiB"
-           % (avail if avail is not None else -1, RAM_PREFLIGHT_GIB))
-    if avail is not None and avail < RAM_PREFLIGHT_GIB:
+    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%s GiB need=%.1f GiB"
+           % (avail if avail is not None else "UNKNOWN", RAM_PREFLIGHT_GIB))
+    if avail is None or avail < RAM_PREFLIGHT_GIB:
         raise RuntimeError(
-            "HOST-RAM PREFLIGHT ABORT: MemAvailable %.1f GiB < %.1f GiB needed "
-            "for the rank0 bf16 whole-model load + fp32 trainable upcast. Free "
-            "host RAM (pluto: stop strata + win11 VM) or load PLE straight to "
-            "CPU before retrying." % (avail, RAM_PREFLIGHT_GIB))
+            "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB < %.1f GiB needed "
+            "for the rank0 bf16 whole-model load + fp32 trainable upcast (U5 fail-closed). "
+            "Free host RAM (pluto: stop strata + win11 VM) or load PLE straight to CPU."
+            % (avail if avail is not None else "UNKNOWN", RAM_PREFLIGHT_GIB))
 
 
 def report_targets(model, lora_r):
@@ -494,10 +496,12 @@ def discover_ple_layers(model_path):
 def assert_merge_complete(corpus_path, marker=None):
     """Codex fix 6: holdout/decontam/frozen-manifest/training must ALL abort until
     the MERGE_QWEN4 DONE marker exists (merge still writing → partial corpus)."""
-    cands = ([marker] if marker else []) + [
-        os.path.join(os.path.dirname(os.path.abspath(corpus_path)), "MERGE_QWEN4_DONE"),
-        corpus_path + ".done",
-    ]
+    # U2: corpus_path may be None on the audited-files (--train-texts) path; the
+    # marker (default repo eval/MERGE_QWEN4_DONE) satisfies the gate then.
+    cands = ([marker] if marker else [])
+    if corpus_path:
+        cands += [os.path.join(os.path.dirname(os.path.abspath(corpus_path)), "MERGE_QWEN4_DONE"),
+                  corpus_path + ".done"]
     found = next((c for c in cands if c and os.path.exists(c)), None)
     if not found:
         raise RuntimeError(
@@ -1211,6 +1215,57 @@ class CadenceCallback(TrainerCallback, ExportableState):
                 control.should_training_stop = True
 
 
+class Fp32MasterOptimizer:
+    """U7 FP32-MASTER DESIGN (resolves SHODAN/Neuromancer): MixedPrecisionPolicy
+    (param_dtype=bf16) casts trainable FSDP shards to bf16, voiding a naive fp32
+    upcast. Classic master-weight scheme: optimizer holds a separate fp32 MASTER
+    copy of each trainable param (1.326B*4B=5.3GB total, ~1.3GB/card); grads
+    accumulated fp32; optimizer steps the masters; after each step cast master->
+    shard dtype (bf16) into the FSDP shard. Frozen base stays bf16 shards (memory
+    unchanged). T7 gate asserts fp32 MASTER exists + optimizer state dtype fp32."""
+    def __init__(self, model, optimizer_cls, lr, **kw):
+        import torch
+        self._torch = torch
+        self.trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        # fp32 MASTER copies (the authoritative weights).
+        self.masters = [p.detach().clone().float() for _, p in self.trainable]
+        for m in self.masters:
+            m.requires_grad_(True)
+        self.opt = optimizer_cls(self.masters, lr=lr, **kw)
+        self.shard_dtype = self.trainable[0][1].dtype if self.trainable else torch.bfloat16
+
+    @property
+    def param_groups(self):
+        return self.opt.param_groups
+
+    def zero_grad(self, set_to_none=True):
+        self.opt.zero_grad(set_to_none=set_to_none)
+        for _, p in self.trainable:
+            p.grad = None
+
+    def step(self, closure=None):
+        torch = self._torch
+        # copy FSDP-shard grads (fp32 reduce) into fp32 masters
+        for (_, p), m in zip(self.trainable, self.masters):
+            if p.grad is not None:
+                m.grad = p.grad.detach().float()
+        loss = self.opt.step(closure)
+        # cast master -> shard dtype into the FSDP shard
+        with torch.no_grad():
+            for (_, p), m in zip(self.trainable, self.masters):
+                p.data.copy_(m.to(p.dtype))
+        return loss
+
+    def state_dict(self):
+        return self.opt.state_dict()
+
+    def load_state_dict(self, sd):
+        self.opt.load_state_dict(sd)
+
+    def master_dtype(self):
+        return str(self.masters[0].dtype) if self.masters else "none"
+
+
 class WSDTrainer:
     """F8 (codex exact-pin): WSD (warmup_stable_decay) replaces cosine_with_min_lr.
     WITHDRAWN: the earlier T_max=2000 cosine spec — _get_cosine_schedule_with_warmup
@@ -1223,6 +1278,24 @@ class WSDTrainer:
     it explicitly → TypeError). Also _load_from_checkpoint (strict=False pruned
     full-FT resume; frozen base reloaded from original path). Mixin with SFTTrainer."""
     wsd_steps = 2500
+
+    def create_optimizer(self):
+        # U7: full_ft uses the classic fp32-MASTER scheme (Fp32MasterOptimizer);
+        # frozen base stays bf16 shards. LoRA path uses the default optimizer.
+        import torch
+        if getattr(self, "_full_ft", False) and self.optimizer is None:
+            self.optimizer = Fp32MasterOptimizer(
+                self.model, torch.optim.AdamW, lr=self.args.learning_rate,
+                weight_decay=self.args.weight_decay)
+            # T7 (U7 REDEFINED): assert fp32 MASTER exists + optimizer state fp32
+            # (NOT shard dtype). Print evidence.
+            md = self.optimizer.master_dtype()
+            rprint("T7_MASTER_GATE full_ft fp32 master dtype=%s n_masters=%d"
+                   % (md, len(self.optimizer.masters)))
+            if "float32" not in md:
+                raise RuntimeError("T7_MASTER_GATE FAIL: master dtype %s != fp32" % md)
+            return self.optimizer
+        return super().create_optimizer()
 
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
@@ -1295,16 +1368,23 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if getattr(self, "_decontamed", False):
             return
         import hashlib
-        # sha-verify against manifest if present
+        # U8: sha-verify ALL components RECURSIVELY (comp["file"] is a relative
+        # path, e.g. public_ood/x.jsonl — basename would miss nested files).
+        # U6: fail-CLOSED — missing file OR sha mismatch hard-aborts (never skip).
         man = os.path.join(self.frozen_suite_dir, "manifest.json") if self.frozen_suite_dir else None
         if man and os.path.exists(man):
             m = json.load(open(man))
             for name, comp in m.get("components", {}).items():
-                f = os.path.join(self.frozen_suite_dir, os.path.basename(comp["file"]))
-                if os.path.exists(f) and comp.get("sha256"):
+                f = os.path.join(self.frozen_suite_dir, comp["file"])
+                if not os.path.exists(f):
+                    raise RuntimeError("U6/U8: frozen suite %s file MISSING (%s) — fail-closed" % (name, f))
+                if comp.get("sha256"):
                     actual = hashlib.sha256(open(f, "rb").read()).hexdigest()
                     if actual != comp["sha256"]:
-                        raise RuntimeError("F3: frozen suite %s sha256 MISMATCH — not frozen" % name)
+                        raise RuntimeError("U6: frozen suite %s sha256 MISMATCH — not frozen" % name)
+            cutoff = m.get("knowledge_cutoff") or m.get("cutoff") or m.get("corpus_cutoff")
+        else:
+            cutoff = None
         # build train ngram index once from the selected training texts
         sc = self._runtime_scoring()
         texts = self.trainer.train_dataset["text"]
@@ -1312,8 +1392,29 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if idx is not None:
             for name in list(self.suite):
                 kept, quar, drop, stats = sc.decontaminate(self.suite[name], idx, sc.DECONTAM_NGRAM)
-                self.suite[name] = kept  # score decontaminated kept items only
-                rprint("F3 decontam %s: kept=%d quar=%d drop=%d" % (name, len(kept), len(quar), len(drop)))
+                # U6: quarantine items KEPT and scored (flagged), per manifest
+                # quarantine_decisions ALL-KEEP; only hard_dropped excluded.
+                for q in quar:
+                    q["_quarantined"] = True
+                self.suite[name] = kept + quar
+                rprint("F3 decontam %s: kept=%d quar=%d(KEPT,flagged) drop=%d"
+                       % (name, len(kept), len(quar), len(drop)))
+        # U4: suite-side cutoff enforcement — time_holdout_post items must be
+        # published AFTER cutoff (scored); pre items tagged in-window.
+        if cutoff:
+            for name in list(self.suite):
+                if name.startswith("time_holdout"):
+                    is_post = name.endswith("post")
+                    gated = []
+                    for it in self.suite[name]:
+                        pub = it.get("published") or it.get("pub_date") or ""
+                        post_cutoff = bool(pub) and pub > cutoff
+                        if is_post and not post_cutoff:
+                            continue  # post component: only post-cutoff items scored
+                        it["_cutoff_gate"] = "post" if post_cutoff else "pre"
+                        gated.append(it)
+                    self.suite[name] = gated
+                    rprint("U4 cutoff gate %s (cutoff %s): %d items" % (name, cutoff, len(gated)))
         self._decontamed = True
 
     def _runtime_scoring(self):
@@ -1470,9 +1571,11 @@ def main():
                     help="Expected sha256 of --frozen-eval; mismatch aborts.")
     ap.add_argument("--decontam-ngram", type=int, default=DECONTAM_NGRAM,
                     help="D10-iv n-gram overlap size (default 13).")
-    ap.add_argument("--merge-done-marker", default=None,
-                    help="Path to MERGE_QWEN4_DONE sentinel. Training/holdout/decontam "
-                         "ABORT until it exists (codex fix 6). Default: sibling of corpus.")
+    _default_marker = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "eval", "MERGE_QWEN4_DONE")
+    ap.add_argument("--merge-done-marker", default=_default_marker,
+                    help="U2: MERGE_QWEN4_DONE sentinel. Defaults to repo eval/MERGE_QWEN4_DONE "
+                         "(recorded); falls back to sibling of corpus. ABORT until it exists.")
     # S2: DEFAULT to repo eval/pre_cutoff_window_ids.json (hard-abort if missing);
     # absent flag no longer silently disables exclusion. --no-pre-cutoff opts out.
     _default_ids = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -1690,6 +1793,8 @@ def main():
             val_ds = train_ds.select(range(min(args.val_samples, len(train_ds))))
         holdout_counts_main, holdout_counts_replay, pre_cutoff_excluded = {}, {}, 0
         n_replay = 0  # replay already merged into audited train_texts
+        train_main = train_ds  # U1: define consistently (audited train = main+replay)
+        n_main = len(train_ds)
         import hashlib as _hl
         _prov = {f: _hl.sha256(open(f,"rb").read()).hexdigest() for f in
                  [args.train_texts, args.val_texts, args.replay_texts] if f and os.path.exists(f)}
@@ -1807,14 +1912,20 @@ def main():
     eval_dataset = build_val_by_domain(val_ds)
     # F2: general guard = held-out WIKIPEDIA 512 (true general domain), NOT security
     # val. NEW-1: general_512 as a dict KEY so EarlyStopping ticks once.
+    # U3: carve general val from AUDITED general replay/val files, NOT weighted
+    # main tail / security val slice (not true general domain).
     if args.general_val_corpus and os.path.exists(args.general_val_corpus):
         gds = load_dataset("json", data_files=args.general_val_corpus, split="train")
         general_512 = gds.select(range(min(args.val_eval_samples, len(gds))))
         rprint("GENERAL_GUARD using held-out Wikipedia %d chunks (true general)" % len(general_512))
+    elif args.replay_texts and os.path.exists(args.replay_texts):
+        gds = load_dataset("json", data_files=args.replay_texts, split="train")
+        general_512 = gds.select(range(min(args.val_eval_samples, len(gds))))
+        rprint("U3 GENERAL_GUARD: carved %d from audited general replay %s"
+               % (len(general_512), args.replay_texts))
     else:
-        general_512 = val_ds.select(range(min(args.val_eval_samples, len(val_ds))))
-        rprint("GENERAL_GUARD WARNING: no --general-val-corpus; falling back to security "
-               "val subset (NOT true general — wire Wikipedia 512 before launch)")
+        raise RuntimeError("U3 GENERAL_GUARD: need --general-val-corpus OR --replay-texts "
+                           "(audited Wikipedia general); security val slice is NOT general domain")
     if isinstance(eval_dataset, dict):
         eval_dataset["val_general_512"] = general_512
     else:
@@ -1913,6 +2024,7 @@ def main():
         **({"peft_config": lora} if (param_path == "lora" and not (use_fsdp and multi)) else {}),
     )
     trainer.wsd_steps = wsd_steps  # S5: per-instance (not class-definition closure)
+    trainer._full_ft = (param_path == "full_ft")  # U7: fp32-master scheme for full_ft
 
     # F15: broadcast rank0 full weights into the FSDP2 shards (accelerate skips
     # this on pre-wrapped roots). Re-apply PLE CPU afterwards — the broadcast puts
@@ -1951,23 +2063,17 @@ def main():
             ple_dev = next((str(p.device) for n, p in trainer.model.named_parameters()
                             if n.endswith(PLE_PARAM_SUFFIX)), "?")
             rprint("F15 broadcast done; PLE weight device=%s (must be cpu)" % ple_dev)
-            # T7 GATE-TIME CRITICAL ASSERT: under MixedPrecisionPolicy(param_dtype=
-            # bf16) the broadcast may cast trainable shards to bf16, VOIDING the
-            # fp32-master fix (F17). Print shard dtype for a trainable module; if
-            # bf16, hard-abort (must use param_dtype=fp32 + bf16 autocast instead).
+            # T7 (U7 REDEFINED): trainable FSDP shards are bf16 BY DESIGN under
+            # MixedPrecisionPolicy(param_dtype=bf16); the fp32 MASTER lives in the
+            # Fp32MasterOptimizer (classic master-weight scheme), NOT the shard.
+            # Print shard dtype as evidence; the fp32-master assertion runs at
+            # optimizer creation (WSDTrainer.create_optimizer T7 check below).
             if param_path == "full_ft":
                 _tr = next(((n, p) for n, p in trainer.model.named_parameters()
                             if p.requires_grad), None)
                 if _tr is not None:
-                    _n, _p = _tr
-                    _dt = str(_p.dtype)
-                    rprint("T7_DTYPE_GATE trainable shard %s dtype=%s" % (_n, _dt))
-                    if "bfloat16" in _dt or "float16" in _dt:
-                        raise RuntimeError(
-                            "T7_DTYPE_GATE FAIL: trainable shard cast to %s — fp32-master "
-                            "fix VOID (updates below ulp round to zero). Set fsdp2_wrap "
-                            "param_dtype=fp32 + bf16 autocast compute instead." % _dt)
-                    rprint("T7_DTYPE_GATE OK: fp32 master preserved")
+                    rprint("T7_SHARD_EVIDENCE trainable shard %s dtype=%s (bf16 expected; "
+                           "fp32 master in optimizer)" % (_tr[0], _tr[1].dtype))
 
     eff_global = batch_size * grad_accum * WORLD
     tp_local = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)

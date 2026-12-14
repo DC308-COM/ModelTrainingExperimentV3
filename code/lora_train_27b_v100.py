@@ -150,7 +150,8 @@ class LoRAPlusWSDTrainer(SFTTrainer):
 
 def main():
     ap = argparse.ArgumentParser(description="27B LoRA CPT on 3x V100 (NF4 fp16 DDP, NoRA+LoRA+)")
-    ap.add_argument("--corpus", required=True)
+    # U2: --corpus optional when --train-texts given (audited-files path).
+    ap.add_argument("--corpus", default=None)
     ap.add_argument("--train-texts", default=None, help="T2: audited train texts JSONL (main+replay)")
     ap.add_argument("--val-texts", default=None, help="T2: audited val texts JSONL")
     ap.add_argument("--replay-texts", default=None, help="T2: audited replay texts (provenance)")
@@ -184,7 +185,10 @@ def main():
     ap.add_argument("--pre-cutoff-ids", default=_default_ids,
                     help="S2: defaults to repo eval/pre_cutoff_window_ids.json (hard-abort if missing)")
     ap.add_argument("--no-pre-cutoff", dest="pre_cutoff_ids", action="store_const", const=None)
-    ap.add_argument("--merge-done-marker", default=None)
+    _default_marker = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "eval", "MERGE_QWEN4_DONE")
+    ap.add_argument("--merge-done-marker", default=_default_marker,
+                    help="U2: defaults to repo eval/MERGE_QWEN4_DONE (recorded sentinel)")
     ap.add_argument("--audited-selection-hash", default=None)
     ap.add_argument("--shelf-weights", default=None)
     ap.add_argument("--replay-corpus", default=None)
@@ -198,6 +202,9 @@ def main():
     ap.add_argument("--gsm8k-val", default=None)
     ap.add_argument("--frozen-suite-dir", default=None)
     args = ap.parse_args()
+    # U2: --corpus required UNLESS audited --train-texts given.
+    if not args.train_texts and not args.corpus:
+        raise SystemExit("U2: provide --corpus OR --train-texts (audited selection files)")
 
     # ND-6: import shared D10 helpers from the 35B trainer (same dir).
     import importlib.util
@@ -261,6 +268,7 @@ def main():
         train_ds = load_dataset("json", data_files=args.train_texts, split="train")
         val_ds = (load_dataset("json", data_files=args.val_texts, split="train")
                   if args.val_texts else train_ds.select(range(min(args.val_samples, len(train_ds)))))
+        train_main = train_ds  # U1: define consistently in both branches
         rprint("T2 CONSUME audited selection train=%d val=%d" % (len(train_ds), len(val_ds)))
     else:
         ds = load_dataset("json", data_files=args.corpus, split="train")
@@ -293,12 +301,19 @@ def main():
     _shared.assert_selection_hash(train_ds["text"], args.audited_selection_hash,
                                   allow_missing=args.time_step)
     # General guard: held-out Wikipedia 512 (true general domain), dict eval key.
+    # U3: carve from the AUDITED general replay/val files, NOT the weighted main
+    # tail / security val slice (that is not true general domain).
     if args.general_val_corpus and os.path.exists(args.general_val_corpus):
         gds = load_dataset("json", data_files=args.general_val_corpus, split="train")
         general_512 = gds.select(range(min(512, len(gds))))
+    elif args.replay_texts and os.path.exists(args.replay_texts):
+        # audited Wikipedia general replay is the true-general source
+        gds = load_dataset("json", data_files=args.replay_texts, split="train")
+        general_512 = gds.select(range(min(512, len(gds))))
+        rprint("U3 GENERAL_GUARD: carved 512 from audited general replay %s" % args.replay_texts)
     else:
-        general_512 = val_ds.select(range(min(512, len(val_ds))))
-        rprint("GENERAL_GUARD WARNING: no --general-val-corpus; using val slice (not true general)")
+        raise RuntimeError("U3 GENERAL_GUARD: need --general-val-corpus OR --replay-texts "
+                           "(audited Wikipedia general); security val slice is NOT general domain")
     eval_dataset = {"val_all": val_ds, "val_general_512": general_512}
     # R4: wire --gsm8k-val (GSM8K accuracy general-control eval key).
     if args.gsm8k_val and os.path.exists(args.gsm8k_val):

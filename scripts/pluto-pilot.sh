@@ -29,9 +29,11 @@ grep -q "dataloader_num_workers=0" "$TRAIN" || { echo "FAIL workers!=0"; exit 1;
 echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, audited files present, workers=0)"
 
 # T2: consume audited selection files (no re-sampling); selection_hash over them.
-COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --general-val-corpus $GENERAL_VAL \
-  --model-path $BASE --audited-selection-hash $SEL_HASH --seq-len 1024 --batch-size 1 --grad-accum 3 \
-  --eval-steps 50 --save-steps 50 --seed 42"
+# U3: --replay-texts (audited Wikipedia general) feeds the general_512 carve fallback.
+REPLAY_TEXTS="${REPLAY_TEXTS:-$HOME/corpus-work/v3_replay_general.jsonl}"
+COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --replay-texts $REPLAY_TEXTS \
+  --general-val-corpus $GENERAL_VAL --model-path $BASE --audited-selection-hash $SEL_HASH \
+  --seq-len 1024 --batch-size 1 --grad-accum 3 --eval-steps 50 --save-steps 50 --seed 42"
 
 echo "=== N10 HERETIC BASE RE-BASELINE (before arms) ==="
 # TODO: base eval (val PPL + OOD subset + GSM8K) on the Heretic base, record baseline.
