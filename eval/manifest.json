@@ -14,13 +14,13 @@
   "time_holdout_post": {
    "file": "time_holdout_post.jsonl",
    "count": 200,
-   "sha256": "71d37b501976b84533e03cd1f2cb09a5a16c3e3b7c42d1cab33d8d533c634463",
+   "sha256": "ad6ea564bc3188b60d9a148b7e22369758b997acbd484a644130643d66d922a4",
    "source": "NVD CVEs published 2026-11-20..12-13 (strictly post-cutoff), spread"
   },
   "time_holdout_pre": {
    "file": "time_holdout_pre.jsonl",
    "count": 200,
-   "sha256": "f5630b27a6b57a7df43cb8abe22b4bd38cbe6a68b80084ddab9bf84361490c66",
+   "sha256": "7958d05afd5dc4d75a953e8d7c71f25e38511d0c2749eeb5d83e7881c6bb66a6",
    "source": "NVD CVEs published 2026-09-01..11-19 (90-day pre-cutoff window, excluded from training)"
   },
   "public_ood/cybermetric_500": {
@@ -527,5 +527,96 @@
   "resource_gate": "SATISFIED",
   "checked": "2026-12-14 akclark-72",
   "pilot_script": "scripts/pluto-pilot.sh (prepared, syntax-OK, gated)"
+ },
+ "selection_hash": "588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e",
+ "audit_v2": {
+  "selection_hash": "588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e",
+  "n_train": 39992,
+  "index_grams": 16664632,
+  "decontam_by_component": {
+   "novel_reasoning": {
+    "total": 500,
+    "kept": 500,
+    "quarantined": 0,
+    "hard_dropped": 0,
+    "old_hard_dropped": null
+   },
+   "time_holdout_post": {
+    "total": 200,
+    "kept": 180,
+    "quarantined": 20,
+    "hard_dropped": 0,
+    "old_hard_dropped": null
+   },
+   "time_holdout_pre": {
+    "total": 200,
+    "kept": 193,
+    "quarantined": 5,
+    "hard_dropped": 2,
+    "old_hard_dropped": null
+   },
+   "public_ood/gsm8k_test": {
+    "total": 1319,
+    "kept": 1319,
+    "quarantined": 0,
+    "hard_dropped": 0,
+    "old_hard_dropped": null
+   },
+   "public_ood/secqa_v2_test": {
+    "total": 100,
+    "kept": 0,
+    "quarantined": 0,
+    "hard_dropped": 100,
+    "old_hard_dropped": null
+   },
+   "public_ood/math_subset500": {
+    "total": 500,
+    "kept": 428,
+    "quarantined": 0,
+    "hard_dropped": 72,
+    "old_hard_dropped": null
+   },
+   "public_ood/mmlu_security_studies": {
+    "total": 245,
+    "kept": 134,
+    "quarantined": 0,
+    "hard_dropped": 111,
+    "old_hard_dropped": null
+   },
+   "public_ood/mmlu_computer_security": {
+    "total": 100,
+    "kept": 50,
+    "quarantined": 0,
+    "hard_dropped": 50,
+    "old_hard_dropped": null
+   },
+   "public_ood/math_clean428": {
+    "total": 428,
+    "kept": 428,
+    "quarantined": 0,
+    "hard_dropped": 0,
+    "old_hard_dropped": null
+   },
+   "public_ood/cybermetric_500": {
+    "total": 500,
+    "kept": 307,
+    "quarantined": 2,
+    "hard_dropped": 191,
+    "old_hard_dropped": null
+   }
+  },
+  "paraphrase": {
+   "model": "sentence-transformers/all-MiniLM-L6-v2",
+   "window_truncation": 256,
+   "checked": 3539,
+   "kept": 3539,
+   "quarantined": 0,
+   "dropped": 0,
+   "cos_dist": {
+    "min": 0.2158,
+    "max": 0.8093
+   }
+  },
+  "note": "REAL selection (weighted-sampled main + Wikipedia replay dedup, holdout+pre-cutoff filtered); old (audit_v1 prefix-select+security replay) vs new rates recorded per component."
  }
 }

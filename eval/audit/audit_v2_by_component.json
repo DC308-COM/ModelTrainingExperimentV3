@@ -1,0 +1,72 @@
+{
+ "novel_reasoning": {
+  "total": 500,
+  "kept": 500,
+  "quarantined": 0,
+  "hard_dropped": 0,
+  "old_hard_dropped": null
+ },
+ "time_holdout_post": {
+  "total": 200,
+  "kept": 180,
+  "quarantined": 20,
+  "hard_dropped": 0,
+  "old_hard_dropped": null
+ },
+ "time_holdout_pre": {
+  "total": 200,
+  "kept": 193,
+  "quarantined": 5,
+  "hard_dropped": 2,
+  "old_hard_dropped": null
+ },
+ "public_ood/gsm8k_test": {
+  "total": 1319,
+  "kept": 1319,
+  "quarantined": 0,
+  "hard_dropped": 0,
+  "old_hard_dropped": null
+ },
+ "public_ood/secqa_v2_test": {
+  "total": 100,
+  "kept": 0,
+  "quarantined": 0,
+  "hard_dropped": 100,
+  "old_hard_dropped": null
+ },
+ "public_ood/math_subset500": {
+  "total": 500,
+  "kept": 428,
+  "quarantined": 0,
+  "hard_dropped": 72,
+  "old_hard_dropped": null
+ },
+ "public_ood/mmlu_security_studies": {
+  "total": 245,
+  "kept": 134,
+  "quarantined": 0,
+  "hard_dropped": 111,
+  "old_hard_dropped": null
+ },
+ "public_ood/mmlu_computer_security": {
+  "total": 100,
+  "kept": 50,
+  "quarantined": 0,
+  "hard_dropped": 50,
+  "old_hard_dropped": null
+ },
+ "public_ood/math_clean428": {
+  "total": 428,
+  "kept": 428,
+  "quarantined": 0,
+  "hard_dropped": 0,
+  "old_hard_dropped": null
+ },
+ "public_ood/cybermetric_500": {
+  "total": 500,
+  "kept": 307,
+  "quarantined": 2,
+  "hard_dropped": 191,
+  "old_hard_dropped": null
+ }
+}
