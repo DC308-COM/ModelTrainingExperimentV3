@@ -240,19 +240,22 @@ def ram_preflight():
                 "per-host aggregate PLE receive (Z4: %d colocated ranks; U5 fail-closed)."
                 % (RANK, avail if avail is not None else "UNKNOWN", need, WORLD))
         return
-    # V8: rank0 SENDER also pickles the PLE table for the CPU broadcast (+~38 GiB
-    # transient sender-side pickle buffer) when multi-rank.
-    need0 = RAM_PREFLIGHT_GIB + (SENDER_PICKLE_GIB if WORLD > 1 else 0.0)
-    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%s GiB need=%.1f GiB "
-           "(load %.1f + sender-pickle %.1f)"
+    # A3: per-host AGGREGATE peak = rank0_peak (bf16 load + fp32 upcast) + (W-1)
+    # non-rank0 PLE receives (colocated ranks share host RAM). rank0 model.to(meta)
+    # + del original_sd BEFORE PLE broadcast frees the rank0 full-SD residual, so
+    # the host peak is rank0_peak + (W-1)*PLE_RECEIVE (not 108 + W*38 double-count).
+    # Host-RAM figure SOURCE: /proc/meminfo MemAvailable (host_ram_gib reads it).
+    need0 = RAM_PREFLIGHT_GIB + (WORLD - 1) * PLE_RECEIVE_GIB
+    rprint("RAM_PREFLIGHT rank0 (full load): MemAvailable=%s GiB [source /proc/meminfo] "
+           "need=%.1f GiB = rank0_peak %.1f + (W-1=%d)*PLE_RECEIVE %.1f (A3 aggregate)"
            % (avail if avail is not None else "UNKNOWN", need0, RAM_PREFLIGHT_GIB,
-              SENDER_PICKLE_GIB if WORLD > 1 else 0.0))
+              WORLD - 1, PLE_RECEIVE_GIB))
     if avail is None or avail < need0:
         raise RuntimeError(
-            "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB < %.1f GiB needed "
-            "for rank0 bf16 load + fp32 upcast + V8 sender-pickle buffer (U5 fail-closed). "
+            "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB (source /proc/meminfo) < %.1f GiB "
+            "per-host aggregate = rank0_peak %.1f + (W-1)*PLE_RECEIVE %.1f (A3/U5 fail-closed). "
             "Free host RAM (pluto: stop strata + win11 VM) or load PLE straight to CPU."
-            % (avail if avail is not None else "UNKNOWN", need0))
+            % (avail if avail is not None else "UNKNOWN", need0, RAM_PREFLIGHT_GIB, PLE_RECEIVE_GIB))
 
 
 def report_targets(model, lora_r):
@@ -1082,11 +1085,21 @@ class TrainableOnlySave(TrainerCallback):
                                "filter miss) — refusing to delete full artifacts at %s" % ckpt)
         save_file(keep, os.path.join(ckpt, "trainable_only.safetensors"), metadata={"format": "pt"})
         torch.save(keep, os.path.join(ckpt, "pytorch_model_fsdp.bin"))
+        # A4 (SURV-1): ALSO write the pruned trainable artifact under the STANDARD
+        # name model.safetensors + a weight index so load_best_model_at_end / standard
+        # reload paths FIND the best checkpoint (custom-only names broke best-reload).
+        save_file(keep, os.path.join(ckpt, "model.safetensors"), metadata={"format": "pt"})
+        _total = sum(v.numel() * v.element_size() for v in keep.values())
+        json.dump({"metadata": {"total_size": _total},
+                   "weight_map": {k: "model.safetensors" for k in keep}},
+                  open(os.path.join(ckpt, "model.safetensors.index.json"), "w"))
         # F5/F6: delete the FULL FSDP model artifacts after the pruned save; KEEP
         # optimizer/scheduler/rng/trainer_state/config/training_args + pruned files.
         keep_names = {"trainable_only.safetensors", "pytorch_model_fsdp.bin",
+                      "model.safetensors", "model.safetensors.index.json",
                       "optimizer.bin", "scheduler.pt", "rng_state.pth",
-                      "trainer_state.json", "config.json", "training_args.bin", "scaler.pt"}
+                      "trainer_state.json", "config.json", "training_args.bin", "scaler.pt",
+                      "masters.pt", "inner_state.pt", "phase.json"}
         removed = 0
         for fn in os.listdir(ckpt):
             fp = os.path.join(ckpt, fn)
@@ -1124,14 +1137,24 @@ class MastersSaveCallback(TrainerCallback):
             if hasattr(t, "full_tensor"):
                 t = t.full_tensor()  # collective gather across ranks
             full_masters.append(t.cpu())
+        # A2: inner AdamW momentum (exp_avg/exp_avg_sq) are ALSO FSDP2 DTensor shards
+        # — gather full_tensor() COLLECTIVELY (same bug class as masters, rank0-local
+        # shard would lose other ranks' momentum). All ranks call before rank0 saves.
+        inner_sd = opt.inner.state_dict()
+        full_inner = {"param_groups": inner_sd["param_groups"], "state": {}}
+        for pid, st in inner_sd["state"].items():
+            full_inner["state"][pid] = {}
+            for k, v in st.items():
+                if torch.is_tensor(v) and hasattr(v, "full_tensor"):
+                    v = v.full_tensor()  # collective gather
+                full_inner["state"][pid][k] = v.cpu() if torch.is_tensor(v) else v
         if not self.trainer.accelerator.is_main_process:
             return
         ckpt = os.path.join(args.output_dir, "checkpoint-%d" % state.global_step)
         os.makedirs(ckpt, exist_ok=True)
         torch.save(full_masters, os.path.join(ckpt, "masters.pt"))
-        # Z3: inner AdamW momentum (outer .state is empty under FSDP2).
-        torch.save(opt.inner.state_dict(), os.path.join(ckpt, "inner_state.pt"))
-        rprint("MASTERS_SAVE step=%d wrote %d FULL fp32 masters + inner momentum → %s"
+        torch.save(full_inner, os.path.join(ckpt, "inner_state.pt"))
+        rprint("MASTERS_SAVE step=%d wrote %d FULL fp32 masters + FULL inner momentum → %s"
                % (state.global_step, len(full_masters), ckpt))
 
 
@@ -1162,11 +1185,25 @@ def restore_masters(optimizer, checkpoint_path):
                     p.to_local().copy_(m.to_local().to(p.dtype))
                 else:
                     p.data.copy_(m.to(p.dtype))
-        # Z3: restore inner AdamW momentum if present.
+        # A2: restore inner AdamW momentum — reshard FULL exp_avg/exp_avg_sq to each
+        # rank's local DTensor shard (same rank-offset slice as masters) before load.
         ip = os.path.join(checkpoint_path, "inner_state.pt")
         if os.path.exists(ip):
-            optimizer.inner.load_state_dict(torch.load(ip, map_location="cpu", weights_only=True))
-        rprint("Z1 MASTERS_RESTORE FULL masters + inner momentum from %s (%d)" % (mp, len(saved)))
+            full_inner = torch.load(ip, map_location="cpu", weights_only=True)
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            live_sd = optimizer.inner.state_dict()
+            for pid, st in full_inner["state"].items():
+                live_st = live_sd["state"].get(pid, {})
+                for k, v in st.items():
+                    if torch.is_tensor(v) and k in live_st and hasattr(live_st[k], "to_local"):
+                        local = live_st[k].to_local()
+                        n = local.shape[0]
+                        st[k] = v[rank * n:(rank + 1) * n].to(local.dtype)
+                    elif torch.is_tensor(v):
+                        st[k] = v
+            optimizer.inner.load_state_dict(full_inner)
+        rprint("Z1/A2 MASTERS_RESTORE FULL masters + FULL inner momentum (resharded) from %s (%d)"
+               % (mp, len(saved)))
         return True
     with torch.no_grad():
         for (_, p), m in zip(optimizer.trainable, optimizer.masters):
@@ -1918,9 +1955,16 @@ def main():
         from transformers import AutoConfig
         from accelerate import init_empty_weights
         _cfg = AutoConfig.from_pretrained(model_path)
+        # A1 SILENT CORRUPTION FIX: meta-init MUST match rank0's attn_implementation
+        # AND dtype. Dropping them -> non-rank0 SDPA while rank0 FA2 varlen under
+        # packing -> inconsistent losses/grads + cross-doc leakage. Set both.
+        _attn = load_kwargs.get("attn_implementation", "sdpa")
+        _cfg._attn_implementation = _attn
         with init_empty_weights():
-            model = Qwen4MoeForConditionalGeneration.from_config(_cfg)
-        rprint("rank%d meta-init from_config (no weight load)" % RANK)
+            model = Qwen4MoeForConditionalGeneration.from_config(
+                _cfg, attn_implementation=_attn, dtype=compute_dtype)
+        rprint("rank%d meta-init from_config (no weight load) attn=%s dtype=%s (A1 parity)"
+               % (RANK, _attn, compute_dtype))
     else:
         model = Qwen4MoeForConditionalGeneration.from_pretrained(model_path, **load_kwargs)
     peak, avail = host_ram_gib()
@@ -2322,6 +2366,16 @@ def main():
               % (RANK, float(loss),
                  torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else -1),
               flush=True)
+        # GATE GAP FIX (#3): exercise optimizer.step()+scheduler.step() >=2x at the
+        # gate so optimizer-path crashes (fp32-master/AdamW sm70) are caught HERE,
+        # not step 4 of a paid arm. Added to hard-stop checklist.
+        trainer.create_scheduler(num_training_steps=eff_max_steps, optimizer=trainer.optimizer)
+        for _ in range(2):
+            trainer.training_step(trainer.model, batch)
+            trainer.optimizer.step()
+            trainer.scheduler.step()
+            trainer.model.zero_grad(set_to_none=True)
+        rprint("GATE optimizer.step()+scheduler.step() x2 exercised (optimizer-path crash gate)")
         peak, avail = host_ram_gib()
         rprint("SETUP host_rss_peak=%.1f GiB MemAvailable=%.1f GiB"
                % (peak, avail if avail is not None else -1))

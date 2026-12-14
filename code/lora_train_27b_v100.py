@@ -136,11 +136,15 @@ class LoRAPlusWSDTrainer(SFTTrainer):
     def create_optimizer(self):
         if self.optimizer is None and self.loraplus_ratio > 1.0:
             import bitsandbytes as bnb
+            # HARD-STOP FIX (coordinator branch 1): PagedAdamW8bit unified-memory
+            # paging illegal-access on sm70/V100 (CUDA_LAUNCH_BLOCKING frame: ops.cu
+            # line 181 at optimizer.step). SWAP to NON-PAGED bnb AdamW8bit (states
+            # ~0.93GB, VRAM ~27.7GiB/card < 30 limit). Keep LoRA+ ratio4.
             self.optimizer = create_loraplus_optimizer(
-                model=self.model, optimizer_cls=bnb.optim.PagedAdamW8bit,
+                model=self.model, optimizer_cls=bnb.optim.AdamW8bit,
                 lr=self.args.learning_rate, loraplus_lr_ratio=self.loraplus_ratio,
                 weight_decay=self.args.weight_decay)
-            rprint("OPTIMIZER LoRA+ PagedAdamW8bit ratio=%.1f lr=%.2e"
+            rprint("OPTIMIZER LoRA+ NON-PAGED AdamW8bit ratio=%.1f lr=%.2e (sm70 paging fix)"
                    % (self.loraplus_ratio, self.args.learning_rate))
             return self.optimizer
         return super().create_optimizer()
@@ -419,6 +423,16 @@ def main():
         batch = {k: v.to(LOCAL_RANK) for k, v in batch.items() if torch.is_tensor(v)}
         for _ in range(2):
             trainer.training_step(trainer.model, batch)
+        # GATE GAP FIX (#3): exercise optimizer.step()+scheduler.step() at the gate
+        # (>=2x) so optimizer-path crashes (e.g. PagedAdamW8bit sm70 illegal access)
+        # are caught HERE, not step 4 of a paid arm.
+        trainer.create_scheduler(num_training_steps=args.max_steps, optimizer=trainer.optimizer)
+        for _ in range(2):
+            trainer.training_step(trainer.model, batch)
+            trainer.optimizer.step()
+            trainer.scheduler.step()
+            trainer.model.zero_grad(set_to_none=True)
+        rprint("GATE optimizer.step()+scheduler.step() x2 exercised (optimizer-path crash gate)")
         times = []
         for _ in range(5):
             torch.cuda.synchronize(); t1 = time.time()

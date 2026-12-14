@@ -158,7 +158,7 @@ def score_exact_components(model, tok, suite, device=None, component_kinds=None)
             results[name] = {"metric": "report_only", "value": None, "n": len(items),
                              "note": "Y2 memorization-confounded; excluded from scored suite"}
             continue
-        # Y2: MCQ prompts include choices + 'Answer with a letter' instruction.
+        # A5: per-KIND prompt builders (raw-text prompts score nothing for QA tasks).
         prompts = []
         for it in items:
             base = it.get("text") or it.get("question") or ""
@@ -166,13 +166,24 @@ def score_exact_components(model, tok, suite, device=None, component_kinds=None)
                 ch = it["choices"]
                 letters = "ABCD"
                 # Z2: choices may be a LIST (MMLU) or a DICT (CyberMetric {"A":..}).
-                # ch[:4] on a dict raises TypeError — handle both, enumerate letters.
                 if isinstance(ch, dict):
                     keys = sorted(ch.keys())[:4]
                     opts = "\n".join("%s. %s" % (k, ch[k]) for k in keys)
                 else:
                     opts = "\n".join("%s. %s" % (letters[i], c) for i, c in enumerate(list(ch)[:4]))
                 base = "%s\n%s\nAnswer with a letter." % (base, opts)
+            elif kind == "time_holdout":
+                # A5: QA prompt asking the SPECIFIC expected fields (field recall).
+                base = ("%s\n\nIdentify this vulnerability. State the affected product, "
+                        "version, vulnerability class, CWE ID, and fix version. "
+                        "Format: product: ..., version: ..., vulnerability: ..., "
+                        "CWE-..., fixed in: ..." % base)
+            elif kind == "gsm8k":
+                # A5: question + '#### numeric' instruction (parser reads after ####).
+                base = ("%s\nSolve step by step. End with the final numeric answer "
+                        "after ####." % base)
+            elif kind == "math":
+                base = ("%s\nSolve. Put the final answer in \\boxed{}." % base)
             prompts.append(base)
         gens = batch_generate(model, tok, prompts, kind, device)
         scores, errors = [], []
