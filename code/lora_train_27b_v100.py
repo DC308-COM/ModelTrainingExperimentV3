@@ -378,7 +378,7 @@ def main():
         lr_scheduler_type="warmup_stable_decay",
         lr_scheduler_kwargs={"num_decay_steps": max(1, int(0.15 * args.max_steps)),
                              "min_lr_ratio": 0.1, "decay_type": "cosine"},
-        warmup_ratio=0.03, fp16=True, bf16=False,
+        warmup_steps=max(1, int(0.03 * args.max_steps)), fp16=True, bf16=False,  # transformers 5.27.1: warmup_steps (warmup_ratio removed)
         max_length=args.seq_len, packing=False, dataset_text_field="text",
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="adamw_torch", logging_steps=10,
@@ -455,7 +455,7 @@ def main():
         trainer.args.max_steps = cooldown_start + num_decay
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
-        trainer.args.warmup_ratio = 0.0
+        trainer.args.warmup_steps = 0  # cooldown: no warmup (transformers 5.27.1 warmup_steps)
         trainer.wsd_steps = num_decay
         trainer.lr_scheduler = None
         trainer._cooldown_mode = True

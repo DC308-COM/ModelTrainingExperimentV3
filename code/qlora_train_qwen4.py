@@ -2174,7 +2174,7 @@ def main():
         # leaves full_ft ceiling-1000 with zero decay). warmup_ratio 0.03 relative.
         lr_scheduler_kwargs={"num_decay_steps": wsd_decay_steps,
                              "min_lr_ratio": 0.1, "decay_type": "cosine"},
-        warmup_ratio=0.03,  # D1 re-warm ~3% (KEPT against dissent)
+        warmup_steps=max(1, int(0.03 * eff_max_steps)),  # D1 re-warm ~3% (transformers 5.27.1: warmup_steps, warmup_ratio removed)
         max_grad_norm=1.0,  # full-FT grad clip
         weight_decay=0.01,  # full-FT 0..0.01
         bf16=bf16,
@@ -2437,7 +2437,7 @@ def main():
         trainer.args.lr_scheduler_type = "warmup_stable_decay"
         trainer.args.lr_scheduler_kwargs = {"num_decay_steps": num_decay,
                                             "min_lr_ratio": 0.1, "decay_type": "cosine"}
-        trainer.args.warmup_ratio = 0.0  # cooldown: no warmup, decay immediately
+        trainer.args.warmup_steps = 0  # cooldown: no warmup (transformers 5.27.1 warmup_steps)
         trainer.wsd_steps = num_decay    # horizon = cooldown_steps (instance override)
         trainer.lr_scheduler = None      # force rebuild for cooldown horizon
         trainer._cooldown_mode = True    # S3: rebuild scheduler after resume-from-best

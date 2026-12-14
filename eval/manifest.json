@@ -707,5 +707,17 @@
   "Y8": "27B raw replay dedup R11 parity",
   "Y9": "trainer/router_hook ref re-attach implemented post-restore",
   "Y10": "manifest scoring_routing caps/kinds/secqa report-only/ids==keys"
+ },
+ "n10_heretic_base_rebaseline": {
+  "val_ppl": 8.2358,
+  "val_n": 100,
+  "general_val_ppl": 6.5797,
+  "general_n": 64,
+  "gsm8k_acc": 0.0,
+  "gsm8k_n": 50,
+  "gsm8k_correct": 0,
+  "seq_len": 256,
+  "vram_peak_gib": 25.11,
+  "note": "N10 base reference BEFORE arms (seq256 standalone eval; fla fp32 states OOM at seq512/1024 on single V100). GSM8K 0/50 = abliterated Heretic base baseline (general guard primary = general_val PPL 6.58). Training pilot uses DDP+grad-checkpointing seq1024 (fit 23.57GiB smoke)."
  }
 }

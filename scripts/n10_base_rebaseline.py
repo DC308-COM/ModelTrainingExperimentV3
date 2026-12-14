@@ -17,7 +17,7 @@ ap.add_argument("--gsm8k", default=os.path.join(os.path.dirname(os.path.dirname(
 ap.add_argument("--val-n", type=int, default=200)
 ap.add_argument("--general-n", type=int, default=128)
 ap.add_argument("--gsm8k-n", type=int, default=100)
-ap.add_argument("--seq-len", type=int, default=1024)
+ap.add_argument("--seq-len", type=int, default=256)  # N10 eval seq256: fla kernel fp32 states fit V100 alongside NF4 base
 ap.add_argument("--out", default=os.path.expanduser("~/corpus-work/v3-lora-out/n10_baseline.json"))
 args = ap.parse_args()
 
@@ -29,6 +29,7 @@ bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                          bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
 model = AutoModelForCausalLM.from_pretrained(args.base, quantization_config=bnb,
                                              dtype=torch.float16, device_map={"": 0})
+model.config.use_cache = False  # N10 PPL forward: no KV cache (saves V100 VRAM)
 model.eval()
 print("N10 base loaded %.1fs" % (time.time() - t0), flush=True)
 
