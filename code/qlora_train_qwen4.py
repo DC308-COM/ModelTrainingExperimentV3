@@ -339,6 +339,38 @@ def trainable_state_dict(model):
     return sd
 
 
+def soup_delta_w(checkpoint_dirs, lora=True):
+    """NEON #2: checkpoint soup done RIGHT. Averaging lora_A and lora_B files
+    separately is WRONG (bilinear cross-terms corrupt B@A). Correct soup =
+    average DeltaW = B@A across top cooldown checkpoints. For LoRA: load each
+    ckpt's lora_A/lora_B per target, compute B@A, average the DeltaW. For full_ft:
+    average the trainable weights directly (linear, no bilinear issue). Returns
+    {module_name: averaged_DeltaW} (LoRA) or averaged state dict (full_ft).
+    Merge into base at delivery (exact) or SVD-truncate to rank r if an adapter
+    file is required. NEVER average A/B files separately."""
+    import torch
+    from safetensors.torch import load_file
+    if not lora:
+        sds = [load_file(os.path.join(d, "trainable_only.safetensors")) for d in checkpoint_dirs]
+        keys = sds[0].keys()
+        return {k: sum(sd[k].float() for sd in sds) / len(sds) for k in keys}
+    # LoRA: pair lora_A/lora_B by base module, compute B@A, average DeltaW
+    delta_sum, count = {}, {}
+    for d in checkpoint_dirs:
+        sd = load_file(os.path.join(d, "adapter_model.safetensors"))
+        a_keys = [k for k in sd if k.endswith("lora_A.weight")]
+        for ak in a_keys:
+            base = ak[:-len("lora_A.weight")]
+            bk = base + "lora_B.weight"
+            if bk not in sd:
+                continue
+            A, B = sd[ak].float(), sd[bk].float()
+            dw = B @ A  # DeltaW = B@A (rank-r update)
+            delta_sum[base] = delta_sum.get(base, 0) + dw
+            count[base] = count.get(base, 0) + 1
+    return {base: delta_sum[base] / count[base] for base in delta_sum}
+
+
 def ple_wrapper_modules(model):
     """Codex fix 1: hook the WRAPPER class Qwen4MoeTextNGramEmbedding (module
     path ...ple.ple_embedding), NOT the nn.Embedding child (...ngram_embedding)."""
@@ -1268,6 +1300,11 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="NEW-4: opt-IN to resume from latest checkpoint. Default is "
                          "FRESH (no auto-resume); pass --resume to continue.")
+    ap.add_argument("--cooldown", action="store_true", default=True,
+                    help="NEON #1: mandatory cooldown continuation on early stop — "
+                         "resume best ckpt + short cosine decay (~12%% horizon) to "
+                         "min_lr before delivery; soups from this phase. --no-cooldown disables.")
+    ap.add_argument("--no-cooldown", dest="cooldown", action="store_false")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--model-path", default=None)
     # --- D1 replay (trainer-side; merge excludes combined* files) ---
@@ -1346,6 +1383,11 @@ def main():
                            % (args.save_steps, args.eval_steps))
     # Optimizer: full_ft single-card needs 8-bit/adafactor to fit (else NO-GO);
     # multi-rank full_ft + lora use adamw_torch (fp32 states shard comfortably).
+    # NEON #3: LoRA+ (create_loraplus_optimizer) is DDP-SMOKE-ONLY
+    # (lora_train_27b_v100.py) — it is not auto-wired in SFTTrainer and clashes
+    # with FSDP2 DTensor optimizer construction. Qwen4 FSDP2 path keeps plain
+    # AdamW fp32-master. NoRA is an init-time-only hypothesis (peft 0.22 nora_init
+    # = column norm at init, NOT dynamic; stability unverified) — paired pilot decides.
     if param_path == "full_ft" and not multi:
         optim = "adamw_bnb_8bit"
     else:
@@ -1770,6 +1812,33 @@ def main():
     fla_kernel_gate(packing)  # F22: verify fla hub kernel on the REAL train path too
     trainer.train(resume_from_checkpoint=resume)
 
+    # NEON #1: WSD decay is scheduled at the END of max_steps; an early stop exits
+    # at PEAK LR with zero cooldown. Mandatory COOLDOWN CONTINUATION: resume the
+    # best checkpoint and run a short cosine decay (~12% of intended horizon) to
+    # min_lr before delivery; soups/cooldown checkpoints come from THIS phase.
+    phase = "stable"
+    cooldown_ckpts = []
+    early_stopped = trainer.state.global_step < eff_max_steps
+    if early_stopped and args.cooldown:
+        phase = "cooldown"
+        num_decay = max(1, int(0.12 * eff_max_steps))
+        best = trainer.state.best_model_checkpoint
+        rprint("COOLDOWN early stop %d/%d; resume best %s, cosine decay %d steps to min_lr"
+               % (trainer.state.global_step, eff_max_steps, best, num_decay))
+        # Reconfigure for a short cosine-decay continuation from the best ckpt.
+        # TODO(live-verify): scheduler sized to num_decay (cosine_with_min_lr),
+        # optimizer state restored from best, run num_decay steps, collect ckpts.
+        trainer.args.max_steps = trainer.state.global_step + num_decay
+        trainer.args.lr_scheduler_type = "cosine_with_min_lr"
+        trainer.args.lr_scheduler_kwargs = {"min_lr_rate": 0.1}
+        if best:
+            trainer.train(resume_from_checkpoint=best)
+        cooldown_ckpts = sorted(
+            (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
+             if d.startswith("checkpoint-")),
+            key=lambda p: int(p.rsplit("-", 1)[1]))[-3:]  # top-3 cooldown ckpts for soup
+        rprint("COOLDOWN done; top-3 cooldown ckpts for soup: %s" % cooldown_ckpts)
+
     best_ckpt = trainer.state.best_model_checkpoint
     if best_ckpt:
         keep_name = os.path.basename(best_ckpt.rstrip("/"))
@@ -1803,6 +1872,14 @@ def main():
             torch.distributed.barrier()
     else:
         trainer.save_model(args.final_dir)
+        # NEON #2: soup = average DeltaW=B@A across top cooldown ckpts (NOT A/B
+        # files). Merge into base at delivery (exact) or SVD-truncate to rank r.
+        if cooldown_ckpts:
+            dw = soup_delta_w(cooldown_ckpts, lora=True)
+            if RANK == 0:
+                torch.save(dw, os.path.join(args.final_dir, "soup_delta_w.pt"))
+                rprint("SOUP averaged DeltaW across %d cooldown ckpts → soup_delta_w.pt "
+                       "(merge into base at serve; never average A/B files)" % len(cooldown_ckpts))
     if RANK == 0:
         tok.save_pretrained(args.final_dir)
     if best_ckpt and os.path.isdir(best_ckpt) and param_path == "lora":
@@ -1916,6 +1993,9 @@ def main():
         "best_checkpoint": best_ckpt,
         "best_eval_loss": best_loss,
         "early_stopped": trainer.state.global_step < eff_max_steps,
+        "phase": phase,  # NEON #1: stable | cooldown
+        "cooldown_ckpts": cooldown_ckpts,
+        "soup_method": "average DeltaW=B@A across top cooldown ckpts (NEON #2; never A/B files)",
         "seed": args.seed,
         "output_dir": args.output_dir,
         "final_dir": args.final_dir,

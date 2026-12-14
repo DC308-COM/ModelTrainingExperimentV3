@@ -443,3 +443,28 @@ py3.12 (3.14 lacked torch/faiss wheels).
 The TB3 eGPU dock (VIKINYEE VK-Y900) is destined for **ceres** (Mac Pro Late
 2013, TB2) once the TB2→TB3 cable and P100 blower arrive (CJ, 2026-12-13).
 It is not on ronin28; do not plan local V100 training around it.
+
+## NEON round amendments (2026-12-14, 7 lanes; corrects prior adoptions)
+1. **WSD does NOT fix the early-stop horizon.** Decay is scheduled at the end of
+   max_steps; an early stop at 400/4000 exits at PEAK LR with zero cooldown.
+   Mandatory COOLDOWN CONTINUATION: on early stop, resume the best checkpoint and
+   run a short cosine decay (~12% of intended horizon) to min_lr before delivery;
+   soups/cooldown checkpoints come from THAT phase. meta logs phase=stable|cooldown.
+2. **Checkpoint soups:** averaging lora_A/lora_B files separately is WRONG
+   (bilinear cross-terms corrupt B@A). Correct soup = average DeltaW=B@A across
+   top cooldown checkpoints, merge into base at delivery (exact) or SVD-truncate
+   to rank r. Implemented at delivery (soup_delta_w); never average A/B files.
+3. **LoRA+ ONLY on the DDP smoke path** (lora_train_27b_v100.py):
+   create_loraplus_optimizer is not auto-wired in SFTTrainer and clashes with
+   FSDP2 DTensor optimizer construction. Qwen4 FSDP2 path keeps plain AdamW
+   fp32-master. NoRA is init-time-only hypothesis (peft 0.22 nora_init = column
+   norm at init, NOT dynamic; stability unverified) — paired pilot decides.
+4. **NF4 sm70 kernels UNVERIFIED:** v3-prep.sh adds an NF4 fwd/bwd smoke (bnb
+   4-bit linear + fp16 compute) beside the fla smoke, exit non-zero on failure.
+   Expect 25-29 GiB/card for r64 27B NF4 (NOT NEON's 18-22): unquantized
+   embeddings/vision + logits. VRAM gate at pilot.
+5. **ACKNOWLEDGED TRADEOFF:** the standalone 27B DDP smoke does NOT exercise the
+   FSDP2/multi-rank machinery Qwen4 will use; that live-verify happens at the
+   paid setup-only/time-step gate before the full run. Keep BOTH paths.
+EVA = highest-value technique for the hybrid arch (Proteus) but calibration-costly:
+pilot-only candidate, NOT in the smoke. DoRA/rsLoRA/Astra skipped (VRAM/LR/calibration).
