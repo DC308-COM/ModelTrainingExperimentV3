@@ -1,0 +1,12 @@
+{
+ "model": "all-MiniLM-L6-v2",
+ "window_truncation": 256,
+ "checked": 3117,
+ "kept": 3116,
+ "quarantined": 1,
+ "dropped": 0,
+ "cos_dist": {
+  "min": 0.2322,
+  "max": 0.8578
+ }
+}

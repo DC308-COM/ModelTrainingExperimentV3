@@ -1,0 +1,56 @@
+{
+ "novel_reasoning": {
+  "total": 500,
+  "keep": 500,
+  "quarantine": 0,
+  "hard_drop": 0
+ },
+ "time_holdout_post": {
+  "total": 200,
+  "keep": 182,
+  "quarantine": 18,
+  "hard_drop": 0
+ },
+ "time_holdout_pre": {
+  "total": 200,
+  "keep": 195,
+  "quarantine": 3,
+  "hard_drop": 2
+ },
+ "public/cybermetric_500": {
+  "total": 500,
+  "keep": 309,
+  "quarantine": 0,
+  "hard_drop": 191
+ },
+ "public/gsm8k_test": {
+  "total": 1319,
+  "keep": 1319,
+  "quarantine": 0,
+  "hard_drop": 0
+ },
+ "public/math_subset500": {
+  "total": 500,
+  "keep": 428,
+  "quarantine": 0,
+  "hard_drop": 72
+ },
+ "public/mmlu_computer_security": {
+  "total": 100,
+  "keep": 50,
+  "quarantine": 0,
+  "hard_drop": 50
+ },
+ "public/mmlu_security_studies": {
+  "total": 245,
+  "keep": 134,
+  "quarantine": 0,
+  "hard_drop": 111
+ },
+ "public/secqa_v2_test": {
+  "total": 100,
+  "keep": 0,
+  "quarantine": 0,
+  "hard_drop": 100
+ }
+}

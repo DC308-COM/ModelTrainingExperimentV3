@@ -1,0 +1,212 @@
+[
+ {
+  "id": "CVE-2026-136446",
+  "published": "2026-11-25",
+  "text": "CVE-2026-136446: A vulnerability has been found in JaguarJack catch-admin up to 5.4.1. This affects the function update of the file modules/Permissions/Http/Controllers/RolesController.php. The manipulation leads to dynamically-determined object attributes. The attack can be initiated remotely. The exploit has been disclosed to the public and may be used. The identifier of the patch is 3ae60d57ea6840bb33456596ad799b0a39ca94a2. It is recommended to apply a patch to fix this issue.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1905,
+  "_max_run": 12,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-138421",
+  "published": "2026-11-30",
+  "text": "CVE-2026-138421: A security vulnerability has been detected in youseries UReport up to 2.2.9. This affects the function saveReportFile of the file ureport2-console/src/main/java/com/bstek/ureport/console/designer/DesignerServletAction.java. Such manipulation of the argument File leads to cross site scripting. The attack may be launched remotely. The exploit has been disclosed publicly and may be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2029,
+  "_max_run": 9,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-138422",
+  "published": "2026-11-30",
+  "text": "CVE-2026-138422: A vulnerability was detected in youseries UReport up to 2.2.9. This impacts an unknown function of the file html-preview.html of the component HTML Preview. Performing a manipulation of the argument _u results in HTML injection. Remote exploitation of the attack is possible. The exploit is now public and may be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2222,
+  "_max_run": 14,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-138423",
+  "published": "2026-11-30",
+  "text": "CVE-2026-138423: A flaw has been found in youseries UReport up to 2.2.9. Affected is the function convertJson of the file ureport2-console/src/main/java/com/bstek/ureport/console/html/HtmlPreviewServletAction.java of the component Html Preview. Executing a manipulation can lead to HTML injection. The attack can be executed remotely. The exploit has been published and may be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2029,
+  "_max_run": 9,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-144740",
+  "published": "2026-12-04",
+  "text": "CVE-2026-144740: A weakness has been identified in yinMrsir chunyu-cms up to 1.1.0. Impacted is the function streamFile of the file Nest-server/src/modules/common/upload/upload.controller.ts of the component Video Stream Endpoint. Executing a manipulation of the argument fileName can lead to path traversal. The attack may be performed from remote. The exploit has been made available to the public and could be used for attacks. The vendor was contacted early about this disclosure but did not respond in any way.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2338,
+  "_max_run": 18,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-144741",
+  "published": "2026-12-04",
+  "text": "CVE-2026-144741: A security vulnerability has been detected in yinMrsir chunyu-cms up to 1.1.0. The affected element is the function JobService.analysisinvokeTarget of the file Nest-server/src/modules/monitor/job/job.service.ts of the component Monitor Job Module. The manipulation of the argument invokeTarget leads to code injection. It is possible to initiate the attack remotely. The exploit has been disclosed publicly and may be used. The vendor was contacted early about this disclosure but did not respond in any way.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1867,
+  "_max_run": 7,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150737",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150737: A flaw has been found in Tenda AC8 02.03.01.90_multi. The impacted element is an unknown function of the file /goform/setWifi. Executing a manipulation of the argument wifiSSID can lead to stack-based buffer overflow. It is possible to launch the attack remotely. The exploit has been published and may be used.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1087,
+  "_max_run": 5,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150744",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150744: A weakness has been identified in verot class.upload.php up to 1.1.2/2.1.6. Affected by this vulnerability is the function init of the file src/class.upload.php of the component SVG Handler. This manipulation causes cross site scripting. Remote exploitation of the attack is possible. The exploit has been made available to the public and could be used for attacks. Upgrading to version 1.1.3 and 2.1.7 addresses this issue. Patch name: b26bbd54114537bc21671fe570cc4077b086c483. Upgrading the affected component is recommended.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1266,
+  "_max_run": 10,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150745",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150745: A security vulnerability has been detected in hua1995116 webchat up to 2.2.0. Affected by this issue is some unknown functionality of the file config/jwt.js of the component JWT Authentication. Such manipulation leads to use of hard-coded cryptographic key\r . The attack can be executed remotely. The exploit has been disclosed publicly and may be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1343,
+  "_max_run": 9,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150748",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150748: A vulnerability was found in zhangbw409 library_manager_system f6c9d9c96bf5d2a32ef741daeaa29d80e6db166b/56514767a5207caf5e04c2cea379dfaa8cb5f00b. Impacted is the function updateAdmin of the file src/main/java/com/zbw/controller/AdminController.java. The manipulation results in cross-site request forgery. It is possible to launch the attack remotely. The exploit has been made public and could be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2542,
+  "_max_run": 8,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150749",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150749: A vulnerability was determined in zhangbw409 library_manager_system f6c9d9c96bf5d2a32ef741daeaa29d80e6db166b/56514767a5207caf5e04c2cea379dfaa8cb5f00b. The affected element is the function findAllBookCategory of the file src/main/resources/static/scripts/admin/showBooks.js of the component Admin Book Category Management. This manipulation of the argument categoryName causes cross site scripting. The attack can be initiated remotely. The exploit has been publicly disclosed and may be utilized. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2206,
+  "_max_run": 7,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150750",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150750: A vulnerability was identified in zhangbw409 library_manager_system f6c9d9c96bf5d2a32ef741daeaa29d80e6db166b/56514767a5207caf5e04c2cea379dfaa8cb5f00b. The impacted element is the function adminLogin of the file src/main/java/com/zbw/controller/AdminController.java. Such manipulation leads to session fixiation. The attack can be launched remotely. The exploit is publicly available and might be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.125,
+  "_max_run": 7,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150753",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150753: A weakness has been identified in Youseries UReport up to 2.2.9. This impacts the function buildStyle of the file ureport2-core/src/main/java/com/bstek/ureport/definition/ReportDefinition.java. Executing a manipulation of the argument font-family can lead to cross site scripting. The attack may be launched remotely. The exploit has been made available to the public and could be used for attacks. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2267,
+  "_max_run": 10,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150755",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150755: A vulnerability was detected in aligungr UERANSIM 3.3.0/3.4.0. Affected by this vulnerability is the function extractSliceInfoAndModifyPdu of the file src/gnb/ngap/nas.cpp. The manipulation results in uncaught exception. The attack can be executed remotely. The exploit is now public and may be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2586,
+  "_max_run": 15,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150757",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150757: A vulnerability has been found in Ali Irani Auto Upload Images up to 3.4.1. This affects the function isHostSafe of the file src/ImageUploader.php. Such manipulation leads to server-side request forgery. The attack may be performed from remote. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.14,
+  "_max_run": 5,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150767",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150767: A vulnerability was found in C4illin ConvertX up to 0.20.0. This vulnerability affects unknown code of the file src/services/user.ts. Performing a manipulation results in hard-coded credentials. It is possible to initiate the attack remotely. The exploit has been made public and could be used. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1379,
+  "_max_run": 7,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150768",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150768: A vulnerability was determined in Aklivity Zilla 2.6.0/2.7.1/2.8.4. This issue affects the function enterQualified_name of the file incubator/binding-pgsql/src/main/java/io/aklivity/zilla/runtime/binding/pgsql/parser/listener/SqlCreateZtableTopicListener.java of the component binding-risingwave. Executing a manipulation can lead to sql injection. It is possible to launch the attack remotely. The exploit has been publicly disclosed and may be utilized. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.2,
+  "_max_run": 7,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-150770",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150770: A security flaw has been discovered in EKKOLearnAI ekko-studio up to 0.8.41. The affected element is the function bootstrapDefaultSuperAdmin of the file packages/server/src/modules/studio/repositories/users-store.ts of the component Studio Authentication. The manipulation results in hard-coded credentials. The attack can be launched remotely. The exploit has been released to the public and may be used for attacks. The project was informed of the problem early through an issue report but has not responded yet.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.1892,
+  "_max_run": 9,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-13258",
+  "published": "2026-10-08",
+  "text": "CVE-2026-13258: IBM DataPower Gateway 10.5.0.0 through 10.5.0.22, 10.6.1 through 10.6.6, 10.6.0.0 through 10.6.0.10, and 11.0.0.0 through 11.0.0.2 is vulnerable to cross-site scripting. This vulnerability allows an authenticated user to embed arbitrary JavaScript code in the Web UI thus altering the intended functionality potentially leading to credentials disclosure within a trusted session.",
+  "suite": "time_holdout_pre",
+  "provenance": "NVD API 2.0, 90-day pre-cutoff window Sep1..Nov19, fetched 2026-12-13",
+  "_overlap_rate": 0.3594,
+  "_max_run": 23,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-14905",
+  "published": "2026-10-08",
+  "text": "CVE-2026-14905: IBM DataPower Gateway 10.5.0.0 through 10.5.0.22, 10.6.1 through 10.6.6, 10.6.0.0 through 10.6.0.10, and 11.0.0.0 through 11.0.0.2 is vulnerable to an XML external entity injection (XXE) attack when processing XML data. A remote attacker could exploit this vulnerability to expose sensitive information or consume memory resources.",
+  "suite": "time_holdout_pre",
+  "provenance": "NVD API 2.0, 90-day pre-cutoff window Sep1..Nov19, fetched 2026-12-13",
+  "_overlap_rate": 0.2931,
+  "_max_run": 17,
+  "_decontam": "quarantine"
+ },
+ {
+  "id": "CVE-2026-11936",
+  "published": "2026-10-08",
+  "text": "CVE-2026-11936: IBM Security Verify Access 10.0 through 10.0.9.2 and IBM Verify Identity Access 11.0 through 11.0.3\u00a0local management interface in certain configurations is vulnerable to cross-site scripting. This vulnerability allows an authenticated user to embed arbitrary JavaScript code in the Web UI thus altering the intended functionality potentially leading to credentials disclosure within a trusted session.",
+  "suite": "time_holdout_pre",
+  "provenance": "NVD API 2.0, 90-day pre-cutoff window Sep1..Nov19, fetched 2026-12-13",
+  "_overlap_rate": 0.4259,
+  "_max_run": 23,
+  "_decontam": "quarantine"
+ }
+]

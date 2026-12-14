@@ -1,0 +1,26 @@
+{
+ "eval_total": 3664,
+ "kept": 3117,
+ "quarantined": 21,
+ "hard_dropped": 526,
+ "ngram": 13,
+ "index_grams": 16576358,
+ "overlap_rate_dist": {
+  "min": 0.0,
+  "p50": 0.0,
+  "p90": 0.0,
+  "max": 0.7273
+ },
+ "max_run_dist": {
+  "min": 0,
+  "p50": 0,
+  "p90": 0,
+  "max": 23
+ },
+ "thresholds": {
+  "drop_rate": 0.5,
+  "drop_run": 100,
+  "quar_rate": 0.1,
+  "quar_run": 50
+ }
+}

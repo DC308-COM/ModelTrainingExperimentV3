@@ -1,0 +1,62 @@
+{
+ "mmlu_computer_security": {
+  "repo": "cais/mmlu",
+  "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+  "config": "computer_security",
+  "split": "test",
+  "count": 100,
+  "sha256": "a8809ebf3966115cb8731a4401c28e1fe15fd6f5fffaae666671b0cc0355ab96",
+  "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/mmlu_computer_security.jsonl",
+  "note": "MMLU security MCQ"
+ },
+ "mmlu_security_studies": {
+  "repo": "cais/mmlu",
+  "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+  "config": "security_studies",
+  "split": "test",
+  "count": 245,
+  "sha256": "4bcfa1ab91a586e127b9c65a1dcc061a2afd0838f6c5445d9e8f4569547be5d9",
+  "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/mmlu_security_studies.jsonl",
+  "note": "MMLU security MCQ"
+ },
+ "secqa_v2_test": {
+  "repo": "zefang-liu/secqa",
+  "revision": "d00a07484283be5602e2bae36dbefdaaf555a9fb",
+  "config": "secqa_v2",
+  "split": "test",
+  "count": 100,
+  "sha256": "790d90a600f39a6ff9d875e50efc6924c8a6c5e8cc3556bebb75ed726ede3422",
+  "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/secqa_v2_test.jsonl",
+  "note": "SecQA v2 MCQ"
+ },
+ "gsm8k_test": {
+  "repo": "openai/gsm8k",
+  "revision": "740312add88f781978c0658806c59bc2815b9866",
+  "config": "main",
+  "split": "test",
+  "count": 1319,
+  "sha256": "d93555850d8c0fc088bc1d081fbae2676875e65236e5a4346a772299bd8f884e",
+  "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/gsm8k_test.jsonl",
+  "note": "GSM8K math control"
+ },
+ "cybermetric_500": {
+  "repo": "tihanyin/CyberMetric",
+  "revision": "32759c2fa90274706219e1cf946cadff93da52e3",
+  "config": "CyberMetric-500-v1",
+  "split": "official",
+  "count": 500,
+  "sha256": "e92082d9ee0ab6675049ce7ed027099785c902490c93ed7c48e6e5505133cb6d",
+  "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/cybermetric_500.jsonl",
+  "note": "MCQ security"
+ },
+ "math_subset500": {
+  "repo": "EleutherAI/hendrycks_math",
+  "revision": "21a5633873b6a120296cce3e2df9d5550074f4a3",
+  "config": "algebra",
+  "split": "test[:500]",
+  "count": 500,
+  "sha256": "03509eee81a2cfac7158bea7c7b3f6c4d45f128d1f9f1580c851ce838765792b",
+  "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/math_subset500.jsonl",
+  "note": "MATH subset (EleutherAI mirror; hendrycks/competition_math disabled)"
+ }
+}

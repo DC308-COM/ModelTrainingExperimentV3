@@ -1,0 +1,15 @@
+[
+ {
+  "id": "CVE-2026-150746",
+  "published": "2026-12-13",
+  "text": "CVE-2026-150746: A vulnerability was detected in itsourcecode Laundry Management System 1.0. This affects an unknown part of the file /manage_inv.php. Performing a manipulation of the argument ID results in sql injection. The attack is possible to be carried out remotely. The exploit is now public and may be used.",
+  "suite": "time_holdout_post",
+  "provenance": "NVD API 2.0, spread Nov20..Dec13, fetched 2026-12-13",
+  "_overlap_rate": 0.0244,
+  "_max_run": 1,
+  "_decontam": "keep",
+  "_paraphrase_cos": 0.8578,
+  "_matched_row": 9681,
+  "_paraphrase": "quarantine"
+ }
+]

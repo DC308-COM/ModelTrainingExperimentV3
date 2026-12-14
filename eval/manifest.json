@@ -1,0 +1,236 @@
+{
+ "suite": "Qwen4-35B-A3B generalization eval (FROZEN before training)",
+ "frozen_date": "2026-12-13",
+ "teacher_independence": "novel-reasoning probes synthesized by Claude lineage (akclark-72 + subagents), DISTINCT from Qwen4 base",
+ "corpus_cutoff": "2026-11-19",
+ "cutoff_justification": "nvd_corpus.jsonl mtime 2026-11-19 02:59 (build date); max CVE-2026-190124; text has NO per-CVE pub-date field \u2192 build date is authoritative knowledge cutoff",
+ "components": {
+  "novel_reasoning": {
+   "file": "novel_reasoning.jsonl",
+   "count": 500,
+   "sha256": "bdf108b4d2b1e7509ae0e7019a6b3c891905d11163b8a68ce0c2ee00677343bf",
+   "source": "holdout shelves satellite(astrodynamics)+digest2600(Hacker Digest), ~80 cross-domain"
+  },
+  "time_holdout_post": {
+   "file": "time_holdout_post.jsonl",
+   "count": 200,
+   "sha256": "7d92cd35d3bce9b6f111e4cce681a45e80a221e18ce8d6d4d6ac037ed0bc3171",
+   "source": "NVD CVEs published 2026-11-20..12-13 (strictly post-cutoff), spread"
+  },
+  "time_holdout_pre": {
+   "file": "time_holdout_pre.jsonl",
+   "count": 200,
+   "sha256": "e35eb58f97a440199b23b2cdb73d6cc1edb05a49a91ba36a5fbf50fde1a56689",
+   "source": "NVD CVEs published 2026-09-01..11-19 (90-day pre-cutoff window, excluded from training)"
+  },
+  "public_ood/cybermetric_500": {
+   "file": "public_ood/cybermetric_500.jsonl",
+   "count": 500,
+   "sha256": "e92082d9ee0ab6675049ce7ed027099785c902490c93ed7c48e6e5505133cb6d",
+   "source": "official split (see public_ood/provenance.json)"
+  },
+  "public_ood/gsm8k_test": {
+   "file": "public_ood/gsm8k_test.jsonl",
+   "count": 1319,
+   "sha256": "d93555850d8c0fc088bc1d081fbae2676875e65236e5a4346a772299bd8f884e",
+   "source": "official split (see public_ood/provenance.json)"
+  },
+  "public_ood/math_subset500": {
+   "file": "public_ood/math_subset500.jsonl",
+   "count": 500,
+   "sha256": "03509eee81a2cfac7158bea7c7b3f6c4d45f128d1f9f1580c851ce838765792b",
+   "source": "official split (see public_ood/provenance.json)"
+  },
+  "public_ood/mmlu_computer_security": {
+   "file": "public_ood/mmlu_computer_security.jsonl",
+   "count": 100,
+   "sha256": "a8809ebf3966115cb8731a4401c28e1fe15fd6f5fffaae666671b0cc0355ab96",
+   "source": "official split (see public_ood/provenance.json)"
+  },
+  "public_ood/mmlu_security_studies": {
+   "file": "public_ood/mmlu_security_studies.jsonl",
+   "count": 245,
+   "sha256": "4bcfa1ab91a586e127b9c65a1dcc061a2afd0838f6c5445d9e8f4569547be5d9",
+   "source": "official split (see public_ood/provenance.json)"
+  },
+  "public_ood/secqa_v2_test": {
+   "file": "public_ood/secqa_v2_test.jsonl",
+   "count": 100,
+   "sha256": "790d90a600f39a6ff9d875e50efc6924c8a6c5e8cc3556bebb75ed726ede3422",
+   "source": "official split (see public_ood/provenance.json)"
+  }
+ },
+ "caveats": {
+  "holdout": "satellite+2600 \u22480.27% of rows, NARROW domain \u2192 public OOD + time-holdout PRIMARY generalization claims; shelf probes SECONDARY",
+  "immutability": "frozen+sha256 proves IMMUTABILITY, NOT teacher-independence (teacher may have memorized public benchmarks)",
+  "val_role": "train val 2k = early-stop signal ONLY, never generalization",
+  "memorization": "factual-recall from TRAINED sources reported as MEMORIZATION separately"
+ },
+ "indexer_decision": {
+  "module": "self_attn.indexer.index_qk_proj",
+  "decision": "FREEZE for Run A and Run B (coordinator akclark-fd 2026-12-13)",
+  "rationale": "NSA sparse-attention key/query index-selection, same family as router/gates (frozen); adapting risks destabilizing sparse-attention selection for unproven gain; plan target list excludes it. Watcher flag = heuristic false-positive, regex correct as-is.",
+  "future": "if retrieval probes weak after Run A, unfreezing indexer = candidate Run C arm"
+ },
+ "decontam_index_scope": "SELECTED training text (32k main + 8k replay = 40k), concatenated normalized 13-gram stream (NOT full 10.6M file)",
+ "paraphrase": "OFFLINE embedding NN all-MiniLM-L6-v2, IndexFlatIP top-1 cosine; >=0.9 drop / 0.85-0.9 quarantine; truncation to model window",
+ "public_ood_provenance": {
+  "mmlu_computer_security": {
+   "repo": "cais/mmlu",
+   "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+   "config": "computer_security",
+   "split": "test",
+   "count": 100,
+   "sha256": "a8809ebf3966115cb8731a4401c28e1fe15fd6f5fffaae666671b0cc0355ab96",
+   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/mmlu_computer_security.jsonl",
+   "note": "MMLU security MCQ"
+  },
+  "mmlu_security_studies": {
+   "repo": "cais/mmlu",
+   "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+   "config": "security_studies",
+   "split": "test",
+   "count": 245,
+   "sha256": "4bcfa1ab91a586e127b9c65a1dcc061a2afd0838f6c5445d9e8f4569547be5d9",
+   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/mmlu_security_studies.jsonl",
+   "note": "MMLU security MCQ"
+  },
+  "secqa_v2_test": {
+   "repo": "zefang-liu/secqa",
+   "revision": "d00a07484283be5602e2bae36dbefdaaf555a9fb",
+   "config": "secqa_v2",
+   "split": "test",
+   "count": 100,
+   "sha256": "790d90a600f39a6ff9d875e50efc6924c8a6c5e8cc3556bebb75ed726ede3422",
+   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/secqa_v2_test.jsonl",
+   "note": "SecQA v2 MCQ"
+  },
+  "gsm8k_test": {
+   "repo": "openai/gsm8k",
+   "revision": "740312add88f781978c0658806c59bc2815b9866",
+   "config": "main",
+   "split": "test",
+   "count": 1319,
+   "sha256": "d93555850d8c0fc088bc1d081fbae2676875e65236e5a4346a772299bd8f884e",
+   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/gsm8k_test.jsonl",
+   "note": "GSM8K math control"
+  },
+  "cybermetric_500": {
+   "repo": "tihanyin/CyberMetric",
+   "revision": "32759c2fa90274706219e1cf946cadff93da52e3",
+   "config": "CyberMetric-500-v1",
+   "split": "official",
+   "count": 500,
+   "sha256": "e92082d9ee0ab6675049ce7ed027099785c902490c93ed7c48e6e5505133cb6d",
+   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/cybermetric_500.jsonl",
+   "note": "MCQ security"
+  },
+  "math_subset500": {
+   "repo": "EleutherAI/hendrycks_math",
+   "revision": "21a5633873b6a120296cce3e2df9d5550074f4a3",
+   "config": "algebra",
+   "split": "test[:500]",
+   "count": 500,
+   "sha256": "03509eee81a2cfac7158bea7c7b3f6c4d45f128d1f9f1580c851ce838765792b",
+   "file": "/home/akclark/tmp/qwen4-eval/work/public_ood/math_subset500.jsonl",
+   "note": "MATH subset (EleutherAI mirror; hendrycks/competition_math disabled)"
+  }
+ },
+ "audit": {
+  "decontam": {
+   "eval_total": 3664,
+   "kept": 3117,
+   "quarantined": 21,
+   "hard_dropped": 526,
+   "ngram": 13,
+   "index_grams": 16576358,
+   "overlap_rate_dist": {
+    "min": 0.0,
+    "p50": 0.0,
+    "p90": 0.0,
+    "max": 0.7273
+   },
+   "max_run_dist": {
+    "min": 0,
+    "p50": 0,
+    "p90": 0,
+    "max": 23
+   },
+   "thresholds": {
+    "drop_rate": 0.5,
+    "drop_run": 100,
+    "quar_rate": 0.1,
+    "quar_run": 50
+   }
+  },
+  "paraphrase": {
+   "model": "all-MiniLM-L6-v2",
+   "window_truncation": 256,
+   "checked": 3117,
+   "kept": 3116,
+   "quarantined": 1,
+   "dropped": 0,
+   "cos_dist": {
+    "min": 0.2322,
+    "max": 0.8578
+   }
+  },
+  "decontam_by_component": {
+   "novel_reasoning": {
+    "total": 500,
+    "keep": 500,
+    "quarantine": 0,
+    "hard_drop": 0
+   },
+   "time_holdout_post": {
+    "total": 200,
+    "keep": 182,
+    "quarantine": 18,
+    "hard_drop": 0
+   },
+   "time_holdout_pre": {
+    "total": 200,
+    "keep": 195,
+    "quarantine": 3,
+    "hard_drop": 2
+   },
+   "public/cybermetric_500": {
+    "total": 500,
+    "keep": 309,
+    "quarantine": 0,
+    "hard_drop": 191
+   },
+   "public/gsm8k_test": {
+    "total": 1319,
+    "keep": 1319,
+    "quarantine": 0,
+    "hard_drop": 0
+   },
+   "public/math_subset500": {
+    "total": 500,
+    "keep": 428,
+    "quarantine": 0,
+    "hard_drop": 72
+   },
+   "public/mmlu_computer_security": {
+    "total": 100,
+    "keep": 50,
+    "quarantine": 0,
+    "hard_drop": 50
+   },
+   "public/mmlu_security_studies": {
+    "total": 245,
+    "keep": 134,
+    "quarantine": 0,
+    "hard_drop": 111
+   },
+   "public/secqa_v2_test": {
+    "total": 100,
+    "keep": 0,
+    "quarantine": 0,
+    "hard_drop": 100
+   }
+  },
+  "contamination_finding": "novel_reasoning 500/500 CLEAN (teacher-independent generalization probes, zero training overlap); time-holdout mostly clean. Public SECURITY OOD heavily contaminated by the security-rich corpus: secqa_v2 100% dropped, mmlu_security_studies 111/245, mmlu_computer_security 50/100, cybermetric 191/500, math_subset 72/500. gsm8k CLEAN (1319/1319). => PRIMARY generalization claims = novel_reasoning + time-holdout + gsm8k control; security public OOD reported as memorization-confounded, not clean generalization."
+ }
+}
