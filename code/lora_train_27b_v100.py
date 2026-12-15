@@ -175,6 +175,12 @@ class LoRAPlusWSDTrainer(SFTTrainer):
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        # L1: per-step NaN/Inf loss HARD STOP (fail-closed abort).
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        _shared.check_finite_loss(loss, self.state.global_step)
+        return loss
+
     def _load_optimizer_and_scheduler(self, checkpoint_path):
         # Y3 (replaces W2 filesystem-hide; rank-safe, no TOCTOU): load optimizer+
         # scheduler NORMALLY (momentum restored), THEN replace lr_scheduler with a
@@ -246,6 +252,8 @@ def main():
     ap.add_argument("--cooldown", action="store_true", default=True,
                     help="S1: cooldown continuation on early stop (resume best + decay to min_lr)")
     ap.add_argument("--no-cooldown", dest="cooldown", action="store_false")
+    ap.add_argument("--resume", action="store_true",
+                    help="L5: opt-in resume from latest checkpoint in --output-dir (LoRA, no masters)")
     _default_general = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                     "eval", "general_val.jsonl")
     ap.add_argument("--general-val-corpus", default=_default_general,
@@ -433,6 +441,7 @@ def main():
         # (exists pre-callback from dict-eval; ppl=exp(loss) monotone => identical argmin).
         metric_for_best_model="eval_val_general_512_loss", greater_is_better=False,
         report_to="none", seed=args.seed, ddp_find_unused_parameters=False,
+        ddp_timeout=7200,  # L6: belt-and-braces (long suite eval at save points)
         # PLUTO LAUNCH CHECKLIST (mandatory): dataloader_num_workers=0 — pluto
         # OOM-wedged once from 80 pt_data_worker forks x10GB (memory 2026-09-30).
         dataloader_num_workers=0, dataloader_persistent_workers=False,
@@ -440,6 +449,7 @@ def main():
     trainer = LoRAPlusWSDTrainer(model=model, args=sft, train_dataset=train_ds,
                                  eval_dataset=eval_dataset, processing_class=tok)
     # GeneralGuard BEFORE EarlyStopOnGeneral (shared metrics dict; general_512 PPL).
+    trainer.add_callback(_shared.NanInfGuardCallback())  # L1: NaN/Inf hard stop
     trainer.add_callback(GeneralGuardCallback(trainer))
     trainer.add_callback(EarlyStopOnGeneral(early_stopping_patience=args.patience,
                                             early_stopping_threshold=0.0))
@@ -499,6 +509,9 @@ def main():
         if _fcb is not None and RANK == 0 and _fcb.suite:
             _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
             _suite = dict(_fcb.suite); _kinds = dict(getattr(_fcb, "component_kinds", {}))
+            # L3: gate measurement includes ALL wired components (gsm8k_val + suite).
+            if _fcb.gsm8k_val:
+                _suite["gsm8k_val"] = _fcb.gsm8k_val; _kinds["gsm8k_val"] = "gsm8k"
             _t0 = time.time()
             _rt.score_exact_components(trainer.model, tok, _suite, component_kinds=_kinds,
                                        save_point_caps=_rt.SAVE_POINT_CAPS)
@@ -515,7 +528,14 @@ def main():
         rprint("TIME_STEP_DONE (eval overhead MEASURED per I4; eval every %d steps)" % args.eval_steps)
         return
 
-    trainer.train()
+    # L5: --resume opt-in parity (LoRA, no masters). Default FRESH; resume only with --resume.
+    _resume = None
+    if args.resume and os.path.isdir(args.output_dir):
+        _cks = sorted((os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
+                       if d.startswith("checkpoint-")), key=lambda p: int(p.rsplit("-", 1)[1]))
+        _resume = _cks[-1] if _cks else None
+        rprint("L5 RESUME from %s" % _resume)
+    trainer.train(resume_from_checkpoint=_resume)
 
     # Y9: re-attach trainer ref to callbacks restored from checkpoint (W4 from_state
     # reconstructs with trainer=None; refs not serializable). Code, not a comment.

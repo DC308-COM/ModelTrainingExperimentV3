@@ -632,6 +632,27 @@ def assert_merge_complete(corpus_path, marker=None):
             "telesto merge is still writing; holdout/decontam/frozen-manifest/training "
             "must wait. Place the sentinel in the corpus channel after MERGE_QWEN4 DONE."
             % (corpus_path, cands))
+    # L4: fail-CLOSED on CONTENT — when the sentinel is JSON carrying sha256 and a raw
+    # corpus_path exists, verify sha256(actual corpus) == sentinel['sha256']. Existence-
+    # only is permanently-open (a stale sentinel passes even if the corpus changed).
+    if corpus_path and os.path.exists(corpus_path):
+        try:
+            _sent = json.load(open(found))
+        except (ValueError, UnicodeDecodeError):
+            _sent = None
+        if isinstance(_sent, dict) and _sent.get("sha256"):
+            import hashlib
+            _h = hashlib.sha256()
+            with open(corpus_path, "rb") as _f:
+                for _chunk in iter(lambda: _f.read(1 << 20), b""):
+                    _h.update(_chunk)
+            _actual = _h.hexdigest()
+            if _actual != _sent["sha256"]:
+                raise RuntimeError("L4 MERGE GATE CONTENT ABORT: sha256(corpus)=%s != "
+                                   "sentinel sha256=%s — corpus changed since merge; "
+                                   "fail-closed (existence-only gate was permanently-open)"
+                                   % (_actual, _sent["sha256"]))
+            rprint("L4 MERGE_GATE content verified sha256=%s" % _actual[:16])
     rprint("MERGE_GATE ok marker=%s" % found)
 
 
@@ -1342,6 +1363,32 @@ def restore_masters(optimizer, checkpoint_path):
     return False
 
 
+class NanInfGuardCallback(TrainerCallback):
+    """L1: NaN/Inf HARD STOP (was declared but absent). on_step_end checks the logged
+    loss + grad_norm each logging step; non-finite -> raise/abort (fail-closed). The
+    per-step loss is ALSO checked in the training_step override (every step)."""
+    def on_step_end(self, args, state, control, **kwargs):
+        import math
+        if not state.log_history:
+            return
+        _last = state.log_history[-1]
+        for _k in ("loss", "grad_norm", "eval_loss"):
+            _v = _last.get(_k)
+            if _v is not None and not math.isfinite(float(_v)):
+                raise RuntimeError("L1 NaN/Inf HARD STOP: %s=%s non-finite at step %d "
+                                   "(fail-closed abort)" % (_k, _v, state.global_step))
+
+
+def check_finite_loss(loss, step):
+    """L1: per-step loss finiteness check (called from training_step override)."""
+    import math
+    _v = float(loss.detach().item()) if hasattr(loss, "detach") else float(loss)
+    if not math.isfinite(_v):
+        raise RuntimeError("L1 NaN/Inf HARD STOP: loss=%s non-finite at step %s "
+                           "(fail-closed abort)" % (_v, step))
+    return loss
+
+
 class RouterLoadHook:
     """Codex B: per-layer expert-load coefficient of variation + top-8 mass.
     Hook Qwen4MoeTextExperts.forward (top_k_index [tokens,8]) or TopKRouter;
@@ -1614,6 +1661,12 @@ class WSDTrainer:
     def create_scheduler(self, num_training_steps, optimizer=None):
         return super().create_scheduler(self.wsd_steps, optimizer=optimizer)
 
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        # L1: per-step NaN/Inf loss HARD STOP (fail-closed abort).
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        check_finite_loss(loss, self.state.global_step)
+        return loss
+
     def _load_optimizer_and_scheduler(self, checkpoint_path):
         # Y3 (replaces W2 filesystem-hide; fixes SHODAN-1 + Cerebex NEW-1 TOCTOU):
         # NO filesystem rename (rank-unsafe). Load optimizer+scheduler NORMALLY
@@ -1667,6 +1720,7 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         # V7: prebuilt decontam index from RAW selected texts (built in main() BEFORE
         # TRL preprocessing, rank0+broadcast); avoids rebuilding from processed data.
         self.train_index = train_index
+        self.gsm8k_val_path = gsm8k_val_path  # L3: source-path identity for dedupe
         self.gsm8k_val = []
         self.suite = {}
         self.best_gsm8k_acc = None
@@ -1795,52 +1849,52 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if self.gsm8k_val:
             suite["gsm8k_val"] = self.gsm8k_val
             kinds["gsm8k_val"] = "gsm8k"  # V2: gsm8k cap 512 + numeric parser
-        # K4: dedupe components by CONTENT sha (gsm8k_val + public_ood/gsm8k_test are the
-        # same content -> one component, one cap; was scoring gsm8k twice).
-        import hashlib as _hl
-        _seen_sha, _dedup = {}, {}
+        # L3: dedupe by SOURCE PATH identity (gsm8k_val file == public_ood/gsm8k_test file
+        # -> ONE component, one cap), NOT mutated-content sha (decontam mutates items so
+        # content sha would miss the dup). Resolve each component's source file path.
+        _src_map = {}
+        if self.frozen_suite_dir:
+            _man = os.path.join(self.frozen_suite_dir, "manifest.json")
+            if os.path.exists(_man):
+                for _cn, _cc in json.load(open(_man)).get("components", {}).items():
+                    _src_map[_cn] = os.path.realpath(os.path.join(self.frozen_suite_dir, _cc["file"]))
+        if self.gsm8k_val:
+            _src_map["gsm8k_val"] = os.path.realpath(self.gsm8k_val_path) if getattr(self, "gsm8k_val_path", None) else "gsm8k_val"
+        _seen_src, _dedup = {}, {}
         for _n, _items in suite.items():
-            _sha = _hl.sha256(json.dumps(_items, sort_keys=True).encode()).hexdigest()
-            if _sha in _seen_sha:
-                rprint("K4 DEDUPE component %s == %s (content sha) — skipped" % (_n, _seen_sha[_sha]))
+            _src = _src_map.get(_n, _n)  # fall back to name if no path
+            if _src in _seen_src:
+                rprint("L3 DEDUPE component %s == %s (source path %s) — skipped"
+                       % (_n, _seen_src[_src], _src))
                 continue
-            _seen_sha[_sha] = _n; _dedup[_n] = _items
+            _seen_src[_src] = _n; _dedup[_n] = _items
         suite = _dedup
         kinds = {k: v for k, v in kinds.items() if k in suite}
-        # I2/K2: branch by backend. DDP: rank0-only generate + broadcast scores (was 3x
-        # identical). FSDP2: ALL ranks generate (model.generate runs FSDP2 collectives;
-        # rank0-only would DEADLOCK on collective mismatch at first save) with I1 caps;
-        # scores identical, rank0 records. loss-eval dict stays all-rank (cheap forward).
+        # L2: ALL-RANK suite generation on BOTH backends (DDP+FSDP2); rank0 records scores.
+        # DELETES the rank0-only+broadcast branch (removes collective-mismatch, ddp_timeout
+        # margin, and trainer.model-identity risks at once; wall-time unchanged since ranks
+        # generate in parallel; I1 caps bound cost). loss-eval dict stays all-rank.
         import torch
         _is_main = self.trainer.accelerator.is_main_process
-        _is_fsdp = getattr(self.trainer.accelerator.state, "fsdp_plugin", None) is not None
+        _err = None
         scores = None
-        if _is_fsdp:
-            # K2 FSDP2: all ranks generate (collectives consistent), I1 caps applied.
-            try:
-                scores = rt.score_exact_components(self.trainer.model, tok, suite,
-                                                   component_kinds=kinds,
-                                                   save_point_caps=rt.SAVE_POINT_CAPS)
-            except Exception as e:
-                rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
-                raise
-        else:
-            # K2 DDP: rank0-only generate + broadcast scores.
-            if _is_main:
-                try:
-                    scores = rt.score_exact_components(self.trainer.model, tok, suite,
-                                                       component_kinds=kinds,
-                                                       save_point_caps=rt.SAVE_POINT_CAPS)
-                except Exception as e:
-                    rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
-                    scores = {"__systemic_error__": repr(e)}
-            if torch.distributed.is_initialized():
-                _obj = [scores]
-                torch.distributed.broadcast_object_list(_obj, src=0)  # DDP rank0 -> all
-                scores = _obj[0]
-            if scores and "__systemic_error__" in scores:
-                raise RuntimeError("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %s"
-                                   % scores["__systemic_error__"])
+        try:
+            scores = rt.score_exact_components(self.trainer.model, tok, suite,
+                                               component_kinds=kinds,
+                                               save_point_caps=rt.SAVE_POINT_CAPS)
+        except Exception as e:
+            _err = repr(e)
+        # L8: rank-CONSISTENT systemic error — all_gather error so ALL ranks raise together
+        # (no hang on FSDP2 collective mismatch; like the DDP broadcast-error flag).
+        if torch.distributed.is_initialized():
+            _errs = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(_errs, _err)
+            _any_err = next((x for x in _errs if x), None)
+            if _any_err:
+                raise RuntimeError("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed, "
+                                   "rank-consistent): %s" % _any_err)
+        elif _err:
+            raise RuntimeError("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %s" % _err)
         # Y2: record per-item parser errors (not swallowed) for audit.
         _perr = {k: v.get("parser_errors") for k, v in scores.items() if v.get("parser_errors")}
         if _perr:
@@ -2467,6 +2521,7 @@ def main():
         greater_is_better=False,
         report_to="none",
         seed=args.seed,
+        ddp_timeout=7200,  # L6: belt-and-braces (long suite eval at save points)
     )
 
     # WSDTrainer mixin: create_scheduler WSD (F8) + pruned full-FT resume override.
@@ -2497,24 +2552,28 @@ def main():
         # does not handle host-object broadcast reliably). All ranks must create it.
         # TODO(live-verify): gloo subgroup init at the gate on the 4-rank AWS path.
         gloo_cpu_group = torch.distributed.new_group(backend="gloo")
-        # NEON Bug #5 / K9: PLE PER-RANK DISK STREAMING (mmap safetensors shard-by-shard
-        # into each rank's CPU; NO broadcast/pickle). Replaces the gloo broadcast of the
-        # 38 GiB table (W*38 + pickle aggregate) with per-rank sequential mmap. Device
-        # hook unchanged. phase2 = W*38 + W*2 index = 160 <= 192 box (J1 satisfiable).
+        # NEON Bug #5 / K9/L7: PLE PER-RANK DISK STREAMING (NO broadcast/pickle).
+        # L7: rank0 assigns PLE FROM ple_sd (already captured from full_sd — NO duplicate
+        # disk load); del ple_sd right after. Ranks 1..N-1 mmap-stream from disk. Device
+        # hook unchanged. phase2 = W*38 + W*2 index = 160 <= 192 (rank0 no double-load).
         if args.ple_on_cpu:
-            ple_disk = load_ple_from_disk(model_path, PLE_PARAM_SUFFIX)
+            if RANK == 0:
+                _ple_src = {strip_wrapper_prefixes(k).replace("base_model.model.", ""): v
+                            for k, v in (ple_sd or {}).items()}
+            else:
+                _ple_src = load_ple_from_disk(model_path, PLE_PARAM_SUFFIX)  # ranks 1..N-1
             _matched = 0
             for n, p in trainer.model.named_parameters():
                 _cn = strip_wrapper_prefixes(n).replace("base_model.model.", "")
-                if _cn in ple_disk:
-                    p.data = ple_disk[_cn].to("cpu").contiguous()
+                if _cn in _ple_src:
+                    p.data = _ple_src[_cn].to("cpu").contiguous()
                     _matched += 1
             if _matched == 0:
-                raise RuntimeError("K9 PLE DISK STREAM: 0 PLE tensors matched model FQNs "
-                                   "(key format mismatch?) — would leave PLE on meta")
-            del ple_disk
+                raise RuntimeError("L7 PLE STREAM rank%d: 0 PLE tensors matched model FQNs "
+                                   "(key format mismatch?) — would leave PLE on meta" % RANK)
+            del _ple_src
             if ple_sd is not None:
-                del ple_sd
+                del ple_sd  # L7: free rank0 PLE residual right after assign
             apply_ple_cpu_hook(trainer.model, append=False)
         # NEON Bug #4: materialize non-persistent buffers (RoPE inv_freq) that
         # stayed on meta on ranks 1..N-1.
@@ -2696,6 +2755,9 @@ def main():
                 import time as _t
                 _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
                 _suite = dict(_fcb.suite); _kinds = dict(getattr(_fcb, "component_kinds", {}))
+                # L3: gate measurement includes ALL wired components (gsm8k_val + suite).
+                if _fcb.gsm8k_val:
+                    _suite["gsm8k_val"] = _fcb.gsm8k_val; _kinds["gsm8k_val"] = "gsm8k"
                 _t0 = _t.time()
                 _rt.score_exact_components(trainer.model, trainer.processing_class, _suite,
                                            component_kinds=_kinds, save_point_caps=_rt.SAVE_POINT_CAPS)
@@ -2725,6 +2787,7 @@ def main():
     router_hook = RouterLoadHook()
     router_hook.attach(model)
     # NEW-1: CadenceCallback no longer nests evaluate; general_512 is in eval dict.
+    trainer.add_callback(NanInfGuardCallback())  # L1: NaN/Inf hard stop (loss+grad_norm)
     trainer.add_callback(CadenceCallback(trainer, router_hook))
     trainer.add_callback(EarlyStopOnceCallback(
         early_stopping_patience=args.patience,
