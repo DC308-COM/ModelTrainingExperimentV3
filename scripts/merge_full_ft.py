@@ -50,6 +50,21 @@ def main():
     trained = clean_trained
     print(f"Loaded {len(trained)} trainable tensors", flush=True)
 
+    # H5: read delivery dtype tag from train_meta.json (fp16 soup vs fp32 non-cooldown)
+    # and assert the delivered tensors match the tag; merge casts to base dtype either way.
+    _meta_path = os.path.join(os.path.dirname(args.trainable_pt), "train_meta.json")
+    if os.path.exists(_meta_path):
+        _tag = json.load(open(_meta_path)).get("delivery_dtype")
+        _expect = {"fp16": torch.float16, "fp32": torch.float32}.get(_tag)
+        if _expect is not None:
+            _bad = [k for k, v in trained.items() if v.dtype != _expect]
+            if _bad:
+                raise RuntimeError(f"H5 delivery_dtype tag {_tag} but {len(_bad)} tensors "
+                                   f"differ (first {_bad[:3]}); tag/contents mismatch")
+            print(f"H5 delivery_dtype tag verified: {_tag} ({len(trained)} tensors)", flush=True)
+    else:
+        print("H5: no train_meta.json delivery_dtype tag (legacy); accepting any dtype", flush=True)
+
     # Map shard -> list of keys to patch
     shard_to_keys = {}
     for k, shard in weight_map.items():

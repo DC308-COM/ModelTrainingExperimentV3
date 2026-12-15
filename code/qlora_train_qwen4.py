@@ -230,10 +230,12 @@ def ram_preflight():
         # per-host AGGREGATE receive = WORLD x PLE_RECEIVE_GIB (e.g. 4x38=152<=192).
         # rank0 model.to(meta) + del original_sd BEFORE the PLE broadcast frees the
         # rank0 full-SD residual so host peak is the aggregate receive, not 108+152.
-        need = PLE_RECEIVE_GIB * WORLD  # Z4 per-host aggregate (colocated ranks)
-        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%s GiB, per-host PLE-receive "
-               "aggregate need=%.1f GiB (%d ranks x %.1f)"
-               % (RANK, avail if avail is not None else "UNKNOWN", need, WORLD, PLE_RECEIVE_GIB))
+        # H7: + per-rank 13-gram index budget (WORLD x 2GiB) built before PLE broadcast.
+        need = PLE_RECEIVE_GIB * WORLD + DECONTAM_INDEX_GIB * WORLD  # Z4/H7 per-host aggregate
+        rprint("RAM_PREFLIGHT rank%d (meta-init): MemAvailable=%s GiB, per-host need=%.1f GiB "
+               "(%d ranks x PLE %.1f + %d ranks x index %.1f)"
+               % (RANK, avail if avail is not None else "UNKNOWN", need, WORLD,
+                  PLE_RECEIVE_GIB, WORLD, DECONTAM_INDEX_GIB))
         # U5: fail-CLOSED — missing/low MemAvailable hard-aborts, never warn-continue.
         if avail is None or avail < need:
             raise RuntimeError(
@@ -250,7 +252,8 @@ def ram_preflight():
     # G5: per-rank 13-gram decontam index (~2GiB x W) built in main() BEFORE PLE
     # broadcast, coexists with the load phase -> add to load_phase budget.
     _phase1 = RAM_PREFLIGHT_GIB + WORLD * DECONTAM_INDEX_GIB
-    _phase2 = WORLD * PLE_RECEIVE_GIB + SENDER_PICKLE_GIB
+    # H7: phase2 (PLE broadcast) also coexists with the per-rank index (WORLD x 2GiB).
+    _phase2 = WORLD * PLE_RECEIVE_GIB + SENDER_PICKLE_GIB + WORLD * DECONTAM_INDEX_GIB
     need0 = max(_phase1, _phase2)
     rprint("RAM_PREFLIGHT rank0: MemAvailable=%s GiB [source /proc/meminfo] need=%.1f GiB "
            "= max(load_phase %.1f = %.1f + W%d*index %.1f, PLE_phase %.1f = W%d*%.1f + pickle %.1f) "
@@ -2490,6 +2493,20 @@ def main():
             if not all(torch.equal(a, b) for a, b in zip(trainer.optimizer.masters, _pre)):
                 raise RuntimeError("G7 MASTER ROUNDTRIP GATE FAIL: masters != pre-save")
             rprint("G7 MASTER ROUNDTRIP GATE OK: fp32 masters state_dict/load_state_dict roundtrip")
+            # H6: exercise restore_masters (masters.pt persist+restore path) at gate.
+            # The rank-offset DTensor reshard branch (to_local slice) requires multi-rank
+            # FSDP shards NOT present at a single-card gate -> DOCUMENTED EXEMPTION:
+            # reshard verified by code inspection + exercised in the multi-rank full
+            # smoke; gate covers the plain-tensor restore + persistence roundtrip.
+            import tempfile as _tf
+            _gdir = _tf.mkdtemp()
+            torch.save([m.detach().cpu().clone() for m in trainer.optimizer.masters],
+                       os.path.join(_gdir, "masters.pt"))
+            torch.save(trainer.optimizer.inner.state_dict(), os.path.join(_gdir, "inner_state.pt"))
+            if not restore_masters(trainer.optimizer, _gdir):
+                raise RuntimeError("H6 RESTORE_MASTERS GATE FAIL: masters.pt restore returned False")
+            rprint("H6 RESTORE_MASTERS GATE OK: masters.pt+inner_state restore exercised "
+                   "(rank-offset DTensor reshard exempt at single-card gate; multi-rank smoke covers)")
         # (c) fused-head co_name evidence on FSDP root for full_ft (fused_head_gate
         # above verifies no-logits; print root forward co_name as gate proof).
         if getattr(trainer, "_full_ft", False):
@@ -2691,13 +2708,21 @@ def main():
         # (pruned trainable_only.safetensors) when cooldown ran; else best model.
         if cooldown_ckpts:
             sd = soup_delta_w(cooldown_ckpts, lora=False)
+            _delivery_dtype = "fp16"  # H5: soup DeltaW materialized fp16 (G6)
             rprint("FULL_FT SOUP averaged %d cooldown ckpts" % len(cooldown_ckpts))
         else:
             sd = trainable_state_dict(trainer.model)
+            _delivery_dtype = "fp32"  # H5: non-cooldown best-model trainable weights fp32
         if RANK == 0:
             torch.save(sd, os.path.join(args.final_dir, "trainable_weights.pt"))
-            rprint("FULL_FT delivery: %d trainable tensors → %s/trainable_weights.pt"
-                   % (len(sd), args.final_dir))
+            # H5: record delivery dtype tag so merge_full_ft asserts/accepts per tag.
+            _meta_path = os.path.join(args.final_dir, "train_meta.json")
+            _meta = json.load(open(_meta_path)) if os.path.exists(_meta_path) else {}
+            _meta["delivery_dtype"] = _delivery_dtype
+            _meta["delivery_source"] = "cooldown_soup" if cooldown_ckpts else "best_model"
+            json.dump(_meta, open(_meta_path, "w"), indent=1)
+            rprint("FULL_FT delivery: %d trainable tensors (%s, %s) → %s/trainable_weights.pt"
+                   % (len(sd), _delivery_dtype, _meta["delivery_source"], args.final_dir))
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
     else:

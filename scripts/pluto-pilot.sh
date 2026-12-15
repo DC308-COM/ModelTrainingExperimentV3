@@ -47,11 +47,17 @@ PY
 echo "GATES OK (earlyoom, ${avail_gib}GiB, strata stopped, sel_hash set, ALL audited files present, Y1 disjoint, workers=0)"
 
 # T2: consume audited selection files (no re-sampling); selection_hash over them.
-# E1: r32/seq768/lr1e-4 (D2 pilot-informed; r64/seq1024 OOM recorded in rank_deviation).
-# Non-paged AdamW8bit (sm70 paging fix); tokens/step 768*1*3*3=6912 logged.
+# H3: r32/seq768/lr2e-4 (D2-revised plan value; E1 lr1e-4 + F1 8bit-unification SUPERSEDED
+# by G1 winner-verbatim adamw_torch). r64/seq1024 OOM recorded in rank_deviation.
+# tokens/step 768*1*3*3=6912 logged. Vanilla winner optimizer = adamw_torch (ratio<=1).
+# H4: suite flags attached so D10 in-training scoring + Y5 decontam index EXECUTE on 27B
+# before any 35B spend (eval batch 8 bounded; VRAM gate includes eval phase).
+GSM8K_VAL="${GSM8K_VAL:-$REPO/eval/public_ood/gsm8k_test.jsonl}"
+FROZEN_SUITE_DIR="${FROZEN_SUITE_DIR:-$REPO/eval}"
 COMMON="--train-texts $TRAIN_TEXTS --val-texts $VAL_TEXTS --replay-texts $REPLAY_TEXTS \
   --general-val-corpus $GENERAL_VAL --model-path $BASE --audited-selection-hash $SEL_HASH \
-  --seq-len 768 --lora-r 32 --lr 1e-4 --batch-size 1 --grad-accum 3 \
+  --gsm8k-val $GSM8K_VAL --frozen-suite-dir $FROZEN_SUITE_DIR \
+  --seq-len 768 --lora-r 32 --lr 2e-4 --batch-size 1 --grad-accum 3 \
   --eval-steps 50 --save-steps 50 --seed 42"
 
 echo "=== N10 HERETIC BASE RE-BASELINE (before arms) ==="
@@ -74,7 +80,8 @@ echo "=== FULL SMOKE ~600 + cooldown-from-best + soup (VANILLA winner config) ==
 # (F1 unified), ceiling 600 patience 3 general guard, cooldown 0.12*horizon FROM BEST,
 # soup of cooldown ckpts; delivery at best-general (NEVER final when guard regresses).
 WINNER_FLAGS="${WINNER_FLAGS:---no-nora --loraplus-ratio 1.0}"
-# Disk config (coordinator): save_total_limit=3 (~9GB) fits 19G avail; HARD STOP if <3G.
+# Disk config (H2 true arithmetic): r32 ckpt ~2.5GB (adapter 0.5 + fp32 states 1.9);
+# save_total_limit=3 -> ~7.5GB steady + rotation transient ~10GB; 12G avail threshold SAFE.
 # G8: wire smoke_avail (host RAM) into hard stop (was computed unused) + disk hard stop.
 smoke_avail=$(( $(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1048576 ))
 [ "$smoke_avail" -ge 70 ] || { echo "HARD STOP: host MemAvailable ${smoke_avail}G < 70G for smoke"; exit 1; }

@@ -748,7 +748,7 @@
   "grad_accum": 3,
   "tokens_per_step": 6912,
   "reason": "sm70/V100 VRAM: PagedAdamW8bit illegal-access (ops.cu:181); non-paged AdamW8bit OOM at r64/seq1024 (29.44GiB) and r64/seq768 (29.21GiB); r32 halves trainable 466M->233M (~0.93GB optimizer+grad savings). Paired arms + full smoke match r32/seq768.",
-  "optimizer": "non-paged bnb AdamW8bit (LoRA+ ratio4)",
+  "optimizer": "H1 RECONCILED: NoRA arm (ratio4) used non-paged bnb AdamW8bit; VANILLA winner (ratio1) used adamw_torch fp32 (fit ~28.5GiB r32). Full smoke = vanilla winner VERBATIM adamw_torch (G1 optimizer_decision).",
   "offload_rung": "bnb 0.51.0 AdamW8bit has NO offload param (only is_paged) \u2014 coordinator offload=True rung UNSUPPORTED; fallback if r32/seq768 OOMs = seq512+r32+accum6 (tokens/step 4608). Do NOT disable fused LM head (memory-saving path; plain logits +~11GiB)."
  },
  "lr_deviation": {
@@ -781,7 +781,7 @@
   "r": 32,
   "seq": 768,
   "lr": 0.0002,
-  "optimizer": "non-paged AdamW8bit LoRA+ ratio1 vanilla (no NoRA)",
+  "optimizer": "adamw_torch (fp32 states) LoRA+ ratio1 vanilla (no NoRA) \u2014 H1 RECONCILED: ratio<=1 fell through to super().create_optimizer()=adamw_torch, NOT AdamW8bit. Empirically fit ~28.5GiB r32. Winner-verbatim full smoke uses adamw_torch.",
   "step50_general_512_loss": 1.639,
   "step50_general_512_ppl": 5.148,
   "step100_general_512_loss": 1.629,
@@ -792,7 +792,8 @@
   "val_all_loss_step100": 1.713,
   "finalize": "clean DONE (batch-16 fix freed optimizer before _load_best_model)",
   "nan": false,
-  "time_s": 3224.3
+  "time_s": 3224.3,
+  "optimizer_record_correction": "H1/N3: prior record said non-paged AdamW8bit (FALSE). Winning arm ran adamw_torch fp32 (f135897 ratio>1 gate means ratio1 used super adamw_torch)."
  },
  "paired_winner": {
   "D1_criterion": "lower general_512 PPL at BEST-general checkpoint",
@@ -830,10 +831,14 @@
   "decision": "coordinator (no deletions; model deletion CJ-only)",
   "home_avail_gib": 19,
   "full_smoke_save_total_limit": 3,
-  "rationale": "~9GB checkpoints fit 19G avail with headroom for logs/eval (was 6=~18GB)",
+  "rationale": "H2/N5 RECONCILED true arithmetic: r32 ckpt ~2.5GB (adapter 0.5GB + fp32 adamw_torch states 1.9GB); save_total_limit3 -> ~7.5GB steady + rotation transient ~10GB. 12G avail threshold SAFE at true sizes (prior ~9GB/ckpt comment was wrong). 19G avail fits.",
   "keep_all_artifacts": true,
   "hard_stop": "if disk avail<3G during smoke -> HARD STOP+report, no silent prune",
-  "merge_full_save": "skipped (optional)"
+  "merge_full_save": "skipped (optional)",
+  "ckpt_size_gib": 2.5,
+  "steady_state_gib": 7.5,
+  "rotation_transient_gib": 10,
+  "hard_stop_threshold_gib": 12
  },
  "optimizer_unification": {
   "F1": "ALL arms (ratio<=1 too) routed through non-paged bnb AdamW8bit; previously ratio<=1 fell through to adamw_torch fp32. Vanilla arm empirically FIT at r32 with fp32 adamw_torch (evidence: clean DONE general_512 PPL 5.098). Unified so --time-step gates the ACTUAL winner optimizer (8bit). ratio1.0=symmetric."
