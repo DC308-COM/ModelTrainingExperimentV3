@@ -902,12 +902,14 @@
   "L7_correction": "CORRECTS false satisfiable claim in batch22: rank0 had DUPLICATE PLE load (ple_sd captured + disk load). L7: rank0 assigns PLE FROM ple_sd (no duplicate disk load), del ple_sd right after; disk-stream ONLY ranks 1..N-1. phase2=W*38+W*2=160 (rank0 no double); need0=max(113,160)=160<=192 SATISFIABLE (now correct)."
  },
  "gate_measured_eval": {
-  "vanilla_winner_gate": "adamw_torch fp32 ratio1 lr2e-4 r32 seq768",
-  "tok_per_s": 492,
+  "vanilla_winner_gate": "adamw_torch fp32 ratio1 lr2e-4 r32 seq768 (EXECUTED 3-rank pluto gate, batch24 evidence b)",
+  "tok_per_s": 491,
   "vram_gib": 25.55,
-  "save_point_eval_s": 1146.2,
-  "full_smoke_reprice_ceiling600": "train 2.34h + eval 3.82h (12 evals x 1146.2s) = 6.16h total; early-stop patience 3 likely halts sooner",
-  "note": "eval dominated by capped suite generation (causal_conv1d reference fallback on sm70 slows generate); hy4 judge final/best only"
+  "save_point_eval_s": 1160.0,
+  "cadence": 100,
+  "full_smoke_reprice_ceiling600": "train 2.35h + eval 1.93h (6 evals x 1160s) = 4.28h total; early-stop patience3 likely 1-3 evals (~2.3-3.3h)",
+  "nan_guard": "L1 active (check_finite_loss per training_step; finite loss on gate timing steps)",
+  "M2": "all-rank I4 measurement (no FSDP2 deadlock)"
  },
  "cadence_decision": {
   "eval_steps": 100,
@@ -934,5 +936,17 @@
   "L6": "ddp_timeout=7200 both SFTConfigs",
   "L7": "35B rank0 PLE from ple_sd no dup disk load; ranks1..N-1 stream; phase2 160 correct",
   "L8": "FSDP2 systemic-error rank-CONSISTENT (all_gather_object error so all ranks raise together)"
+ },
+ "batch24_M_fixes": {
+  "M1": "_shared MODULE-SCOPE import (was main()-local -> NameError at module-level training_step); EXECUTED import OK",
+  "M2": "gate I4 measurement ALL-RANK (L2 doctrine; was rank0-only -> FSDP2 deadlock); EXECUTED all-rank 1160s",
+  "M3": "EarlyStoppingCallback signature VERIFIED by EXECUTING import+construct venv-v3: (early_stopping_patience:int=1, early_stopping_threshold:float|None=0.0); all callbacks construct",
+  "M4": "Fp32MasterOptimizer.state_dict full_tensor() before .cpu() (DTensor-safe); gate masters save uses state_dict",
+  "M5": "ZeRO-3 purge CONFIRMED grep: no import deepspeed/zero_optimization/stage3 config anywhere; sharding=FSDP2 torch fully_shard"
+ },
+ "process_change_executed_evidence": {
+  "a": "import both trainers + SFTConfig + all callbacks construct venv-v3 PASS",
+  "b": "EXECUTED 27B 3-rank --time-step gate WITH --frozen-suite-dir: tok/s 491 VRAM 25.55GiB eval 1160s NaN-guard active PASS",
+  "c": "EXECUTED merge-gate content-sha: matching pass + mismatch fail-closed abort PASS"
  }
 }

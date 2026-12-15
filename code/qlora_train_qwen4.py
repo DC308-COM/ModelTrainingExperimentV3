@@ -1594,9 +1594,15 @@ class Fp32MasterOptimizer(torch.optim.Optimizer):
         return loss
 
     def state_dict(self):
-        # V3: include the fp32 MASTERS so resume restores them (not just opt state).
-        return {"opt": self.inner.state_dict(),
-                "masters": [m.detach().cpu().clone() for m in self.masters]}
+        # V3/M4: include fp32 MASTERS so resume restores them. M4: post-shard masters are
+        # DTensors — .cpu() on a DTensor is unsafe; full_tensor() gather FIRST (collective).
+        _masters = []
+        for m in self.masters:
+            t = m.detach()
+            if hasattr(t, "full_tensor"):
+                t = t.full_tensor()  # M4: collective gather before .cpu()
+            _masters.append(t.cpu().clone())
+        return {"opt": self.inner.state_dict(), "masters": _masters}
 
     def load_state_dict(self, sd):
         # V3: restore opt state AND fp32 masters; re-sync masters->shards.
@@ -2697,8 +2703,8 @@ def main():
             # smoke; gate covers the plain-tensor restore + persistence roundtrip.
             import tempfile as _tf
             _gdir = _tf.mkdtemp()
-            torch.save([m.detach().cpu().clone() for m in trainer.optimizer.masters],
-                       os.path.join(_gdir, "masters.pt"))
+            # M4: use state_dict() (full_tensor()-safe for DTensor masters), not raw .cpu().
+            torch.save(trainer.optimizer.state_dict()["masters"], os.path.join(_gdir, "masters.pt"))
             torch.save(trainer.optimizer.inner.state_dict(), os.path.join(_gdir, "inner_state.pt"))
             if not restore_masters(trainer.optimizer, _gdir):
                 raise RuntimeError("H6 RESTORE_MASTERS GATE FAIL: masters.pt restore returned False")
@@ -2751,7 +2757,9 @@ def main():
             if _fcb is None and args.frozen_suite_dir:
                 _fcb = FrozenSuiteEvalCallback(trainer, args.gsm8k_val, args.frozen_suite_dir,
                                                train_index=train_index)
-            if _fcb is not None and RANK == 0 and _fcb.suite:
+            # M2/ND-2: ALL-RANK I4 measurement (L2 doctrine — FSDP2 generate needs all
+            # ranks; rank0-only would deadlock). All ranks generate; rank0 records timing.
+            if _fcb is not None and _fcb.suite:
                 import time as _t
                 _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
                 _suite = dict(_fcb.suite); _kinds = dict(getattr(_fcb, "component_kinds", {}))
@@ -2762,7 +2770,8 @@ def main():
                 _rt.score_exact_components(trainer.model, trainer.processing_class, _suite,
                                            component_kinds=_kinds, save_point_caps=_rt.SAVE_POINT_CAPS)
                 _eval_s = _t.time() - _t0
-                rprint("I4 MEASURED save-point scoring (capped) = %.1fs per eval point" % _eval_s)
+                if RANK == 0:
+                    rprint("I4 MEASURED save-point scoring (capped, all-rank) = %.1fs per eval point" % _eval_s)
             if _eval_s is not None:
                 _n_evals = eff_max_steps // max(1, args.eval_steps)
                 _eval_total_h = _n_evals * _eval_s / 3600.0

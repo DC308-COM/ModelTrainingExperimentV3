@@ -43,6 +43,15 @@ from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from peft.optimizers import create_loraplus_optimizer
 from trl import SFTConfig, SFTTrainer
 
+# M1/ND-1: MODULE-SCOPE shared import (was main()-local -> NameError when the
+# module-level LoRAPlusWSDTrainer.training_step referenced _shared.check_finite_loss
+# at first step/gate). Load the 35B trainer module for shared D10 helpers.
+import importlib.util as _ilu
+_sp = _ilu.spec_from_file_location(
+    "qwen4_shared", os.path.join(os.path.dirname(os.path.abspath(__file__)), "qlora_train_qwen4.py"))
+_shared = _ilu.module_from_spec(_sp)
+_sp.loader.exec_module(_shared)
+
 RANK = int(os.environ.get("RANK", "0"))
 WORLD = int(os.environ.get("WORLD_SIZE", "1"))
 LOCAL_RANK = int(os.environ.get("LOCAL_RANK", "0"))
@@ -506,7 +515,8 @@ def main():
         _eval_s = None
         _fcb = next((c for c in trainer.callback_handler.callbacks
                      if isinstance(c, _shared.FrozenSuiteEvalCallback)), None)
-        if _fcb is not None and RANK == 0 and _fcb.suite:
+        # M2/ND-2: ALL-RANK I4 measurement (L2 doctrine; ranks generate in parallel).
+        if _fcb is not None and _fcb.suite:
             _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
             _suite = dict(_fcb.suite); _kinds = dict(getattr(_fcb, "component_kinds", {}))
             # L3: gate measurement includes ALL wired components (gsm8k_val + suite).
@@ -516,7 +526,8 @@ def main():
             _rt.score_exact_components(trainer.model, tok, _suite, component_kinds=_kinds,
                                        save_point_caps=_rt.SAVE_POINT_CAPS)
             _eval_s = time.time() - _t0
-            rprint("I4 MEASURED save-point scoring (capped) = %.1fs per eval point" % _eval_s)
+            if RANK == 0:
+                rprint("I4 MEASURED save-point scoring (capped, all-rank) = %.1fs per eval point" % _eval_s)
         if _eval_s is not None:
             _n_evals = args.max_steps // max(1, args.eval_steps)
             _eval_h = _n_evals * _eval_s / 3600.0
