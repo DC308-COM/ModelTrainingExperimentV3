@@ -24,7 +24,9 @@
 
 ## Caveat at verification time
 
-At 2026-12-15 04:26 CST (~2 minutes after the DONE marker), PIDs 1097745 and 1097746 (DDP ranks 1 and 2) were still `R`, ~100% CPU, ~99% GPU, holding ~30 GiB on GPUs 1 and 2; rank 0 (PID 1097744) had exited and the launcher (1097731) was still alive. No `novel_judged.json` was present. The final adapter artifact was already complete and validated at that point. No process was killed or signalled. This note should be updated if those ranks exit cleanly.
+At 2026-12-15 04:26 CST (~2 minutes after the DONE marker), PIDs 1097745 and 1097746 (DDP ranks 1 and 2) were still `R`, ~100% CPU, ~99% GPU, holding ~30 GiB on GPUs 1 and 2; rank 0 (PID 1097744) had exited and the launcher (1097731) was still alive. No `novel_judged.json` was present. The final adapter artifact was already complete and validated at that point. No process was killed or signalled.
+
+Rechecked at 2026-12-15 10:58 UTC (~34 minutes after DONE): both PIDs still `Rsl` at 99.6% CPU, GPUs 1/2 still 98–99% with ~30 GiB each, and still no `novel_judged.json`. The two ranks appear wedged after rank 0 exited; cleanup needs CJ's order. Update this note if/when they exit.
 
 ## Evidence files
 
