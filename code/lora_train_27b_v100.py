@@ -258,6 +258,10 @@ def main():
     # U2: --corpus required UNLESS audited --train-texts given.
     if not args.train_texts and not args.corpus:
         raise SystemExit("U2: provide --corpus OR --train-texts (audited selection files)")
+    # K10: --gsm8k-val without --frozen-suite-dir -> hard abort (no silently-absent guard).
+    if args.gsm8k_val and not args.frozen_suite_dir:
+        raise SystemExit("K10: --gsm8k-val requires --frozen-suite-dir (the GSM8K general "
+                         "guard must not be silently absent)")
 
     # ND-6: import shared D10 helpers from the 35B trainer (same dir).
     import importlib.util
@@ -487,6 +491,28 @@ def main():
             h = s * step_s / 3600
             rprint("TIME_STEP steps=%d hours=%.2f cost=$%.2f @ $%.2f/h"
                    % (s, h, h * args.hourly_rate, args.hourly_rate))
+        # I4: MEASURED save-point scoring overhead (27B gate; delete false 10-15% guess).
+        # Time ONE capped save-point suite scoring on rank0; re-price full smoke.
+        _eval_s = None
+        _fcb = next((c for c in trainer.callback_handler.callbacks
+                     if isinstance(c, _shared.FrozenSuiteEvalCallback)), None)
+        if _fcb is not None and RANK == 0 and _fcb.suite:
+            _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
+            _suite = dict(_fcb.suite); _kinds = dict(getattr(_fcb, "component_kinds", {}))
+            _t0 = time.time()
+            _rt.score_exact_components(trainer.model, tok, _suite, component_kinds=_kinds,
+                                       save_point_caps=_rt.SAVE_POINT_CAPS)
+            _eval_s = time.time() - _t0
+            rprint("I4 MEASURED save-point scoring (capped) = %.1fs per eval point" % _eval_s)
+        if _eval_s is not None:
+            _n_evals = args.max_steps // max(1, args.eval_steps)
+            _eval_h = _n_evals * _eval_s / 3600.0
+            _train_h = args.max_steps * step_s / 3600.0
+            rprint("I4 FULL-SMOKE RE-PRICE (ceiling %d): train %.2fh + eval %.2fh (%d evals x %.1fs) "
+                   "= %.2fh total (MEASURED; early-stop patience %d likely halts sooner)"
+                   % (args.max_steps, _train_h, _eval_h, _n_evals, _eval_s,
+                      _train_h + _eval_h, args.patience))
+        rprint("TIME_STEP_DONE (eval overhead MEASURED per I4; eval every %d steps)" % args.eval_steps)
         return
 
     trainer.train()

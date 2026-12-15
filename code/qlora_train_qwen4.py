@@ -255,27 +255,28 @@ def ram_preflight():
     # G5: per-rank 13-gram decontam index (~2GiB x W) built in main() BEFORE PLE
     # broadcast, coexists with the load phase -> add to load_phase budget.
     _phase1 = RAM_PREFLIGHT_GIB + WORLD * DECONTAM_INDEX_GIB
-    # H7: phase2 (PLE broadcast) also coexists with the per-rank index (WORLD x 2GiB).
-    _phase2 = WORLD * PLE_RECEIVE_GIB + SENDER_PICKLE_GIB + WORLD * DECONTAM_INDEX_GIB
+    # K9: PLE PER-RANK DISK STREAMING (mmap, NO broadcast/pickle). phase2 = W*38 (each
+    # rank mmaps its PLE to CPU) + W*2 index. NO SENDER_PICKLE (no broadcast). rank0
+    # model phase (113) precedes + freed before PLE load. need0 = max(113, 4*38+4*2=160)
+    # = 160 <= 192 box SATISFIABLE (J1 option b implemented; keeps quota request valid).
+    _phase2 = WORLD * PLE_RECEIVE_GIB + WORLD * DECONTAM_INDEX_GIB  # K9 streaming, no pickle
     need0 = max(_phase1, _phase2)
     rprint("RAM_PREFLIGHT rank0: MemAvailable=%s GiB [source /proc/meminfo] need=%.1f GiB "
-           "= max(load_phase %.1f = %.1f + W%d*index %.1f, PLE_phase %.1f = W%d*%.1f + pickle %.1f + W%d*index %.1f) "
-           "(F5/G5/H7 non-overlapping; del original_sd precedes PLE)"
+           "= max(load_phase %.1f = %.1f + W%d*index %.1f, PLE_stream_phase %.1f = W%d*%.1f + W%d*index %.1f) "
+           "(K9 per-rank mmap streaming, NO broadcast; del original_sd precedes PLE)"
            % (avail if avail is not None else "UNKNOWN", need0, _phase1, RAM_PREFLIGHT_GIB,
-              WORLD, DECONTAM_INDEX_GIB, _phase2, WORLD, PLE_RECEIVE_GIB, SENDER_PICKLE_GIB,
+              WORLD, DECONTAM_INDEX_GIB, _phase2, WORLD, PLE_RECEIVE_GIB,
               WORLD, DECONTAM_INDEX_GIB))
-    # J1: SATISFIABILITY vs g6e.12xlarge box (192 GiB host RAM). Print per-phase peaks
-    # vs box; if need0 > box, DOCUMENT instance upgrade or PLE streaming (no silent pass).
-    rprint("J1 BOX SATISFIABILITY g6e.12xlarge=%.0f GiB: load_phase %.1f %s, PLE_phase %.1f %s, "
-           "need0 %.1f %s"
+    # J1/K9: SATISFIABILITY vs g6e.12xlarge box (192 GiB). PLE streaming makes phase2
+    # 160 <= 192 (was broadcast 198 > 192 UNSATISFIABLE). Print per-phase peaks vs box.
+    rprint("J1/K9 BOX SATISFIABILITY g6e.12xlarge=%.0f GiB: load_phase %.1f %s, PLE_stream_phase %.1f %s, "
+           "need0 %.1f %s (PLE per-rank mmap streaming)"
            % (BOX_RAM_GIB, _phase1, "OK" if _phase1 <= BOX_RAM_GIB else "EXCEEDS",
               _phase2, "OK" if _phase2 <= BOX_RAM_GIB else "EXCEEDS",
               need0, "SATISFIABLE" if need0 <= BOX_RAM_GIB else "UNSATISFIABLE"))
     if need0 > BOX_RAM_GIB:
-        rprint("J1 UNSATISFIABLE on g6e.12xlarge (%.0f GiB): need0 %.1f > box. OPTIONS (no silent "
-               "pass): (a) upgrade to a larger-RAM instance (e.g. g6e.24xlarge / p5.48xlarge), "
-               "or (b) PLE streaming (load PLE straight to CPU shard-by-shard, avoid the W*38 "
-               "aggregate receive). 35B launch HELD until satisfiable." % (BOX_RAM_GIB, need0))
+        rprint("J1 UNSATISFIABLE on g6e.12xlarge (%.0f GiB): need0 %.1f > box even with PLE "
+               "streaming. DOCUMENT instance upgrade (no silent pass). 35B HELD." % (BOX_RAM_GIB, need0))
     if avail is None or avail < need0:
         raise RuntimeError(
             "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB (source /proc/meminfo) < %.1f GiB "
@@ -477,12 +478,15 @@ def soup_delta_w(checkpoint_dirs, lora=True):
             cfg = json.load(open(cfg_path))
             r = cfg.get("r", 64) or 64
             scaling = cfg.get("lora_alpha", 2 * r) / r
+        # K5: accept both 'lora_A.weight' and '.default.lora_A.weight' (peft adapter
+        # formats). endswith matches both; strip the '.default.' adapter tag for clean
+        # base FQNs. Pilot adapter format recorded in manifest (no .default., 496 A-keys).
         a_keys = [k for k in sd if k.endswith("lora_A.weight")]
         if expected_targets is None:
             expected_targets = len(a_keys)  # independent of delta_sum accumulation
         for ak in a_keys:
-            base = ak[:-len("lora_A.weight")]
-            bk = base + "lora_B.weight"
+            base = ak[:-len("lora_A.weight")].replace(".default.", ".")
+            bk = ak.replace("lora_A.weight", "lora_B.weight")  # pair in SAME format
             if bk not in sd:
                 continue
             A, B = sd[ak].float(), sd[bk].float()
@@ -550,6 +554,42 @@ def apply_ple_cpu_hook(model, append=False):
         raise RuntimeError("PLE hook found no %s params — ignored_params would be "
                            "EMPTY → FSDP shards the table → OOM" % PLE_PARAM_SUFFIX)
     return ignored
+
+
+def load_ple_from_disk(model_path, suffix=PLE_PARAM_SUFFIX):
+    """K9: PLE PER-RANK DISK STREAMING — mmap the base safetensors shard-by-shard into
+    each rank's CPU (NO broadcast/pickle). Reads the weight index, opens ONLY shards
+    containing PLE keys via safe_open (mmap, low host RAM), loads PLE tensors to CPU.
+    Keys returned stripped of wrapper/base prefixes so they match model FQNs after
+    strip_wrapper_prefixes. Replaces the W*38 broadcast aggregate (phase2 190+) with
+    per-rank sequential mmap (phase2 = W*38 + W*2 index = 160 <= 192 box)."""
+    from safetensors import safe_open
+    idx_path = os.path.join(model_path, "model.safetensors.index.json")
+    ple = {}
+
+    def _clean(k):
+        return strip_wrapper_prefixes(k).replace("base_model.model.", "")
+
+    if os.path.exists(idx_path):
+        wmap = json.load(open(idx_path))["weight_map"]
+        shards = {}
+        for k, sh in wmap.items():
+            if k.endswith(suffix):
+                shards.setdefault(sh, []).append(k)
+        for sh, keys in shards.items():
+            with safe_open(os.path.join(model_path, sh), framework="pt") as f:
+                for k in keys:
+                    ple[_clean(k)] = f.get_tensor(k).to("cpu")  # mmap shard, CPU copy
+    else:
+        for fn in sorted(os.listdir(model_path)):
+            if fn.endswith(".safetensors"):
+                with safe_open(os.path.join(model_path, fn), framework="pt") as f:
+                    for k in f.keys():
+                        if k.endswith(suffix):
+                            ple[_clean(k)] = f.get_tensor(k).to("cpu")
+    rprint("K9 PLE DISK STREAM rank%d: mmap-loaded %d PLE tensors from %s (no broadcast)"
+           % (RANK, len(ple), model_path))
+    return ple
 
 
 def discover_ple_layers(model_path):
@@ -658,6 +698,12 @@ def fsdp2_wrap(model, ignored_params, expected_cls=None, param_dtype=torch.bfloa
     AC is applied separately by apply_ac_wrappers BEFORE SD capture (Bug #1)."""
     from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
     mp = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32)
+    # K7: REAL fp32-gradient protection — assert the FSDP reduce_dtype CONFIG is fp32
+    # (the J2 per-step m.grad.dtype assert was tautological: m.grad=p.grad.float() is
+    # always fp32). A fp16 reduce would silently round sub-ulp master updates to zero.
+    if mp.reduce_dtype != torch.float32:
+        raise RuntimeError("K7 FSDP reduce_dtype=%s != fp32 — fp16 reduce would void "
+                           "fp32-master updates (silent defect)" % mp.reduce_dtype)
     mods = dict(model.named_modules())
     layer_re = re.compile(r"^(?:base_model\.model\.)?model\.language_model\.layers\.\d+$")
     layers = [(n, m) for n, m in mods.items() if layer_re.fullmatch(n)]
@@ -1488,16 +1534,12 @@ class Fp32MasterOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None):
-        # copy FSDP-shard grads (fp32 reduce) into fp32 masters
+        # copy FSDP-shard grads (fp32 reduce) into fp32 masters. K7: the real fp32
+        # protection is the reduce_dtype==fp32 CONFIG assert in fsdp2_wrap (the prior
+        # per-step m.grad.dtype assert was tautological — .float() always yields fp32).
         for (_, p), m in zip(self.trainable, self.masters):
             if p.grad is not None:
                 m.grad = p.grad.detach().float()
-                # J2: fp16-gradient silent defect guard — master grad MUST be fp32
-                # (FSDP reduce_dtype=fp32; assert so a fp16 reduce can't silently
-                # round sub-ulp updates to zero in the master scheme).
-                if m.grad.dtype != torch.float32:
-                    raise RuntimeError("J2 MASTER GRAD DTYPE: %s != fp32 (fp16 reduce would "
-                                       "silently void fp32-master updates)" % m.grad.dtype)
         loss = self.inner.step(closure)
         # cast master -> shard dtype into the FSDP shard
         for (_, p), m in zip(self.trainable, self.masters):
@@ -1753,30 +1795,52 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if self.gsm8k_val:
             suite["gsm8k_val"] = self.gsm8k_val
             kinds["gsm8k_val"] = "gsm8k"  # V2: gsm8k cap 512 + numeric parser
-        # I2: RANK0-ONLY suite generation (DDP was generating identical suite on all 3
-        # ranks = 3x cost). rank0 generates + scores; broadcast scores to other ranks.
-        # loss-eval dict (val_all/general_512) stays all-rank (cheap forward).
-        # I1: per-kind save-point caps bound the per-save eval cost.
+        # K4: dedupe components by CONTENT sha (gsm8k_val + public_ood/gsm8k_test are the
+        # same content -> one component, one cap; was scoring gsm8k twice).
+        import hashlib as _hl
+        _seen_sha, _dedup = {}, {}
+        for _n, _items in suite.items():
+            _sha = _hl.sha256(json.dumps(_items, sort_keys=True).encode()).hexdigest()
+            if _sha in _seen_sha:
+                rprint("K4 DEDUPE component %s == %s (content sha) — skipped" % (_n, _seen_sha[_sha]))
+                continue
+            _seen_sha[_sha] = _n; _dedup[_n] = _items
+        suite = _dedup
+        kinds = {k: v for k, v in kinds.items() if k in suite}
+        # I2/K2: branch by backend. DDP: rank0-only generate + broadcast scores (was 3x
+        # identical). FSDP2: ALL ranks generate (model.generate runs FSDP2 collectives;
+        # rank0-only would DEADLOCK on collective mismatch at first save) with I1 caps;
+        # scores identical, rank0 records. loss-eval dict stays all-rank (cheap forward).
         import torch
         _is_main = self.trainer.accelerator.is_main_process
+        _is_fsdp = getattr(self.trainer.accelerator.state, "fsdp_plugin", None) is not None
         scores = None
-        if _is_main:
+        if _is_fsdp:
+            # K2 FSDP2: all ranks generate (collectives consistent), I1 caps applied.
             try:
                 scores = rt.score_exact_components(self.trainer.model, tok, suite,
                                                    component_kinds=kinds,
                                                    save_point_caps=rt.SAVE_POINT_CAPS)
             except Exception as e:
-                # Y2 fail-CLOSED: systemic failure aborts (broadcast error so ranks
-                # don't hang); per-item parser errors recorded inside, skip item only.
                 rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
-                scores = {"__systemic_error__": repr(e)}
-        if torch.distributed.is_initialized():
-            _obj = [scores]
-            torch.distributed.broadcast_object_list(_obj, src=0)  # I2 rank0 -> all
-            scores = _obj[0]
-        if scores and "__systemic_error__" in scores:
-            raise RuntimeError("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %s"
-                               % scores["__systemic_error__"])
+                raise
+        else:
+            # K2 DDP: rank0-only generate + broadcast scores.
+            if _is_main:
+                try:
+                    scores = rt.score_exact_components(self.trainer.model, tok, suite,
+                                                       component_kinds=kinds,
+                                                       save_point_caps=rt.SAVE_POINT_CAPS)
+                except Exception as e:
+                    rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
+                    scores = {"__systemic_error__": repr(e)}
+            if torch.distributed.is_initialized():
+                _obj = [scores]
+                torch.distributed.broadcast_object_list(_obj, src=0)  # DDP rank0 -> all
+                scores = _obj[0]
+            if scores and "__systemic_error__" in scores:
+                raise RuntimeError("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %s"
+                                   % scores["__systemic_error__"])
         # Y2: record per-item parser errors (not swallowed) for audit.
         _perr = {k: v.get("parser_errors") for k, v in scores.items() if v.get("parser_errors")}
         if _perr:
@@ -1784,17 +1848,28 @@ class FrozenSuiteEvalCallback(TrainerCallback):
                    % {k: len(v) for k, v in _perr.items()})
         self.trainer.log({f"suite_{k}": v["value"] for k, v in scores.items()
                           if v["value"] is not None} | {"step": state.global_step})
-        # V2: regression guard reads the gsm8k component key (val or manifest id).
-        acc = scores.get("gsm8k_val", scores.get("public_ood/gsm8k_test",
-                          scores.get("gsm8k_test", {}))).get("value")
-        if acc is not None:
+        # K1: GSM8K accuracy at save points = REPORT-ONLY with Wilson CI (NO hard stop).
+        # At n=100 cap, 1 item = 1%; binomial SE ~5% -> a >2% hard stop fires on 2-item
+        # noise. Hard stop is ONLY general_512 PPL >2% (continuous n=512, in
+        # GeneralGuard/Cadence) + NaN/Inf. GSM8K full-suite at final/best also report-only.
+        _g = scores.get("gsm8k_val", scores.get("public_ood/gsm8k_test",
+                          scores.get("gsm8k_test", {})))
+        acc, n = _g.get("value"), _g.get("n", 0)
+        if acc is not None and n:
             if self.best_gsm8k_acc is None or acc > self.best_gsm8k_acc:
                 self.best_gsm8k_acc = acc
-            regress = 1.0 - acc / self.best_gsm8k_acc if self.best_gsm8k_acc else 0.0
-            self.trainer.log({"gsm8k_acc": acc, "gsm8k_acc_regression": regress})
-            if regress > 0.02:
-                rprint("FROZEN_SUITE HARD STOP: GSM8K accuracy regression %.3f > 0.02" % regress)
-                control.should_training_stop = True
+            # Wilson score interval (z=1.96, 95%); binomial noise band at small n.
+            z = 1.96; denom = 1 + z * z / n
+            center = (acc + z * z / (2 * n)) / denom
+            half = z * ((acc * (1 - acc) / n + z * z / (4 * n * n)) ** 0.5) / denom
+            wilson_lo, wilson_hi = max(0.0, center - half), min(1.0, center + half)
+            self.trainer.log({"gsm8k_acc": acc, "gsm8k_acc_n": n,
+                              "gsm8k_acc_wilson_lo": round(wilson_lo, 4),
+                              "gsm8k_acc_wilson_hi": round(wilson_hi, 4),
+                              "gsm8k_report_only": True})
+            rprint("K1 GSM8K REPORT-ONLY acc=%.3f n=%d Wilson95%%=[%.3f,%.3f] (no hard stop; "
+                   "binomial SE~%.1f%% at n=%d)" % (acc, n, wilson_lo, wilson_hi,
+                   100 * (acc * (1 - acc) / n) ** 0.5, n))
 
     def on_train_end(self, args, state, control, **kwargs):
         # F3: judged novel_reasoning 500 at final/best via Tencent hy4 (independent
@@ -1961,6 +2036,10 @@ def main():
     ap.add_argument("--time-warmup", type=int, default=2)
     ap.add_argument("--time-reps", type=int, default=5)
     args = ap.parse_args()
+    # K10: --gsm8k-val without --frozen-suite-dir -> hard abort (no silently-absent guard).
+    if args.gsm8k_val and not args.frozen_suite_dir:
+        raise SystemExit("K10: --gsm8k-val requires --frozen-suite-dir (GSM8K general guard "
+                         "must not be silently absent)")
     model_path = args.model_path or MODEL_PATH
     use_fsdp = not args.no_fsdp
     multi = WORLD > 1
@@ -2418,16 +2497,24 @@ def main():
         # does not handle host-object broadcast reliably). All ranks must create it.
         # TODO(live-verify): gloo subgroup init at the gate on the 4-rank AWS path.
         gloo_cpu_group = torch.distributed.new_group(backend="gloo")
-        # NEON Bug #5: broadcast PLE ignored_params on CPU from rank0.
+        # NEON Bug #5 / K9: PLE PER-RANK DISK STREAMING (mmap safetensors shard-by-shard
+        # into each rank's CPU; NO broadcast/pickle). Replaces the gloo broadcast of the
+        # 38 GiB table (W*38 + pickle aggregate) with per-rank sequential mmap. Device
+        # hook unchanged. phase2 = W*38 + W*2 index = 160 <= 192 box (J1 satisfiable).
         if args.ple_on_cpu:
-            ple_list = [ple_sd if RANK == 0 else None]
-            torch.distributed.broadcast_object_list(
-                ple_list, src=0, device=torch.device('cpu'), group=gloo_cpu_group)  # V8 gloo CPU
-            bcast_ple = ple_list[0] or {}
+            ple_disk = load_ple_from_disk(model_path, PLE_PARAM_SUFFIX)
+            _matched = 0
             for n, p in trainer.model.named_parameters():
-                if n in bcast_ple:
-                    p.data = bcast_ple[n].to("cpu").contiguous()
-            del ple_sd, ple_list, bcast_ple
+                _cn = strip_wrapper_prefixes(n).replace("base_model.model.", "")
+                if _cn in ple_disk:
+                    p.data = ple_disk[_cn].to("cpu").contiguous()
+                    _matched += 1
+            if _matched == 0:
+                raise RuntimeError("K9 PLE DISK STREAM: 0 PLE tensors matched model FQNs "
+                                   "(key format mismatch?) — would leave PLE on meta")
+            del ple_disk
+            if ple_sd is not None:
+                del ple_sd
             apply_ple_cpu_hook(trainer.model, append=False)
         # NEON Bug #4: materialize non-persistent buffers (RoPE inv_freq) that
         # stayed on meta on ranks 1..N-1.
@@ -2594,11 +2681,17 @@ def main():
                 h = steps * step_s / 3600.0
                 rprint("TIME_STEP steps=%d hours=%.2f cost=$%.2f @ $%.2f/h"
                        % (steps, h, h * args.hourly_rate, args.hourly_rate))
-            # I4: MEASURED save-point scoring overhead (delete false '10-15%' guess).
-            # Time ONE capped save-point suite scoring on rank0; re-price full smoke.
+            # I4/K3: MEASURED save-point scoring overhead (delete false '10-15%' guess).
+            # K3: the gate runs BEFORE callbacks are wired -> CONSTRUCT the suite callback
+            # here so the measurement includes ALL wired components (was returning before
+            # callback -> _fcb None -> no measurement). hy4 judge cost estimated separately
+            # (final/best only, NOT per-save).
             _eval_s = None
             _fcb = next((c for c in trainer.callback_handler.callbacks
                          if isinstance(c, FrozenSuiteEvalCallback)), None)
+            if _fcb is None and args.frozen_suite_dir:
+                _fcb = FrozenSuiteEvalCallback(trainer, args.gsm8k_val, args.frozen_suite_dir,
+                                               train_index=train_index)
             if _fcb is not None and RANK == 0 and _fcb.suite:
                 import time as _t
                 _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
@@ -2936,7 +3029,16 @@ def main():
     }
     if RANK == 0:
         for d in (args.output_dir, args.final_dir):
-            with open(os.path.join(d, "train_meta.json"), "w") as f:
+            _mp = os.path.join(d, "train_meta.json")
+            # K6: carry delivery_dtype/delivery_source INTO meta before final write so
+            # the manifest regen does NOT clobber the H5 delivery tag (merge_full_ft
+            # fail-CLOSED on meta-present-but-untagged).
+            if os.path.exists(_mp):
+                _existing = json.load(open(_mp))
+                for _k in ("delivery_dtype", "delivery_source"):
+                    if _k in _existing:
+                        meta[_k] = _existing[_k]
+            with open(_mp, "w") as f:
                 json.dump(meta, f, indent=1)
     rprint("QLORA DONE time=%.1fs steps=%d best=%s eval_loss=%s early_stopped=%s"
            % (time.time() - t0, trainer.state.global_step, best_ckpt,

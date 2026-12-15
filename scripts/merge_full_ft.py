@@ -55,13 +55,20 @@ def main():
     _meta_path = os.path.join(os.path.dirname(args.trainable_pt), "train_meta.json")
     if os.path.exists(_meta_path):
         _tag = json.load(open(_meta_path)).get("delivery_dtype")
+        # K6: meta-present-but-UNTAGGED -> fail-CLOSED (regen must carry the tag; no
+        # fails-open accept of an untagged meta).
+        if _tag is None:
+            raise RuntimeError("K6 DTYPE CONTRACT FAIL-CLOSED: train_meta.json present but "
+                               "delivery_dtype tag MISSING (manifest regen clobbered it?) — "
+                               "rejected; re-deliver with the H5/K6 tag carried into meta")
         _expect = {"fp16": torch.float16, "fp32": torch.float32}.get(_tag)
-        if _expect is not None:
-            _bad = [k for k, v in trained.items() if v.dtype != _expect]
-            if _bad:
-                raise RuntimeError(f"H5 delivery_dtype tag {_tag} but {len(_bad)} tensors "
-                                   f"differ (first {_bad[:3]}); tag/contents mismatch")
-            print(f"H5 delivery_dtype tag verified: {_tag} ({len(trained)} tensors)", flush=True)
+        if _expect is None:
+            raise RuntimeError(f"K6 DTYPE CONTRACT: unknown delivery_dtype tag {_tag!r}")
+        _bad = [k for k, v in trained.items() if v.dtype != _expect]
+        if _bad:
+            raise RuntimeError(f"H5 delivery_dtype tag {_tag} but {len(_bad)} tensors "
+                               f"differ (first {_bad[:3]}); tag/contents mismatch")
+        print(f"H5/K6 delivery_dtype tag verified: {_tag} ({len(trained)} tensors)", flush=True)
     else:
         # J4: dtype contract fail-CLOSED — abort on untagged legacy artifact (no
         # fails-open accept; the delivery dtype must be declared to merge safely).

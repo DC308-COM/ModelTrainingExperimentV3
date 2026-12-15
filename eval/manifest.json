@@ -882,5 +882,30 @@
   "I3": "gsm8k deduped out of loss-eval (suite generation scoring only); eval_dataset=val_all+general_512",
   "I4": "gate TIMES one capped save-point scoring + prints REAL overhead + re-prices full smoke (false 10-15%% deleted)",
   "I5": "callback trainer/router_hook refs restored at cooldown START via class-level live ref (guard evidence during cooldown evals)"
+ },
+ "k1_noise_rationale": "Hard stop ONLY general_512 PPL >2% (continuous n=512) + NaN/Inf. GSM8K at save points REPORT-ONLY + Wilson CI (n=100 cap: 1 item=1%, binomial SE~5%, >2% hard stop fires on 2-item noise \u2014 I1 cap side-effect). Full-suite gsm8k final/best also report-only vs N10.",
+ "k5_adapter_key_format": {
+  "format": "base_model.model.model.layers.N.<proj>.lora_A.weight (NO .default.)",
+  "lora_A_keys": 496,
+  "total_keys": 992,
+  "soup_accepts": "both lora_A.weight and .default.lora_A.weight (endswith + strip .default.)",
+  "source": "vanilla/checkpoint-100/adapter_model.safetensors listed via safe_open"
+ },
+ "k8_H6_exemption": "restore_masters rank-offset DTensor reshard requires multi-rank FSDP shards absent at single-card gate; gate exercises plain-tensor restore + persistence roundtrip; reshard verified by code inspection + J3 uniform-shard assert (loud error on uneven pad) + multi-rank full smoke. Documented exemption reason.",
+ "k9_streaming_decision": {
+  "J1_option": "(b) PLE PER-RANK DISK STREAMING (mmap safetensors shard-by-shard into each rank CPU, NO broadcast/pickle)",
+  "phase2": "W*38 + W*2 index = 4*38+4*2 = 160 <= 192 box",
+  "need0": "max(load 113, PLE_stream 160) = 160 SATISFIABLE g6e.12xlarge",
+  "benefit": "keeps pending quota request valid; no bigger-instance spend",
+  "implemented": "load_ple_from_disk helper + PLE broadcast replaced; preflight phase2 updated (no SENDER_PICKLE)",
+  "device_hook": "unchanged (apply_ple_cpu_hook)"
+ },
+ "gate_measured_eval": {
+  "vanilla_winner_gate": "adamw_torch fp32 ratio1 lr2e-4 r32 seq768",
+  "tok_per_s": 492,
+  "vram_gib": 25.55,
+  "save_point_eval_s": 1146.2,
+  "full_smoke_reprice_ceiling600": "train 2.34h + eval 3.82h (12 evals x 1146.2s) = 6.16h total; early-stop patience 3 likely halts sooner",
+  "note": "eval dominated by capped suite generation (causal_conv1d reference fallback on sm70 slows generate); hy4 judge final/best only"
  }
 }
