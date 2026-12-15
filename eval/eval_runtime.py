@@ -146,11 +146,18 @@ def batch_generate(model, tok, prompts, kind, device=None, eval_batch_size=EVAL_
     return results
 
 
-def score_exact_components(model, tok, suite, device=None, component_kinds=None):
+# I1: per-kind item caps at SAVE-POINT scoring (full suite + hy4 judge ONLY at
+# final/best-checkpoint). Caps bound the per-save eval cost (was full suite every save).
+SAVE_POINT_CAPS = {"gsm8k": 100, "math": 100, "time_holdout": 50, "mcq": 100}
+
+
+def score_exact_components(model, tok, suite, device=None, component_kinds=None,
+                           save_point_caps=None):
     """Score the cheap exact-match components. suite = {name: [items]}. Returns
     {name: {accuracy/recall, n}}. time_holdout uses field recall; others exact match.
     V2: kind from MANIFEST component kind (component_kinds={id:kind}); scores keys ==
-    manifest component ids. Falls back to name prefix only if kind not provided."""
+    manifest component ids. Falls back to name prefix only if kind not provided.
+    I1: save_point_caps={kind:cap} limits items per kind at save-point scoring."""
     results = {}
     for name, items in suite.items():
         kind = (component_kinds or {}).get(name)
@@ -161,6 +168,9 @@ def score_exact_components(model, tok, suite, device=None, component_kinds=None)
                     "novel" if name.startswith("novel") else "mcq")
         if kind == "novel":
             continue  # judged separately at final/best
+        # I1: apply per-kind item cap at save-point scoring.
+        if save_point_caps and kind in save_point_caps:
+            items = items[:save_point_caps[kind]]
         # Y2: SecQA EXCLUDED from scored suite (memorization-confounded, report-only
         # per manifest); record a report-only stub, do not score it as a guard.
         if "secqa" in name.lower():

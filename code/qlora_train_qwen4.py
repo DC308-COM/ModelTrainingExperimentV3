@@ -153,6 +153,9 @@ SENDER_PICKLE_GIB = 38.0   # V8/F5: rank0 SENDER-side pickle buffer for the PLE 
                            # broadcast_object_list (pickles the ~38 GiB table).
 DECONTAM_INDEX_GIB = 2.0   # G5: per-rank 13-gram decontam index host budget (~1-2 GiB),
                            # built in main() before PLE broadcast (x WORLD ranks).
+BOX_RAM_GIB = 192.0        # J1: g6e.12xlarge host RAM (4x L40S 48GB GPU, 192 GiB host).
+                           # Preflight must be SATISFIABLE vs this; else document upgrade/
+                           # PLE streaming (no silent pass).
 
 # Decision A: invariant is TOKENS per optimizer step (v2-equivalent), not
 # sequence counts. seq/batch/accum resolved to hit this across rank counts.
@@ -256,10 +259,23 @@ def ram_preflight():
     _phase2 = WORLD * PLE_RECEIVE_GIB + SENDER_PICKLE_GIB + WORLD * DECONTAM_INDEX_GIB
     need0 = max(_phase1, _phase2)
     rprint("RAM_PREFLIGHT rank0: MemAvailable=%s GiB [source /proc/meminfo] need=%.1f GiB "
-           "= max(load_phase %.1f = %.1f + W%d*index %.1f, PLE_phase %.1f = W%d*%.1f + pickle %.1f) "
-           "(F5/G5 non-overlapping; del original_sd precedes PLE)"
+           "= max(load_phase %.1f = %.1f + W%d*index %.1f, PLE_phase %.1f = W%d*%.1f + pickle %.1f + W%d*index %.1f) "
+           "(F5/G5/H7 non-overlapping; del original_sd precedes PLE)"
            % (avail if avail is not None else "UNKNOWN", need0, _phase1, RAM_PREFLIGHT_GIB,
-              WORLD, DECONTAM_INDEX_GIB, _phase2, WORLD, PLE_RECEIVE_GIB, SENDER_PICKLE_GIB))
+              WORLD, DECONTAM_INDEX_GIB, _phase2, WORLD, PLE_RECEIVE_GIB, SENDER_PICKLE_GIB,
+              WORLD, DECONTAM_INDEX_GIB))
+    # J1: SATISFIABILITY vs g6e.12xlarge box (192 GiB host RAM). Print per-phase peaks
+    # vs box; if need0 > box, DOCUMENT instance upgrade or PLE streaming (no silent pass).
+    rprint("J1 BOX SATISFIABILITY g6e.12xlarge=%.0f GiB: load_phase %.1f %s, PLE_phase %.1f %s, "
+           "need0 %.1f %s"
+           % (BOX_RAM_GIB, _phase1, "OK" if _phase1 <= BOX_RAM_GIB else "EXCEEDS",
+              _phase2, "OK" if _phase2 <= BOX_RAM_GIB else "EXCEEDS",
+              need0, "SATISFIABLE" if need0 <= BOX_RAM_GIB else "UNSATISFIABLE"))
+    if need0 > BOX_RAM_GIB:
+        rprint("J1 UNSATISFIABLE on g6e.12xlarge (%.0f GiB): need0 %.1f > box. OPTIONS (no silent "
+               "pass): (a) upgrade to a larger-RAM instance (e.g. g6e.24xlarge / p5.48xlarge), "
+               "or (b) PLE streaming (load PLE straight to CPU shard-by-shard, avoid the W*38 "
+               "aggregate receive). 35B launch HELD until satisfiable." % (BOX_RAM_GIB, need0))
     if avail is None or avail < need0:
         raise RuntimeError(
             "HOST-RAM PREFLIGHT ABORT: MemAvailable %s GiB (source /proc/meminfo) < %.1f GiB "
@@ -1228,11 +1244,21 @@ def restore_masters(optimizer, checkpoint_path):
             for m, full in zip(optimizer.masters, saved):
                 full = full.to(m.device)
                 if hasattr(m, "to_local"):
-                    # Z1: m is a DTensor shard — copy this rank's slice of the full
+                    # Z1/J3: m is a DTensor shard — copy this rank's slice of the full
                     # tensor into the local shard (FSDP2 shard(0): rank-offset slice).
                     local = m.to_local()
                     n = local.shape[0]
+                    _w = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
                     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                    # J3: uneven-shard pad guard — rank-offset slice assumes UNIFORM
+                    # shards (full size == world*n). FSDP2 may pad the last shard;
+                    # assert uniform with a LOUD error (no silent crash-on-resume /
+                    # mis-slice). Pad-aware reshard requires the DTensor placement.
+                    if full.shape[0] != _w * n:
+                        raise RuntimeError("J3 UNEVEN SHARD: full size %d != world %d * local %d "
+                                           "(FSDP2 padded shard); rank-offset reshard invalid — "
+                                           "needs pad-aware DTensor placement reshard"
+                                           % (full.shape[0], _w, n))
                     m.to_local().copy_(full[rank * n:(rank + 1) * n].to(local.dtype))
                 else:
                     m.copy_(full.to(m.dtype))
@@ -1380,10 +1406,16 @@ class CadenceCallback(TrainerCallback, ExportableState):
         return {"args": {}, "attributes": {
             "best_general": self.best_general, "last_general_ppl": self.last_general_ppl}}
 
+    # I5: class-level live refs set BEFORE cooldown resume so from_state restores them
+    # during the cooldown train() callback restore -> guard evidence exists DURING
+    # cooldown evals (the phase soup is built from), not only after.
+    _live_trainer = None
+    _live_router_hook = None
+
     @classmethod
     def from_state(cls, state):
         attrs = state.get("attributes", state)
-        inst = cls(trainer=None, router_hook=None)
+        inst = cls(trainer=cls._live_trainer, router_hook=cls._live_router_hook)
         inst.best_general = attrs.get("best_general")
         inst.last_general_ppl = attrs.get("last_general_ppl")
         inst._logged_step = None
@@ -1460,6 +1492,12 @@ class Fp32MasterOptimizer(torch.optim.Optimizer):
         for (_, p), m in zip(self.trainable, self.masters):
             if p.grad is not None:
                 m.grad = p.grad.detach().float()
+                # J2: fp16-gradient silent defect guard — master grad MUST be fp32
+                # (FSDP reduce_dtype=fp32; assert so a fp16 reduce can't silently
+                # round sub-ulp updates to zero in the master scheme).
+                if m.grad.dtype != torch.float32:
+                    raise RuntimeError("J2 MASTER GRAD DTYPE: %s != fp32 (fp16 reduce would "
+                                       "silently void fp32-master updates)" % m.grad.dtype)
         loss = self.inner.step(closure)
         # cast master -> shard dtype into the FSDP shard
         for (_, p), m in zip(self.trainable, self.masters):
@@ -1715,17 +1753,30 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if self.gsm8k_val:
             suite["gsm8k_val"] = self.gsm8k_val
             kinds["gsm8k_val"] = "gsm8k"  # V2: gsm8k cap 512 + numeric parser
-        try:
-            # V2: route kind from manifest component kinds; scores keys == ids.
-            scores = rt.score_exact_components(self.trainer.model, tok, suite,
-                                               component_kinds=kinds)
-        except Exception as e:
-            # Y2: fail-CLOSED on SYSTEMIC failure (generation/scoring crash) — do NOT
-            # swallow ALL results (that disabled the GSM8K hard-stop). Per-item parser
-            # errors are recorded inside score_exact_components (parser_errors) and
-            # skip only that item; a systemic exception here aborts the run.
-            rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
-            raise
+        # I2: RANK0-ONLY suite generation (DDP was generating identical suite on all 3
+        # ranks = 3x cost). rank0 generates + scores; broadcast scores to other ranks.
+        # loss-eval dict (val_all/general_512) stays all-rank (cheap forward).
+        # I1: per-kind save-point caps bound the per-save eval cost.
+        import torch
+        _is_main = self.trainer.accelerator.is_main_process
+        scores = None
+        if _is_main:
+            try:
+                scores = rt.score_exact_components(self.trainer.model, tok, suite,
+                                                   component_kinds=kinds,
+                                                   save_point_caps=rt.SAVE_POINT_CAPS)
+            except Exception as e:
+                # Y2 fail-CLOSED: systemic failure aborts (broadcast error so ranks
+                # don't hang); per-item parser errors recorded inside, skip item only.
+                rprint("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %r" % e)
+                scores = {"__systemic_error__": repr(e)}
+        if torch.distributed.is_initialized():
+            _obj = [scores]
+            torch.distributed.broadcast_object_list(_obj, src=0)  # I2 rank0 -> all
+            scores = _obj[0]
+        if scores and "__systemic_error__" in scores:
+            raise RuntimeError("FROZEN_SUITE_EVAL SYSTEMIC failure (fail-closed): %s"
+                               % scores["__systemic_error__"])
         # Y2: record per-item parser errors (not swallowed) for audit.
         _perr = {k: v.get("parser_errors") for k, v in scores.items() if v.get("parser_errors")}
         if _perr:
@@ -2543,8 +2594,30 @@ def main():
                 h = steps * step_s / 3600.0
                 rprint("TIME_STEP steps=%d hours=%.2f cost=$%.2f @ $%.2f/h"
                        % (steps, h, h * args.hourly_rate, args.hourly_rate))
-            rprint("TIME_STEP_DONE (excludes eval/save overhead — add ~10-15%% "
-                   "for eval every %d steps; per-domain val adds passes)" % args.eval_steps)
+            # I4: MEASURED save-point scoring overhead (delete false '10-15%' guess).
+            # Time ONE capped save-point suite scoring on rank0; re-price full smoke.
+            _eval_s = None
+            _fcb = next((c for c in trainer.callback_handler.callbacks
+                         if isinstance(c, FrozenSuiteEvalCallback)), None)
+            if _fcb is not None and RANK == 0 and _fcb.suite:
+                import time as _t
+                _rt = _fcb._runtime(); _fcb._decontam_suite(_rt)
+                _suite = dict(_fcb.suite); _kinds = dict(getattr(_fcb, "component_kinds", {}))
+                _t0 = _t.time()
+                _rt.score_exact_components(trainer.model, trainer.processing_class, _suite,
+                                           component_kinds=_kinds, save_point_caps=_rt.SAVE_POINT_CAPS)
+                _eval_s = _t.time() - _t0
+                rprint("I4 MEASURED save-point scoring (capped) = %.1fs per eval point" % _eval_s)
+            if _eval_s is not None:
+                _n_evals = eff_max_steps // max(1, args.eval_steps)
+                _eval_total_h = _n_evals * _eval_s / 3600.0
+                _train_h = eff_max_steps * step_s / 3600.0
+                rprint("I4 FULL-SMOKE RE-PRICE: train %.2fh + eval %.2fh (%d evals x %.1fs) "
+                       "= %.2fh total cost=$%.2f @ $%.2f/h (MEASURED, not 10-15%% guess)"
+                       % (_train_h, _eval_total_h, _n_evals, _eval_s, _train_h + _eval_total_h,
+                          (_train_h + _eval_total_h) * args.hourly_rate, args.hourly_rate))
+            rprint("TIME_STEP_DONE (eval/save overhead MEASURED above per I4; eval every %d steps)"
+                   % args.eval_steps)
         else:
             rprint("SETUP_OK time=%.1fs" % (time.time() - t0))
         return
@@ -2639,6 +2712,11 @@ def main():
         trainer.wsd_steps = num_decay    # horizon = cooldown_steps (instance override)
         trainer.lr_scheduler = None      # force rebuild for cooldown horizon
         trainer._cooldown_mode = True    # S3: rebuild scheduler after resume-from-best
+        # I5: set class-level live refs BEFORE cooldown resume so from_state restores
+        # trainer/router_hook DURING the cooldown train() callback restore -> guard
+        # evidence exists during cooldown evals (the phase soup is built from).
+        CadenceCallback._live_trainer = trainer
+        CadenceCallback._live_router_hook = router_hook
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False

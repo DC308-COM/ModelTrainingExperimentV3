@@ -63,7 +63,11 @@ def main():
                                    f"differ (first {_bad[:3]}); tag/contents mismatch")
             print(f"H5 delivery_dtype tag verified: {_tag} ({len(trained)} tensors)", flush=True)
     else:
-        print("H5: no train_meta.json delivery_dtype tag (legacy); accepting any dtype", flush=True)
+        # J4: dtype contract fail-CLOSED — abort on untagged legacy artifact (no
+        # fails-open accept; the delivery dtype must be declared to merge safely).
+        raise RuntimeError("J4 DTYPE CONTRACT FAIL-CLOSED: no train_meta.json delivery_dtype "
+                           "tag beside trainable_weights.pt — untagged legacy artifact rejected "
+                           "(re-deliver with H5 dtype tag)")
 
     # Map shard -> list of keys to patch
     shard_to_keys = {}

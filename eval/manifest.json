@@ -868,5 +868,19 @@
   "G6": "soup_delta_w fp16 deltas (consistent merge)",
   "G7": "gate-time proofs in setup-only (router counts>0, master roundtrip, fused-head co_name)",
   "G8": "smoke_avail RAM hard stop wired + disk hard stop"
+ },
+ "scoring_caps": {
+  "I1_save_point_caps": {
+   "gsm8k": 100,
+   "math": 100,
+   "time_holdout_post": 50,
+   "time_holdout_pre": 50,
+   "mcq": 100
+  },
+  "full_suite_and_hy4_judge": "ONLY at final/best-checkpoint",
+  "I2": "rank0-only suite generation + broadcast scores (DDP was 3x identical); loss-eval dict val_all/general_512 stays all-rank",
+  "I3": "gsm8k deduped out of loss-eval (suite generation scoring only); eval_dataset=val_all+general_512",
+  "I4": "gate TIMES one capped save-point scoring + prints REAL overhead + re-prices full smoke (false 10-15%% deleted)",
+  "I5": "callback trainer/router_hook refs restored at cooldown START via class-level live ref (guard evidence during cooldown evals)"
  }
 }

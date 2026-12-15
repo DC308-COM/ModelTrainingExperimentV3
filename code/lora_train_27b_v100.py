@@ -92,10 +92,14 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
         return {"args": {}, "attributes": {
             "best_general": self.best_general, "last_general_ppl": self.last_general_ppl}}
 
+    # I5: class-level live trainer ref set BEFORE cooldown resume so from_state restores
+    # it during cooldown train() callback restore -> guard evidence during cooldown evals.
+    _live_trainer = None
+
     @classmethod
     def from_state(cls, state):
         attrs = state.get("attributes", state)
-        inst = cls(trainer=None)
+        inst = cls(trainer=cls._live_trainer)
         inst.best_general = attrs.get("best_general")
         inst.last_general_ppl = attrs.get("last_general_ppl")
         return inst
@@ -396,10 +400,10 @@ def main():
         raise RuntimeError("V1 GENERAL_GUARD: --general-val-corpus REQUIRED (held-out "
                            "eval/general_val.jsonl disjoint from train); replay head is TRAINED. "
                            "Pass --allow-train-guard to override (loud, invalid).")
+    # I3: eval_dataset loss-eval = val_all + general_512 ONLY (cheap all-rank forward).
+    # gsm8k DEDUPED out of loss-eval — scored via suite GENERATION only (I1/I2), not a
+    # separate loss-eval domain (was duplicating gsm8k compute every eval point).
     eval_dataset = {"val_all": val_ds, "val_general_512": general_512}
-    # R4: wire --gsm8k-val (GSM8K accuracy general-control eval key).
-    if args.gsm8k_val and os.path.exists(args.gsm8k_val):
-        eval_dataset["val_gsm8k"] = load_dataset("json", data_files=args.gsm8k_val, split="train")
 
     LoRAPlusWSDTrainer.loraplus_ratio = args.loraplus_ratio
     LoRAPlusWSDTrainer.wsd_steps = args.max_steps
@@ -519,6 +523,9 @@ def main():
         trainer.wsd_steps = num_decay
         trainer.lr_scheduler = None
         trainer._cooldown_mode = True
+        # I5: live trainer ref BEFORE cooldown resume -> from_state restores it during
+        # cooldown evals (guard evidence during the phase soup is built from).
+        GeneralGuardCallback._live_trainer = trainer
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
