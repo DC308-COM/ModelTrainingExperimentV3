@@ -113,6 +113,8 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
         inst.last_general_ppl = attrs.get("last_general_ppl")
         return inst
 
+    _test_eval_count = 0  # TEST-ONLY hook counter (LORA_TEST_FORCE_COOLDOWN)
+
     def on_evaluate(self, args, state, control, metrics, **kwargs):
         if self.KEY not in metrics:
             return
@@ -121,6 +123,15 @@ class GeneralGuardCallback(TrainerCallback, ExportableState):
         if self.best_general is None or ppl < self.best_general:
             self.best_general = ppl
         regress = ppl / self.best_general - 1.0
+        # TEST-ONLY env hook (N2 evidence): LORA_TEST_FORCE_COOLDOWN=1 forces ONE
+        # regression on the 2nd eval to trigger early-stop -> cooldown resume, proving
+        # the N2 optimizer-rebuild path. ENV-GATED; ABSENT in production (unset by
+        # default); documented. Never set in the full-smoke / production launch.
+        if os.environ.get("LORA_TEST_FORCE_COOLDOWN") == "1":
+            GeneralGuardCallback._test_eval_count += 1
+            if GeneralGuardCallback._test_eval_count == 2:
+                regress = 0.05  # force >0.02 regression -> hard stop -> cooldown
+                rprint("TEST-ONLY LORA_TEST_FORCE_COOLDOWN: forced regression 0.05 on 2nd eval")
         metrics["eval_general_512_ppl"] = ppl
         metrics["eval_general_512_regression"] = regress
         if self.trainer is not None:  # W4: trainer ref may be None post-restore
@@ -196,6 +207,10 @@ class LoRAPlusWSDTrainer(SFTTrainer):
         # FRESH cooldown scheduler (last_epoch=0) so cooldown ANNEALS, not flat.
         super()._load_optimizer_and_scheduler(checkpoint_path)
         if getattr(self, "_cooldown_mode", False):
+            # N2: rebuild optimizer BEFORE scheduler if null (_load_best_model nulls it;
+            # create_scheduler(optimizer=None) would crash). Rebuild then schedule.
+            if self.optimizer is None:
+                self.create_optimizer()
             self.lr_scheduler = self.create_scheduler(
                 num_training_steps=self.args.max_steps, optimizer=self.optimizer)
             self.lr_scheduler.last_epoch = 0
@@ -280,12 +295,8 @@ def main():
         raise SystemExit("K10: --gsm8k-val requires --frozen-suite-dir (the GSM8K general "
                          "guard must not be silently absent)")
 
-    # ND-6: import shared D10 helpers from the 35B trainer (same dir).
-    import importlib.util
-    _sp = importlib.util.spec_from_file_location(
-        "qwen4_shared", os.path.join(os.path.dirname(os.path.abspath(__file__)), "qlora_train_qwen4.py"))
-    _shared = importlib.util.module_from_spec(_sp)
-    _sp.loader.exec_module(_shared)
+    # N7: single MODULE-SCOPE _shared import (above); main-local duplicate exec DELETED
+    # (was double-executing the 35B module). _shared is the module-level global.
 
     set_seed(args.seed)
     torch.cuda.set_device(LOCAL_RANK)
@@ -440,7 +451,7 @@ def main():
         warmup_steps=max(1, int(0.03 * args.max_steps)), fp16=True, bf16=False,  # transformers 5.27.1: warmup_steps (warmup_ratio removed)
         max_length=args.seq_len, packing=False, dataset_text_field="text",
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
-        optim="adamw_torch", logging_steps=10,
+        optim="adamw_torch", logging_steps=10, loss_type="nll",  # N5: explicit nll (gate static check)
         save_steps=args.save_steps, save_total_limit=args.save_total_limit, eval_strategy="steps",
         eval_steps=args.eval_steps, load_best_model_at_end=True,
         restore_callback_states_from_checkpoint=True,  # W4: restore best_general/patience
@@ -522,6 +533,9 @@ def main():
             # L3: gate measurement includes ALL wired components (gsm8k_val + suite).
             if _fcb.gsm8k_val:
                 _suite["gsm8k_val"] = _fcb.gsm8k_val; _kinds["gsm8k_val"] = "gsm8k"
+            # N8: same realpath dedupe as on_save (parity -> one honest measured cost).
+            _suite, _kinds = _rt.dedupe_suite_by_source(
+                _suite, _kinds, _fcb.frozen_suite_dir, getattr(_fcb, "gsm8k_val_path", None))
             _t0 = time.time()
             _rt.score_exact_components(trainer.model, tok, _suite, component_kinds=_kinds,
                                        save_point_caps=_rt.SAVE_POINT_CAPS)
@@ -583,6 +597,10 @@ def main():
         # I5: live trainer ref BEFORE cooldown resume -> from_state restores it during
         # cooldown evals (guard evidence during the phase soup is built from).
         GeneralGuardCallback._live_trainer = trainer
+        # N4: snapshot PRE-cooldown checkpoints so only THIS-RUN cooldown saves enter
+        # the soup (stale --resume checkpoints from a prior run cannot leak in).
+        _pre_ckpts = {d for d in os.listdir(args.output_dir) if d.startswith("checkpoint-")} \
+            if os.path.isdir(args.output_dir) else set()
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
@@ -599,10 +617,11 @@ def main():
                 _cb.trainer = trainer
             elif hasattr(_cb, "trainer") and getattr(_cb, "trainer", None) is None:
                 _cb.trainer = trainer
-        # T3/V4: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag phase.
+        # T3/V4/N4: soup ONLY THIS-RUN cooldown-phase ckpts (step > cooldown_start AND
+        # created this run, not stale --resume); tag phase.
         all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
-             if d.startswith("checkpoint-")),
+             if d.startswith("checkpoint-") and d not in _pre_ckpts),  # N4 this-run only
             key=lambda p: int(p.rsplit("-", 1)[1]))
         cooldown_ckpts = []
         for ck in all_ckpts:

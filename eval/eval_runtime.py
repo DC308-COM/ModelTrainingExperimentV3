@@ -117,7 +117,11 @@ EVAL_BATCH_SIZE = 8  # E2: bounded eval generation batch (unbounded -> OOM on su
 def batch_generate(model, tok, prompts, kind, device=None, eval_batch_size=EVAL_BATCH_SIZE):
     import torch
     prev_side = tok.padding_side
+    prev_trunc = getattr(tok, "truncation_side", "right")
     tok.padding_side = "left"
+    # N3: LEFT truncation — right-truncation cuts the 'Answer with a letter' / 'fixed in:'
+    # suffix instructions (and the question tail) -> biased scores. Keep the suffix.
+    tok.truncation_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
     # R6: generation in eval() mode (dropout off, deterministic); restore after.
@@ -141,6 +145,7 @@ def batch_generate(model, tok, prompts, kind, device=None, eval_batch_size=EVAL_
         new = out[:, enc["input_ids"].shape[1]:]
         results.extend(tok.batch_decode(new, skip_special_tokens=True))
     tok.padding_side = prev_side
+    tok.truncation_side = prev_trunc  # N3: restore
     if was_training:
         model.train()
     return results
@@ -149,6 +154,28 @@ def batch_generate(model, tok, prompts, kind, device=None, eval_batch_size=EVAL_
 # I1: per-kind item caps at SAVE-POINT scoring (full suite + hy4 judge ONLY at
 # final/best-checkpoint). Caps bound the per-save eval cost (was full suite every save).
 SAVE_POINT_CAPS = {"gsm8k": 100, "math": 100, "time_holdout": 50, "mcq": 100}
+
+
+def dedupe_suite_by_source(suite, kinds, frozen_suite_dir=None, gsm8k_val_path=None):
+    """N8/L3: dedupe components by SOURCE PATH identity (realpath), shared by on_save
+    AND the gate I4 measurement (parity -> one honest measured cost). gsm8k_val file ==
+    public_ood/gsm8k_test file -> ONE component, one cap. Returns (suite, kinds)."""
+    src_map = {}
+    if frozen_suite_dir:
+        man = os.path.join(frozen_suite_dir, "manifest.json")
+        if os.path.exists(man):
+            for cn, cc in json.load(open(man)).get("components", {}).items():
+                src_map[cn] = os.path.realpath(os.path.join(frozen_suite_dir, cc["file"]))
+    if gsm8k_val_path:
+        src_map["gsm8k_val"] = os.path.realpath(gsm8k_val_path)
+    seen, dedup = {}, {}
+    for n, items in suite.items():
+        src = src_map.get(n, n)
+        if src in seen:
+            continue
+        seen[src] = n; dedup[n] = items
+    kinds = {k: v for k, v in kinds.items() if k in dedup}
+    return dedup, kinds
 
 
 def score_exact_components(model, tok, suite, device=None, component_kinds=None,

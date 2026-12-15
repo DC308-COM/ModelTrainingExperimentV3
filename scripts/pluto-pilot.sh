@@ -17,7 +17,11 @@ GENERAL_VAL="${GENERAL_VAL:-$REPO/eval/general_val.jsonl}"
 REPLAY="${REPLAY:-$HOME/corpus-work/v3-subset/v3_replay.jsonl}"
 SEL_HASH="${SEL_HASH:-}"                                            # audit_v2 selection_hash (REQUIRED)
 BASE="$HOME/models/v3-base"
-OUT="$HOME/corpus-work/v3-lora-out"
+# STORAGE DECISION (CJ): ALL training outputs/checkpoints/evidence -> /mnt/hdd1 (4.6T
+# encrypted md0, 833G free); /home stays code+venv only. Disk hard stop measures $OUT
+# filesystem (/mnt/hdd1), threshold 12G (trivially satisfied). Supersedes telesto relocation.
+OUT="${OUT:-/mnt/hdd1/v3-runs}"
+mkdir -p "$OUT"
 PY="$HOME/venv-v3/bin/python"
 TRAIN="$(dirname "$0")/../code/lora_train_27b_v100.py"
 

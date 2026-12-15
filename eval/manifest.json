@@ -909,7 +909,16 @@
   "cadence": 100,
   "full_smoke_reprice_ceiling600": "train 2.35h + eval 1.93h (6 evals x 1160s) = 4.28h total; early-stop patience3 likely 1-3 evals (~2.3-3.3h)",
   "nan_guard": "L1 active (check_finite_loss per training_step; finite loss on gate timing steps)",
-  "M2": "all-rank I4 measurement (no FSDP2 deadlock)"
+  "M2": "all-rank I4 measurement (no FSDP2 deadlock)",
+  "full_smoke_reprice_cadence100": {
+   "train_h": 2.35,
+   "eval_ceiling_h": 1.93,
+   "eval_ceiling_count": 6,
+   "eval_per_point_s": 1160.0,
+   "total_ceiling_h": 4.28,
+   "likely": "early-stop patience3 -> 1-3 evals (~2.3-3.3h)",
+   "note": "N8 ONE measured cost; gate I4 dedupe parity with on_save (realpath); supersedes prior conflicting reprice entries"
+  }
  },
  "cadence_decision": {
   "eval_steps": 100,
@@ -917,15 +926,6 @@
   "was": 50,
   "rationale": "halves eval cost; general_512 PPL guard at 100-step cadence sufficient (continuous metric n=512); patience3 = 300-step grace, likely 1-3 evals before early stop",
   "coordinator": "Dix cadence decision"
- },
- "full_smoke_reprice_cadence100": {
-  "train_h": 2.34,
-  "eval_ceiling_h": 1.9,
-  "eval_ceiling_count": 6,
-  "eval_per_point_s": 1146.2,
-  "total_ceiling_h": 4.3,
-  "likely": "early-stop patience3 (300-step grace) -> 1-3 evals, ~2.3-3.3h actual",
-  "config": "vanilla verbatim r32 seq768 adamw_torch lr2e-4 seed42 ceiling600 save-limit3 caps K1 report-only GSM8K best-general+cooldown+soup"
  },
  "batch23_L_fixes": {
   "L1": "NaN/Inf hard stop IMPLEMENTED (check_finite_loss per-step training_step override + NanInfGuardCallback loss/grad_norm; both trainers; unit-tested injected NaN/Inf)",
@@ -948,5 +948,15 @@
   "a": "import both trainers + SFTConfig + all callbacks construct venv-v3 PASS",
   "b": "EXECUTED 27B 3-rank --time-step gate WITH --frozen-suite-dir: tok/s 491 VRAM 25.55GiB eval 1160s NaN-guard active PASS",
   "c": "EXECUTED merge-gate content-sha: matching pass + mismatch fail-closed abort PASS"
+ },
+ "batch25_N_fixes": {
+  "N1": "judge rank0-only + all-rank generate + atomic write tmp+replace + fire-ONCE class guard across cooldown + broadcast scores (evidence e PASS calls=1)",
+  "N2": "cooldown resume rebuild optimizer BEFORE scheduler if null (both); evidence d executed",
+  "N3": "eval truncation_side=left (preserve suffix instructions; right-trunc biased scores)",
+  "N4": "phase tagging THIS-RUN ckpts only (_pre_ckpts snapshot; stale --resume cannot enter soup) both",
+  "N5": "loss_type=nll explicit both SFTConfig (gate static check)",
+  "N6": "unwrap AcceleratedOptimizer getattr(opt,optimizer,opt) in MastersSave/restore/gate (post-prepare lifecycle)",
+  "N7": "single module-scope _shared import; main-local duplicate exec DELETED",
+  "N8": "gate measurement dedupe parity (shared dedupe_suite_by_source) + ONE measured cost in manifest"
  }
 }

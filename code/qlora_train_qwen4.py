@@ -1266,7 +1266,9 @@ class MastersSaveCallback(TrainerCallback):
 
     def on_save(self, args, state, control, **kwargs):
         import torch
-        opt = self.trainer.optimizer
+        # N6: post-prepare the optimizer is wrapped in AcceleratedOptimizer — unwrap to
+        # the inner Fp32MasterOptimizer (isinstance on the wrapper would miss it).
+        opt = getattr(self.trainer.optimizer, "optimizer", self.trainer.optimizer)
         if not isinstance(opt, Fp32MasterOptimizer):
             return
         # Z1: full_tensor() gather is COLLECTIVE — ALL ranks must call (not rank0-only).
@@ -1302,6 +1304,8 @@ def restore_masters(optimizer, checkpoint_path):
     to each rank's local DTensor shard (collective-safe). Fallback: rebuild from
     restored shards + warn. Returns True if masters restored from disk."""
     import torch
+    # N6: unwrap AcceleratedOptimizer post-prepare to the inner Fp32MasterOptimizer.
+    optimizer = getattr(optimizer, "optimizer", optimizer)
     if not isinstance(optimizer, Fp32MasterOptimizer):
         return False
     mp = os.path.join(checkpoint_path, "masters.pt")
@@ -1681,6 +1685,9 @@ class WSDTrainer:
         # pre-cooldown last_epoch cannot make cooldown run FLAT at min_lr. Rank-safe.
         super()._load_optimizer_and_scheduler(checkpoint_path)
         if getattr(self, "_cooldown_mode", False):
+            # N2: rebuild optimizer BEFORE scheduler if null (create_scheduler(None) crash).
+            if self.optimizer is None:
+                self.create_optimizer()
             self.lr_scheduler = self.create_scheduler(
                 num_training_steps=self.args.max_steps, optimizer=self.optimizer)
             self.lr_scheduler.last_epoch = 0  # anneal from cooldown start, not flat
@@ -1855,27 +1862,11 @@ class FrozenSuiteEvalCallback(TrainerCallback):
         if self.gsm8k_val:
             suite["gsm8k_val"] = self.gsm8k_val
             kinds["gsm8k_val"] = "gsm8k"  # V2: gsm8k cap 512 + numeric parser
-        # L3: dedupe by SOURCE PATH identity (gsm8k_val file == public_ood/gsm8k_test file
-        # -> ONE component, one cap), NOT mutated-content sha (decontam mutates items so
-        # content sha would miss the dup). Resolve each component's source file path.
-        _src_map = {}
-        if self.frozen_suite_dir:
-            _man = os.path.join(self.frozen_suite_dir, "manifest.json")
-            if os.path.exists(_man):
-                for _cn, _cc in json.load(open(_man)).get("components", {}).items():
-                    _src_map[_cn] = os.path.realpath(os.path.join(self.frozen_suite_dir, _cc["file"]))
-        if self.gsm8k_val:
-            _src_map["gsm8k_val"] = os.path.realpath(self.gsm8k_val_path) if getattr(self, "gsm8k_val_path", None) else "gsm8k_val"
-        _seen_src, _dedup = {}, {}
-        for _n, _items in suite.items():
-            _src = _src_map.get(_n, _n)  # fall back to name if no path
-            if _src in _seen_src:
-                rprint("L3 DEDUPE component %s == %s (source path %s) — skipped"
-                       % (_n, _seen_src[_src], _src))
-                continue
-            _seen_src[_src] = _n; _dedup[_n] = _items
-        suite = _dedup
-        kinds = {k: v for k, v in kinds.items() if k in suite}
+        # L3/N8: dedupe by SOURCE PATH identity via the SHARED helper (parity with the
+        # gate I4 measurement -> one honest measured cost). gsm8k_val file ==
+        # public_ood/gsm8k_test file -> ONE component, one cap (not mutated-content sha).
+        suite, kinds = rt.dedupe_suite_by_source(
+            suite, kinds, self.frozen_suite_dir, getattr(self, "gsm8k_val_path", None))
         # L2: ALL-RANK suite generation on BOTH backends (DDP+FSDP2); rank0 records scores.
         # DELETES the rank0-only+broadcast branch (removes collective-mismatch, ddp_timeout
         # margin, and trainer.model-identity risks at once; wall-time unchanged since ranks
@@ -1931,26 +1922,43 @@ class FrozenSuiteEvalCallback(TrainerCallback):
                    "binomial SE~%.1f%% at n=%d)" % (acc, n, wilson_lo, wilson_hi,
                    100 * (acc * (1 - acc) / n) ** 0.5, n))
 
+    _judge_fired = False  # N1: class-level fire-ONCE guard across cooldown re-entry
+
     def on_train_end(self, args, state, control, **kwargs):
-        # F3: judged novel_reasoning 500 at final/best via Tencent hy4 (independent
-        # of trained base). Judge model+version recorded in manifest.
+        # F3/N1: judged novel_reasoning at final/best via Tencent hy4 (independent of
+        # trained base). N1: rank0-ONLY judge (was 3-4x hy4 spend on all ranks); all-rank
+        # generation (FSDP2 collectives); atomic write (tmp+replace, no concurrent writers);
+        # fire-ONCE across cooldown re-entry; broadcast judged scores to other ranks.
         novel = self.suite.get("novel_reasoning")
-        if not novel:
+        if not novel or FrozenSuiteEvalCallback._judge_fired:
             return
         rt = self._runtime()
         tok = self.trainer.processing_class
+        import torch, subprocess
+        _is_main = self.trainer.accelerator.is_main_process
         try:
             prompts = [it["text"] for it in novel]
-            resp = rt.batch_generate(self.trainer.model, tok, prompts, "novel")
-            import subprocess
-            key = subprocess.check_output(["pass", "show", "tencent/api-key"]).decode().strip()
-            verdicts = rt.judge_novel(novel, resp, key=key)
-            avg = sum(v["score"] for v in verdicts) / len(verdicts) if verdicts else 0
-            self.trainer.log({"novel_reasoning_judged_avg": avg, "judge_model": rt.JUDGE_MODEL})
-            rprint("FROZEN_SUITE_EVAL final: novel_reasoning judged avg=%.3f judge=%s"
-                   % (avg, rt.JUDGE_MODEL))
-            json.dump({"judge_model": rt.JUDGE_MODEL, "avg": avg, "verdicts": verdicts},
-                      open(os.path.join(args.output_dir, "novel_judged.json"), "w"), indent=1)
+            resp = rt.batch_generate(self.trainer.model, tok, prompts, "novel")  # all-rank
+            avg, verdicts = None, None
+            if _is_main:
+                key = subprocess.check_output(["pass", "show", "tencent/api-key"]).decode().strip()
+                verdicts = rt.judge_novel(novel, resp, key=key)  # N1 rank0-only hy4 call
+                avg = sum(v["score"] for v in verdicts) / len(verdicts) if verdicts else 0
+                _out = os.path.join(args.output_dir, "novel_judged.json")
+                _tmp = _out + ".tmp"
+                with open(_tmp, "w") as _f:
+                    json.dump({"judge_model": rt.JUDGE_MODEL, "avg": avg, "verdicts": verdicts},
+                              _f, indent=1)
+                os.replace(_tmp, _out)  # N1 atomic write
+                rprint("FROZEN_SUITE_EVAL final: novel_reasoning judged avg=%.3f judge=%s (rank0)"
+                       % (avg, rt.JUDGE_MODEL))
+            if torch.distributed.is_initialized():
+                _obj = [{"avg": avg, "verdicts": verdicts}]
+                torch.distributed.broadcast_object_list(_obj, src=0)  # N1 broadcast scores
+                avg, verdicts = _obj[0]["avg"], _obj[0]["verdicts"]
+            FrozenSuiteEvalCallback._judge_fired = True  # N1 fire-once
+            if avg is not None:
+                self.trainer.log({"novel_reasoning_judged_avg": avg, "judge_model": rt.JUDGE_MODEL})
         except Exception as e:
             rprint("FROZEN_SUITE_EVAL final judge error (non-fatal): %r" % e)
 
@@ -2511,7 +2519,7 @@ def main():
         activation_checkpointing_kwargs={"use_reentrant": False},
         use_liger_kernel=False,  # rely on trl fused LM head (fused-head gate below)
         optim=optim,  # full_ft single-card adamw_bnb_8bit (else NO-GO); else adamw_torch
-        logging_steps=10,
+        logging_steps=10, loss_type="nll",  # N5: explicit nll (gate static check otherwise None NO-GO)
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         save_only_model=False,  # decision B: full optimizer/scheduler resume (~0.7 GB)
@@ -2689,11 +2697,13 @@ def main():
             rprint("G7 ROUTER GATE: no Experts modules (dense path) — documented exemption")
         # (b) full_ft fp32-master state_dict/load_state_dict roundtrip at gate
         # (optimizer+masters resume proof; scheduler exercised above).
-        if getattr(trainer, "_full_ft", False) and isinstance(trainer.optimizer, Fp32MasterOptimizer):
-            _sd = trainer.optimizer.state_dict()
-            _pre = [m.clone() for m in trainer.optimizer.masters]
-            trainer.optimizer.load_state_dict(_sd)
-            if not all(torch.equal(a, b) for a, b in zip(trainer.optimizer.masters, _pre)):
+        # N6: unwrap AcceleratedOptimizer post-prepare to inner Fp32MasterOptimizer.
+        _opt = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
+        if getattr(trainer, "_full_ft", False) and isinstance(_opt, Fp32MasterOptimizer):
+            _sd = _opt.state_dict()
+            _pre = [m.clone() for m in _opt.masters]
+            _opt.load_state_dict(_sd)
+            if not all(torch.equal(a, b) for a, b in zip(_opt.masters, _pre)):
                 raise RuntimeError("G7 MASTER ROUNDTRIP GATE FAIL: masters != pre-save")
             rprint("G7 MASTER ROUNDTRIP GATE OK: fp32 masters state_dict/load_state_dict roundtrip")
             # H6: exercise restore_masters (masters.pt persist+restore path) at gate.
@@ -2703,10 +2713,10 @@ def main():
             # smoke; gate covers the plain-tensor restore + persistence roundtrip.
             import tempfile as _tf
             _gdir = _tf.mkdtemp()
-            # M4: use state_dict() (full_tensor()-safe for DTensor masters), not raw .cpu().
-            torch.save(trainer.optimizer.state_dict()["masters"], os.path.join(_gdir, "masters.pt"))
-            torch.save(trainer.optimizer.inner.state_dict(), os.path.join(_gdir, "inner_state.pt"))
-            if not restore_masters(trainer.optimizer, _gdir):
+            # M4/N6: use unwrapped _opt state_dict() (full_tensor()-safe), not raw .cpu().
+            torch.save(_opt.state_dict()["masters"], os.path.join(_gdir, "masters.pt"))
+            torch.save(_opt.inner.state_dict(), os.path.join(_gdir, "inner_state.pt"))
+            if not restore_masters(_opt, _gdir):
                 raise RuntimeError("H6 RESTORE_MASTERS GATE FAIL: masters.pt restore returned False")
             rprint("H6 RESTORE_MASTERS GATE OK: masters.pt+inner_state restore exercised "
                    "(rank-offset DTensor reshard exempt at single-card gate; multi-rank smoke covers)")
@@ -2766,6 +2776,9 @@ def main():
                 # L3: gate measurement includes ALL wired components (gsm8k_val + suite).
                 if _fcb.gsm8k_val:
                     _suite["gsm8k_val"] = _fcb.gsm8k_val; _kinds["gsm8k_val"] = "gsm8k"
+                # N8: same realpath dedupe as on_save (parity -> one honest measured cost).
+                _suite, _kinds = _rt.dedupe_suite_by_source(
+                    _suite, _kinds, _fcb.frozen_suite_dir, getattr(_fcb, "gsm8k_val_path", None))
                 _t0 = _t.time()
                 _rt.score_exact_components(trainer.model, trainer.processing_class, _suite,
                                            component_kinds=_kinds, save_point_caps=_rt.SAVE_POINT_CAPS)
@@ -2882,6 +2895,9 @@ def main():
         # evidence exists during cooldown evals (the phase soup is built from).
         CadenceCallback._live_trainer = trainer
         CadenceCallback._live_router_hook = router_hook
+        # N4: snapshot PRE-cooldown ckpts so only THIS-RUN cooldown saves enter soup.
+        _pre_ckpts = {d for d in os.listdir(args.output_dir) if d.startswith("checkpoint-")} \
+            if os.path.isdir(args.output_dir) else set()
         if best:
             trainer.train(resume_from_checkpoint=best)
         trainer._cooldown_mode = False
@@ -2897,11 +2913,11 @@ def main():
                 _cb.trainer = trainer; _cb.router_hook = router_hook
             elif hasattr(_cb, "trainer") and getattr(_cb, "trainer", None) is None:
                 _cb.trainer = trainer
-        # T3/V4: soup ONLY cooldown-phase ckpts (step > cooldown_start); tag each.
-        # V4: include EARLY cooldown ckpts too (all cooldown-phase, not just last-3).
+        # T3/V4/N4: soup ONLY THIS-RUN cooldown-phase ckpts (step > cooldown_start AND
+        # created this run, not stale --resume); tag each. V4: include early cooldown ckpts.
         all_ckpts = sorted(
             (os.path.join(args.output_dir, d) for d in os.listdir(args.output_dir)
-             if d.startswith("checkpoint-")),
+             if d.startswith("checkpoint-") and d not in _pre_ckpts),  # N4 this-run only
             key=lambda p: int(p.rsplit("-", 1)[1]))
         cooldown_ckpts = []
         for ck in all_ckpts:
