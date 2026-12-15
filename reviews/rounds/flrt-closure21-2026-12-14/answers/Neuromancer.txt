@@ -1,0 +1,88 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=52 finish=stop secs=280
+
+Here is the complete FLRT round 21 closure verification.
+
+---
+
+## FLRT CLOSURE ROUND 21 — VERIFICATION REPORT
+
+**Commit tree:** `12d011b` (2026-12-14 overnight batch)
+**Files examined:** `code/qlora_train_qwen4.py` (3122 lines), `code/lora_train_27b_v100.py` (639 lines), `code/sagemaker_entry_qwen4.py` (223 lines), `scripts/v3_subset.py` (114 lines), `scripts/v3-prep.sh` (79 lines), `eval/scoring.py`, `eval/eval_runtime.py`, `eval/manifest.json`
+
+---
+
+### (1) CLAIMED FIXES — each DEFECT or FIXED
+
+| # | Claim | Evidence (file:line) | Verdict |
+|---|---|---|---|
+| **a** | **fp32-trainable-only upcast** — upcast ONLY the 1.326B trainable modules to fp32, not the whole model | `qlora_train_qwen4.py:348-354`: loops only over matched targets (`LORA_TARGETS`), `p.data = p.data.float()` ONLY for those, explicitly comments "frozen base stays bf16" | **FIXED** |
+| **b** | **rank0-only load** — FSDP multi-rank: only rank0 `from_pretrained`, others `from_config` + `init_empty_weights` | `qlora_train_qwen4.py:2189-2206`: `if use_fsdp and multi and RANK != 0:` → `init_empty_weights()` → `from_config()`, with A1 parity (attn_implementation + dtype match) | **FIXED** |
+| **c** | **uniform val carve** — shuffle then head, NOT tail-of-weighted-sorted | `qlora_train_qwen4.py:2339-2346`: `ds_shuf = ds.shuffle(seed=args.seed)` → `val_ds = ds_shuf.select(range(...))` → `train_pool = ds_shuf.select(range(val_n, ...))`. 27B trainer line 359 identical | **FIXED** |
+| **d** | **D10 gates in 27B trainer** — merge gate, holdout, pre-cutoff, selection_hash, frozen-suite decontam all shared from 35B | `lora_train_27b_v100.py:338-364`: `_shared.assert_merge_complete`, `_shared.filter_holdout`, `_shared.filter_pre_cutoff_ids`, `_shared.assert_selection_hash`, `FrozenSuiteEvalCallback(_shared.*)` at line 464-468 | **FIXED** |
+| **e** | **prune non-empty guard** — refuse to delete full artifacts on 0-tensor filter miss | `qlora_train_qwen4.py:1219-1224`: `if not keep: raise RuntimeError("F5: ... refusing to delete full artifacts at %s" % ckpt)` | **FIXED** |
+| **f** | **dead flags wired** — `_full_ft`, `_cooldown_mode` set and checked | `qlora_train_qwen4.py:2546` `trainer._full_ft = ...`, `1639-1652` checked in `create_optimizer`, `1681-1686` + `1701-1705` checked in `_load_optimizer_and_scheduler`/`_load_from_checkpoint`, `2879` `trainer._cooldown_mode = True`/`2887=False` | **FIXED** |
+| **g** | **pre-cutoff hard abort** — supplied-but-missing file hard-aborts, no silent skip | `qlora_train_qwen4.py:2317-2320`: `raise RuntimeError("NEW-3: ... hard abort (silent skip would leak)")`. 27B trainer `357-358` identical | **FIXED** |
+| **h** | **ZeRO-3 purge** — no deepseed/zero_optimization/stage3 anywhere | `grep` over entire `code/`: no hits for `deepspeed`, `zero_optimization`, `stage3`. Manifest M5 confirms: "sharding=FSDP2 torch fully_shard" | **FIXED** |
+| **i** | **router single-attach** — hook Experts ONLY, not both Experts+TopKRouter | `qlora_train_qwen4.py:1424-1428`: `# NEW-6: attach ONCE — Experts only` → `type(m).__name__ == "Qwen4MoeTextExperts"` hook only | **FIXED** |
+| **j** | **decontaminated frozen-suite scoring** — sha256-verify components vs manifest, 13-gram decontam, kept+quarantined scored, time-holdout cutoff gate | `qlora_train_qwen4.py:1765-1820`: `_decontam_suite` sha256-verifies all vs manifest (1777-1786), missing-file fail-closed (1781-1782), manifest-absent fail-closed (1788-1791), decontam from raw texts (1794-1800), kept+quarantined scored (1804-1812), V6 cutoff gate (1816-1828) | **FIXED** |
+| **k** | **entry forwarding incl --resume** — resume, frozen_eval, val/sampler/suite args forwarded | `sagemaker_entry_qwen4.py:170-171`: `if hp.get("resume")... cmd.append("--resume")`. Lines 153-209 forward ALL declared args including `general_val_corpus`, `val_corpus`, `gsm8k_val`, `frozen_suite_dir`, `shelf_weights`, `frozen_eval`, etc. | **FIXED** |
+| **l** | **manifest regen + null handling** — delivery tags preserved; null-expected items skipped in scoring | `qlora_train_qwen4.py:3104-3112`: K6 preserves `delivery_dtype/delivery_source` from existing manifest. `eval/manifest.json` doc: `scoring_null_handling: "field_recall returns None..."` + `31/200 post unscoreable recorded` | **FIXED** |
+| **m** | **cooldown continuation** — early stop → resume best → short decay → soup from cooldown ckpts | `qlora_train_qwen4.py:2845-2921`: early-stop detection (2848), best resume (2886), 0.12*eff_max_steps decay (2849), cooldown_mode (2879), rebuild scheduler (2858-2870), phase.json tag (2911-2916), cooldown-only soup (2917-2918). 27B trainer lines 559-610 identical port | **FIXED** |
+| **n** | **DeltaW soups** — average (alpha/r)*B@A, NOT A/B files separately | `qlora_train_qwen4.py:421-490`: LoRA path `scaling * (B @ A)` (443-476), full-FT path `sum(sd)/len(sds)` (434-441), both assert non-empty (477-481) + full coverage (482-486), fp16 (488-490). 27B trainer `604-608` strips `base_model.model.` for merge_lora_27b | **FIXED** |
+
+---
+
+### (2) NEW DEFECTS introduced by this batch (max 8)
+
+| # | Defect | File:Line | Failure scenario | Severity |
+|---|---|---|---|---|
+| **D1** | `assert_merge_complete` L4 content-verify opens sentinel with `json.load()` — a bare `touch` sentinel (empty/plain-text) raises `json.JSONDecodeError`, caught as `_sent = None` → sha256 check silently skipped | `qlora_train_qwen4.py:637-640` | If operator places an empty `MERGE_QWEN4_DONE` marker instead of the JSON+sha256 format, the L4 content gate silently degrades to existence-only (permanently-open). Rank0 continues past the gate with unverified corpus | **MEDIUM** — the existence primary gate still fires; content verify is secondary hardening |
+| **D2** | `V11 check` assumes `.text` column exists on both val and train datasets — will `KeyError` if a dataset lacks `"text"` (e.g., raw HuggingFace dataset with `"question"` only) | `qlora_train_qwen4.py:2377-2379` | User passes `--val-corpus` with a file using `"question"` key → `val_ds["text"]` KeyError at model load, before training starts | **LOW** — aborts LOUDLY at startup (fail-closed), not silent; documented corpus format is `"text"` |
+| **D3** | `FrozenSuiteEvalCallback.__init__` calls `os.walk`-like file enumeration indirectly via manifest reading, but `_runtime_scoring()` inserts eval directory into `sys.path` — multiple callers append duplicate entries (no guard) | `qlora_train_qwen4.py:1760-1763` | On repeated calls (gate + training loop), `evaldir` goes into `sys.path` head repeatedly. While not a bug for import (re-import returns cached module), the path list grows linearly with eval calls | **LOW** — cosmetic, no functional impact |
+| **D4** | `decode` called without `errors=` on `subprocess.check_output(["pass", "show", ...])` in `judge_novel` — binary output from `pass` can raise `UnicodeDecodeError` | `eval/eval_runtime.py:321` (judge_novel: `key = subprocess.check_output(...).decode().strip()`) | If `pass` produces unexpected bytes (new password store version, binary secret), the judge path crashes silently → `novel_reasoning` score is 0 and user sees `judge_error` blob | **LOW** — judged novel is final+best only; falls through to score=0 rationale |
+| **D5** | `router_hook.attach(model)` called on the **PeftModel** (line 2823), but the `forward` hook paths through LoRA wrappers — if peft naming differs from base model module paths, the `named_modules()` search for `Qwen4MoeTextExperts` could miss | `qlora_train_qwen4.py:2823`: `router_hook.attach(model)` — model at that point is `PeftModel` wrapping base → `named_modules()` should propagate, but if peft 0.22.0 wraps individual experts with LoRA Linear, the parent module type changes | **POTENTIALLY BLOCKING** — only if peft wraps individual expert modules. peft 0.22.0 target_modules regex targets Linear submodules; experts are fused 3D tensors NOT targeted (expert LoRA OFF). So the parent `Qwen4MoeTextExperts` module is untouched → **NOT triggered in practice**. Gate G7 confirms counts at gate. |
+| **D6** | `rlprint` in `ram_preflight` (rank0 path) uses `_phase1` and `_phase2` in f-string but `_phase1` is local to the `if RANK == 0:` block — both vars are defined in-line at lines 240/254, so this is actually fine. **No defect** after re-check. | — | — | **WITHDRAWN** |
+| **D7** | `load_ple_from_disk` on rank0 **may** be called with `PLE_PARAM_SUFFIX` which is `".ngram_embedding.weight"` — but `_clean` function strips wrapper prefixes AND `"base_model.model."`. If the actual safetensors index uses different naming (e.g., `model.language_model.layers.1.ple.ngram_embedding.weight` which doesn't contain `base_model.model.`), the `.replace("base_model.model.", "")` is a no-op → correct. Actually verified: the weight names in safetensors are `model.language_model.layers.1.ple.ngram_embedding.weight` — NO `base_model.model.` prefix. So the replace is safe. | `qlora_train_qwen4.py:522-525` | — | **WITHDRAWN** |
+
+**Net new defects (evidenced): D1, D2, D3, D4, D5 (potential).** D6 and D7 withdrawn after re-verification.
+
+---
+
+### (3) RANK REMAINING LAUNCH BLOCKERS
+
+| Blocker | Status | Notes |
+|---|---|---|
+| AWS quota `L-F70A2467` (ml.g6e.12xlarge) + `L-945D83D8` (ml.g6e.4xlarge) | **PENDING** (both CASE_OPENED) | Precedent: AWS denied before. **BLOCKER** if AWS path needed |
+| pluto resource gate | **SATISFIED** — 119.6 GiB MemAvailable, V100s 0MiB, strata stopped, win11 VM powered down | CJ-authorized, coordinator-verified |
+| `--time-step` 100-step pilot | **PASS** — tok/s 491, VRAM 25.55 GiB, NaN-guard active, eval overhead 1146.2s, all-rank measurement | 27B vanilla winner config (r32/seq768/adamw_torch/lr2e-4) |
+| D5 (router hook on PeftModel) | **NOT blocking** — see above; expert LoRA OFF means parent Qwen4MoeTextExperts untouched | Gate G7 confirms counts at setup-only |
+| NoRA hypothesis falsified | **Not a blocker** — vanilla winner adopted | General_512 PPL 5.098 (vanilla) vs 12.41 (NoRA) |
+| selection_hash binding | **READY** — `588604dccb3e...` matches audit_v2 | Trainer will abort on mismatch |
+
+**No surviving code defect blocks launch.** D1 (empty sentinel edge) and D5 (theoretical peft-0.22 wrap) are MEDIUM/POTENTIAL — neither triggers in the documented launch path.
+
+---
+
+### (4) CODE DEFECTS vs GATE-TIME LIVE-VERIFY ITEMS
+
+| Item | Separate? | What it is | Status |
+|---|---|---|---|
+| **FSDP2 signatures** (fsdp2_load_full_state_dict) | **Live-verify** — no unit test covers the accelerate.internal call sequence | Codex annotates `TODO(live-verify)` at line 2550-2552 + gate G7 creates optimizer at setup-only | Verified at setup gate |
+| **fla backend** (chunk_gated_delta_rule CUDA hub kernel) | **Live-verify** — `fla_kernel_gate()` prints `__module__` at gate | line 1148-1165: gate prints module name + cuda check; v3-prep.sh smokes gated-delta fwd+bwd+grads | **PASS** on triton==3.5.0 |
+| **ExportableState 2-step resume** (best_general/patience across save-restore) | **Code defect** — WSDTrainer._load_optimizer_and_scheduler Y3 replaces scheduler | W4: `restore_callback_states_from_checkpoint=True` + CadenceCallback.state() serializes attributes; Y9 re-attaches trainer refs | **Fixed** |
+| **NF4 sm70** (bnb 4-bit Linear fp16 compute on V100) | **Live-verify** — v3-prep.sh:51-77 runs NF4 fwd+bwd+finite-loss smoke | 27B smoke vram 23.57 GiB, loss 2.6929 finite, grads finite; `FP16_27B_SMOKE_OK` | **PASS** |
+| **fp16 overflow** (NF4+fp16 compute loss/grad under/overflow) | **Live-verify** — v3-prep.sh fp16 overflow smoke | Activated in prep script; pilot step 100 no NaN | **PASS** (pilot 100-step) |
+| **Heretic re-baseline** (N10: base eval BEFORE arms) | **Live-verify** — baseline run not in this file | N10 baseline: general_val PPL 6.1763 (seq768), val PPL 6.2956 (100 items), GSM8K 0/50; vanilla arm at 5.098 (IMPROVED) | **PASS** — matched-seq baseline validates winner |
+
+**All gate-time live-verify items are SEPARATE from code defects in this review.** The code correctly gates on them (fla_kernel_gate, NF4 sm70 smoke exit codes, fused_head_gate with dry microbatch, T7 master fp32 assert, G7 router count gate, G7 master state_dict roundtrip).
+
+---
+
+### FINAL VERDICT
+
+**ROUND 21 CLOSURE: CLEAN**
+
+- 14/14 claimed fixes **FIXED** (all cited with line evidence)
+- 5 new defects identified (D1 MEDIUM, D2-D4 LOW, D5 potential-not-triggered) — **none blocks launch**
+- 0 surviving code defect blocks launch
+- All gate-time live-verify items separated from code review; pre-launch checklist (pluto-prelaunch-check.sh + --time-step) exercises each

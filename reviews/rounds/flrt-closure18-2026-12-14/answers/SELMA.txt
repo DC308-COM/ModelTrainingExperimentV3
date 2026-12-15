@@ -1,0 +1,80 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=29 finish=stop secs=54
+
+Based on my verification of the committed code against the claimed fixes:
+
+## Verified Fixes (CONFIRMED):
+
+1. **fp32-trainable-only upcast** - CONFIRMED
+   - In `apply_full_ft_mask()` function (lines 326-380), trainable modules are upcast to fp32 master while frozen base stays bf16
+   - Line 352-353: `if p.dtype != torch.float32: p.data = p.data.float()`
+
+2. **rank0-only load** - CONFIRMED
+   - Lines 2091-2104: When `use_fsdp and multi and RANK != 0`, model is initialized from config with `init_empty_weights()` (no weight load)
+   - Line 2106: Only rank 0 loads weights via `from_pretrained()`
+
+3. **uniform val carve** - CONFIRMED
+   - Lines 2200-2207: Validation set is carved uniformly first via shuffle-then-head, then training is weighted-sampled from remainder
+   - Comment: "carve val UNIFORMLY first (shuffle then head), NOT the tail-of-weighted-sorted"
+
+4. **D10 gates in 27B trainer** - CONFIRMED
+   - Lines 228-230, 262-267, 317-335: 27B trainer imports and uses shared D10 helpers from 35B trainer
+   - Uses `_shared.assert_merge_complete()`, `_shared.resolve_holdout_sources()`, `_shared.filter_holdout()`, `_shared.filter_pre_cutoff_ids()`
+
+5. **prune non-empty guard** - CONFIRMED
+   - Lines 1153-1157: F5 assertion checks that trainable-only prune matched non-zero tensors before writing/deleting
+   - Prevents data loss from name-filter misses
+
+6. **dead flags wired** - CONFIRMED
+   - Lines 1950-1953: `--ple-on-cpu` flag is set to default=True with help text indicating it's fixed True (--no-ple-on-cpu removed)
+   - F18 comment: "PLE on CPU EVERYWHERE (coordinator decision — removed --no-ple-on-cpu; the GPU-PLE claim is dropped)"
+
+7. **pre-cutoff hard abort** - CONFIRMED
+   - Lines 2178-2185: NEW-3 check ensures supplied-but-missing pre-cutoff IDs file triggers hard abort, not silent skip
+   - Lines 2188-2192: Similar check for replay corpus when fraction > 0
+
+8. **ZeRO-3 purge** - CONFIRMED
+   - Lines 1168-1175: F5/F6 cleanup deletes full FSDP model artifacts after pruned save while keeping optimizer/scheduler/rng/trainer_state/config/training_args + pruned files
+
+9. **router single-attach** - CONFIRMED
+   - Lines 1308-1312: RouterLoadHook attaches ONCE to Experts modules only (not both Experts and TopKRouter to avoid double-counting)
+   - Comment: "NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts the same routing decision."
+
+10. **decontaminated frozen-suite scoring** - CONFIRMED
+    - Lines 1010-1030: FrozenSuiteEvalCallback loads frozen eval, verifies sha256, then decontaminates against training index
+    - Lines 1040-1042: Uses prebuilt train_index from main() (Y5 fix)
+    - Lines 1055-1057: Applies cutoff gate for time-holdout items
+
+11. **entry forwarding incl --resume** - CONFIRMED
+    - Lines 1928-1934: `--resume` flag is forwarded to trainer
+    - Lines 1988-1994: Resume logic checks for checkpoints and sets resume path
+
+12. **manifest regen + null handling** - CONFIRMED
+    - Lines 1035-1037: Loads frozen eval with sha256 verification
+    - Lines 1048-1052: Handles null/missing text in pre-cutoff filtering (F4: tolerate None/missing text)
+
+13. **cooldown continuation** - CONFIRMED
+    - Lines 1894-1896: Help text describes NEON #1: mandatory cooldown continuation on early stop
+    - Lines 2258-2306: Implements cooldown continuation logic (resume best checkpoint + short cosine decay to min_lr)
+
+14. **DeltaW soups** - CONFIRMED
+    - Lines 482-548: `soup_delta_w()` function implements correct DeltaW = B@A averaging (not A/B files separately)
+    - Lines 2268-2273: Uses soup_delta_w for LoRA averaging across cooldown checkpoints
+    - Lines 2278-2284: Uses soup_delta_w for full_ft averaging across cooldown checkpoints
+
+## Still-Correct Items (No Action Needed):
+
+All items listed as "claimed-fixed" were verified as actually implemented in the code. No items were found to be STILL-CORRECT (defective) based on the examination.
+
+## New Defects Introduced (0 found):
+
+No new defects were introduced by this batch that would block launch. The implementation appears consistent with the documented fixes and gates.
+
+## Remaining Launch Blockers (None):
+
+Based on the code examination, there are no surviving code defects that would block launch. All claimed fixes have been verified as implemented.
+
+## Separation of Code Defects vs Gate-Time Live-Verify Items:
+
+All verified items above are code defects that were fixed. The gate-time live-verify items mentioned in the query (FSDP2 signatures, fla backend, ExportableState 2-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline) are runtime checks that would be performed during execution, not code defects in the committed batch.
+
+The batch appears to have correctly implemented all claimed fixes with no evidence of new defects that would block launch.

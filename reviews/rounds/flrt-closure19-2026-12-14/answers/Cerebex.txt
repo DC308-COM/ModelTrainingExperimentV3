@@ -1,0 +1,58 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1269
+
+**OVERALL GRADE: C+ — Competent Wiring, Sloppy Adjudication.** The fix batch is real and mostly verifiable, but the batch *introduces* one defect that its own commit message disproves, ships a dedupe that fails its own stated test case, and launders a vacuous assert past review as "protection." The round does **not** close clean.
+
+---
+
+## 1. Claimed-fix verification (opened in the committed tree @a4521c8)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32 **trainable-only** upcast | **FIXED** | `code/qlora_train_qwen4.py:351` — `apply_full_ft_mask` upcasts only `requires_grad` params of matched modules; frozen base stays bf16; whole-model fp32 load avoided |
+| rank0-only load (multi-rank) | **FIXED** | `:2167` — non-rank0 `init_empty_weights` + `from_config` with A1 attn/dtype parity; rank0 loads + `fsdp2_load_full_state_dict` broadcast |
+| Uniform val carve | **FIXED** | `:2279` — `ds.shuffle(seed)` → head = val, tail = weighted train pool; no more tail-of-sorted skew |
+| D10 gates in 27B trainer | **FIXED** | `lora_train_27b_v100.py:266,322,388` — imports shared helpers; merge gate, holdout, pre-cutoff, selection hash all enforced; R5 replay hard-abort |
+| Prune non-empty guard | **FIXED** | `qlora:1199` — raises *before* save/delete on 0-tensor match; A4 `model.safetensors` re-added for best-reload |
+| Dead flags wired in entry | **FIXED** | `sagemaker_entry_qwen4.py:163-170` — `general_val_corpus/val_corpus/gsm8k_val/frozen_suite_dir/shelf_weights/resume/cooldown/time_*` forwarded |
+| Pre-cutoff hard abort | **FIXED** | `qlora:2257` — supplied-but-missing → hard abort; S2 default to repo file; `R8` in `v3_subset.py` |
+| ZeRO-3 purge | **FIXED** (by withdrawal) | NF4 withdrawn in docstring; no ZeRO hybrid path remains; bf16/fp16 + FSDP2 only |
+| Router single-attach | **FIXED** | `:1377` — Experts-only hook; E6 fail-closed on 0 counts; G7 gate-time assert |
+| Decontaminated frozen-suite scoring | **FIXED** (callback path) | `:1706` `_decontam_suite`: U8 recursive sha-verify, U6 fail-closed, Y5 prebuilt index, U4/V6 cutoff gate, quarantine-keep-flagged |
+| Entry `--resume` forwarding | **FIXED** | `entry:170` |
+| Manifest regen + null handling | **FIXED** | `:3033` K6 carries `delivery_dtype`/`delivery_source` into final meta; `field_recall` None-skip + `null_expected_counts` in manifest |
+| Cooldown continuation | **FIXED** | `:2773` — resume best, `last_epoch=0` fresh scheduler (Y3, rank-safe), bounded E3 phase, G2 best-survival assert |
+| DeltaW soups | **FIXED** | `:421` — `scaling*(B@A)` (R7), independent coverage gates (G4), fp16 (G6), full_ft variant strips prefixes via `_load` |
+
+**One claim I cannot confirm and you must not re-assert as verified:** "K7 REAL fp32-gradient protection" (`:701`). The assert checks `mp.reduce_dtype != torch.float32` on a policy object **constructed with `reduce_dtype=torch.float32` two lines above**. That is a tautology wearing a tautology's coat — it can never fire against any runtime configuration, because there is no input to misconfigure. You replaced the J2 tautology with an identical one one level up. This is config documentation, not protection. Re-grade it as such.
+
+## 2. NEW defects introduced by this batch (4 confirmed, 1 rejected-with-prejudice)
+
+**NEW-19-A (BLOCKER for the 35B gate): K3 gate-time suite measurement deadlocks the FSDP2 path.** `qlora:2695`: `if _fcb is not None and RANK == 0 and _fcb.suite:` → rank0-only `score_exact_components(trainer.model, …)`. At gate time `trainer.model` is **already fully_shard'ed** (wrap happens before trainer construction). K2's own commit text states the mechanism: *"FSDP2: ALL ranks generate … rank0-only would DEADLOCK on collective mismatch."* Batch 22 fixes that exact bug in `FrozenSuiteEvalCallback.on_save` (`:1819` backend branch) and then re-introduces it verbatim in the gate measurement. Failure scenario: 4-rank AWS `--time-step --frozen-suite-dir` (the gate the plan *mandates* for I4 re-pricing) → rank0 enters `model.generate`, ranks 1-3 fall through to `return` and exit → torchrun tears down → collective failure. The 27B DDP path is unaffected (no-grad generate is allreduce-free under DDP). The irony of fixing a deadlock in one function and cloning it into another in the same commit is, frankly, the review's centerpiece.
+
+**NEW-19-B: K4 dedupe fails on its own canonical case.** `:1798` hashes `json.dumps(_items, sort_keys=True)` — but `FrozenSuiteEvalCallback.__init__` has already *mutated* `gsm8k_val` items (`it["text"] = it["question"]`), adding a key the manifest's `public_ood/gsm8k_test` items lack. Different serialized bytes → different sha → no dedupe. Failure: `--gsm8k-val` + `--frozen-suite-dir` (the K10-mandated pairing) scores gsm8k twice per save point under the double cap (200 generations, not 100) — inflating the I4-measured eval overhead that K3 exists to make honest.
+
+**NEW-19-C: `--frozen-eval` dead-ends; its own comment lies.** `:2338-2348`: loaded, sha-verified, decontaminated, printed — then discarded. `frozen_items` is consumed by no callback, no file write, no downstream path. The comment asserts "the decontaminated suite is what gets evaluated"; evaluation comes *solely* from `--frozen-suite-dir`. Any operator supplying the D10 suite via `--frozen-eval` gets manifest statistics and zero evaluation. Either persist the decontaminated file or delete the claim.
+
+**NEW-19-D (minor): 27B smoke has no `--resume` and never passes `resume_from_checkpoint`** (`lora_train_27b_v100.py:518` — bare `trainer.train()`). The 35B got NEW-4 opt-in resume; the 27B — the *pluto path actually being launched first*, 6.16 h re-priced — restarts from zero on any crash. Parity claimed, not delivered.
+
+**Rejected:** I interrogated the `EarlyStopOnceCallback(early_stopping_patience=…)` no-`args` construction as a candidate TypeError-at-startup. It survives since closure-2 brief line 2069, and the pilot arms (`pilot_vanilla_arm` executed, `time_s: 3224.3`) ran this exact pattern in the pinned venv. Withdrawn — re-raising it would be my own unverified speculation, which I hold others to a standard against.
+
+## 3. Launch-blocker ranking (remaining)
+
+1. **NEW-19-A** — blocks the mandated 35B `--time-step --frozen-suite-dir` gate (deadlock). Not a blocker for 27B pluto.
+2. **NEW-19-B** — cost/overhead corruption of the I4 pricing record; not fatal.
+3. **NEW-19-C / NEW-19-D** — wiring honesty and smoke crash-recovery; not fatal.
+
+Surviving *previously raised* code items: none found still-broken in the files opened; the earlier F/N/NEW/ND/P lists as claimed are wired.
+
+## 4. Code defects vs. declared gate-time live-verify
+
+**Code defects (this round):** NEW-19-A through D above; K7's self-satisfied assert (vacuity, not breakage).
+
+**Gate-time live-verify items (correctly deferred, cite nothing against them yet):** fsdp2_load_full_state_dict signature; fla 0.6.0 backend attribute on the real train path; ExportableState 2-step resume fidelity (`masters.pt`/`inner_state.pt` DTensor reshard incl. accelerate's optimizer save path colliding with the custom `{"opt","masters"}` state_dict format); NF4 sm70 (already smoke-closed per manifest); fp16 overflow at seq768 scale; Heretic re-baseline; fused-head GO/NO-GO on the **full_ft** path (note the internal tension: G7(c) treats full_ft fused-head co_name as mere "evidence" while `fused_head_gate` hard-aborts all paths — resolve which one you mean before the gate pretends it's a gate).
+
+## Verdict
+
+**Round 19 does NOT close CLEAN.** NEW-19-A is a surviving code defect on the 35B gate path.
+
+**Mandatory revisions before resubmission:** (1) make the I4 gate measurement backend-branched exactly like K2 — FSDP2: all ranks score, rank0 times and reports; DDP: rank0-only is acceptable; (2) compute the K4 sha over the *pre-mutation* item dicts, or normalize both components to a canonical key set before hashing; (3) persist the decontaminated `--frozen-eval` output (or remove the false comment and the flag's evaluation implication); (4) port `--resume` opt-in to the 27B trainer or write down why a 6-hour smoke is allowed to crash unresumably; (5) re-label K7 as a construction invariant, not a gradient-integrity gate. Then — and only then — re-present for closure.

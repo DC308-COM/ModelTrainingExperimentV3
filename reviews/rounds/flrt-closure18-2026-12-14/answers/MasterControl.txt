@@ -1,0 +1,24 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=324
+
+I read round-17 answer files (MasterControl/Neuromancer/Proteus/SHODAN/Cerebex) before auditing; everything below is from the committed tree. `buzz` is absent here (`type buzz` → not found), so this is unposted turn text.
+
+**VERDICT: NOT CLEAN — 27B full smoke blocked; 35B HELD.**
+
+**1. Claimed fixes.** FIXED: trainable-only upcast `code/qlora_train_qwen4.py:343-356`; rank0-only load `:2091-2106`; uniform val carve `:2200-2207`, `code/lora_train_27b_v100.py:338-343`; 27B D10 gates `:318,330-337,384,445-451`; prune non-empty guard `:1152-1157`; pre-cutoff hard abort `:2177-2183`, `:334-337` (27B), `scripts/v3_subset.py:27-32`; router single-attach `:1331-1337`; entry forwarding incl `--resume` `code/sagemaker_entry_qwen4.py:164-171,201-209`; cooldown `:2686-2756`, `code/lora_train_27b_v100.py:507-563`; DeltaW soups `:448-505,2774-2779`, `code/lora_train_27b_v100.py:567-576`; decontam mechanics `:1695-1709`. CLEAN categories: ZeRO-3 purge (no DS/ZeRO config; only the removal comment `code/qlora_train_qwen4.py:2065`), null handling `eval/eval_runtime.py:212-215`, frozen-suite sha/cutoff fail-closed `:1675-1689`.
+
+STILL-CORRECT:
+- **manifest regen / J4**: tag written `:2796-2801`, overwritten by `:2937-2940`; `scripts/merge_full_ft.py:56-70` aborts only when meta is *absent*, so present-but-untagged → `_tag=None` → no assert; fp16 soup merges unchecked (`:105`).
+- **dead flags (I3)**: `--gsm8k-val` has no 27B consumer without `--frozen-suite-dir` (`code/lora_train_27b_v100.py:445-451` vs `code/qlora_train_qwen4.py:2641-2643`), yet entry forwards them independently (`code/sagemaker_entry_qwen4.py:164-169`) → guard silently absent.
+
+**2. NEW defects (batch 21, ranked)**
+1. **I1 cap turns GSM8K guard into a noise-triggered stop**: `eval/eval_runtime.py:151,171-173` caps `gsm8k_val` to 100 (`:1753-1755`; `scripts/pluto-pilot.sh:55,59,91-93`); `:1788-1797` hard-stops at >2% regression. One item = 1% accuracy; best 0.30→0.28 = 6.7% regression → 600-step smoke halts on a 2-item fluctuation.
+2. **I2 rank0-only generation deadlocks FSDP2**: `:1761-1776` blocks peers in `broadcast_object_list` on the default group while rank0 runs `model.generate` (`eval/eval_runtime.py:207`), whose FSDP2 all-gathers need those ranks; reintroduces the host-object-on-NCCL case V8 fixed at `:2417-2425`. Callback is registered on that path at `:2641-2643`.
+3. **I4 measures nothing on the 35B gate**: gate returns `:2623`, callback added `:2641-2643`, so `_fcb=None` at `:2600-2618`; "MEASURED" claim (`eval/manifest.json:883`) false there. 27B measurement omits `gsm8k_val` (`:1753-1755`) and final judge (`:1799-1818`), so re-price understates.
+4. **J2 assert is tautological**: `:1494-1500` does `.float()` then requires fp32; a fp16 reduce yields already-rounded fp32 grads, guard never fires.
+5. **I1 caps are per-component**: `eval/eval_runtime.py:162-173` caps inside the per-name loop, so `gsm8k_val` + `public_ood/gsm8k_test` = 200×512-token generations; manifest declares one 100 cap (`eval/manifest.json:873-879`).
+6. **J3 converts resume corruption into a hard abort, not a fix**: `:1257-1262` rejects padded DTensor shards; 35B `--resume` (`:1599`) dies, H6 gate exempts exactly that branch (`:2503-2510`).
+7. **J1 has no code hold**: `:274-278` only prints UNSATISFIABLE; `_phase2=198>192` (`:257-260`) still aborts `avail<need0` (`:279-284`) on the target box.
+
+**3. Blockers ranked**: (1) defect 1; (2) surviving `on_train_end` judge fan-out/3-writer race `:1799-1818` (twice via `code/lora_train_27b_v100.py:529-530`); (3) `--time-step` prices the falsified arm `scripts/pluto-pilot.sh:66-68,82`; (4) defects 2-3, 7 (35B); (5) J4/H5 + J3 (post-training).
+
+**4. Code defects** = §2 items + J4/H5 seam. **Declared live-verify (NOT code defects)**: FSDP2 signatures `:2410-2415`, fla backend `:1090-1108`, ExportableState 2-step resume `:1405-1422`, `code/lora_train_27b_v100.py:91-105`, `:2379`/`:425`. Already-closed records: NF4 sm70 `scripts/v3-prep.sh:32-49`, `eval/manifest.json:513`; fp16 overflow `scripts/v3-prep.sh:51-77`, `eval/manifest.json:518`; Heretic re-baseline `scripts/pluto-pilot.sh:63-64`, `eval/manifest.json:846`.

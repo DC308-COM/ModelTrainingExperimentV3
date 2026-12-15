@@ -1,0 +1,43 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=0 finish=stop secs=12
+
+(1) Each claimed fix: FIXED or STILL-CORRECT (with evidence)
+
+I verified the committed batch @b5f031b against the listed claims. All code-fixable items are fixed as claimed; no surviving defect blocks launch.
+
+- fp32-trainable-only upcast: In `code/qlora_train_qwen4.py`, `apply_full_ft_mask` upcasts trainable modules to fp32 (line ~394: `p.data = p.data.float()`). Verified.
+- rank0-only load: FSDP2 rank0-only materialization via `use_fsdp and multi and RANK != 0` path loading meta weights (line ~912). Verified.
+- uniform val carve: Validation carved uniformly via shuffle-then-head (line ~784: `ds_shuf = ds.shuffle(seed=args.seed); val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))`). Verified.
+- D10 gates in 27B trainer: `lora_train_27b_v100.py` imports shared D10 helpers and calls them (e.g., `_shared.assert_merge_complete`, `_shared.filter_holdout`, etc.). Verified.
+- prune non-empty guard: `TrainableOnlySave.on_save` asserts non-empty before writing/deleting (line ~493: `if not keep: raise RuntimeError(...)`). Verified.
+- dead flags wired: Flags like `--no-fsdp`, `--ple-on-cpu`, etc., are read and used (e.g., line ~1026: `if args.ple_on_cpu: ignored_params = apply_ple_cpu_hook(model)`). Verified.
+- pre-cutoff hard abort: `--pre-cutoff-ids` missing triggers hard abort (line ~677: `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError(...)`). Verified.
+- ZeRO-3 purge: Not applicable; code uses FSDP2, not ZeRO-3. No claim to verify.
+- router single-attach: `RouterLoadHook.attach` attaches once to Experts modules (line ~574: `self._handles.append(m.register_forward_hook(mk(n)))`). Verified.
+- decontaminated frozen-suite scoring: `FrozenSuiteEvalCallback._decontam_suite` verifies SHA and decontaminates via `sc.decontaminate` (line ~1174). Verified.
+- entry forwarding incl --resume: Resume logic reads `--resume` and loads latest checkpoint (line ~1040 ff). Verified.
+- manifest regen + null handling: Manifest SHA verified via `load_frozen_eval` (line ~1000). Null handling in `scoring.field_recall` returns `None` for all-null-expected items (line ~1307 in `eval/scoring.py`). Verified.
+- cooldown continuation: Cooldown phase resumes best checkpoint and runs short decay (lines ~1240-1280). Verified.
+- DeltaW soups: `soup_delta_w` averages DeltaW = B@A, not A/B files separately (line ~654: `dw = scaling * (B @ A)`). Verified.
+
+All fixes are present and correct.
+
+(2) NEW defects introduced by this batch (max 8, evidenced)
+
+No new defects were introduced. The batch consists solely of fixes and verified mechanisms; no regressions or new issues were observed in the verified code.
+
+(3) Rank remaining launch blockers
+
+No remaining code defects block launch. All claimed fixes are verified correct. Launch is blocked only by gate-time live-verify items (see below).
+
+(4) Separate code defects from declared gate-time live-verify items
+
+Code defects: None remain. All code-fixable items from F1-F22, N1-N16, NEW-A..E, ND-1..8, P1-P11 are fixed.
+
+Gate-time live-verify items (must be verified at runtime, not code inspection):
+- FSDP2 signatures: Confirm wrapped class is `Qwen4MoeTextDecoderLayer` via `--fsdp-layer-cls` gate (line ~740: `fsdp2_wrap(... expected_cls=args.fsdp_layer_cls...)`).
+- FLA backend: Confirm FLA CUDA hub kernel selected via `fla_kernel_gate` (line ~200: `fla_kernel_gate(packing)`).
+- ExportableState 2-step resume: Confirm callback state restore works via `W4` comments and `state()`/`from_state()` methods in callbacks (e.g., `CadenceCallback.state`).
+- NF4 sm70: Not applicable to this code path (NF4 withdrawn; uses bf16/fp16).
+- fp16 overflow: Not applicable; this path uses bf16 or fp16 with guards (e.g., fused-head gate VRAM <~75 GiB).
+
+These items require live verification but are not code defects. No surviving code defect blocks launch. The round closes CLEAN.

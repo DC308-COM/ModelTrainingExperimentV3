@@ -1,0 +1,94 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1474
+
+# FLRT Closure Round 21 — Audit Report (batch 24 M-list + L/K/J-list verification @ committed tree, 2026-12-14)
+
+**Method note:** git log/status were permission-denied; HEAD identification rests on the round brief. Every cite below is from a line I opened in the snapshot via read-only search. `eval/` inventory confirmed directly: `MERGE_QWEN4_DONE`, `general_val.jsonl`, `pre_cutoff_window_ids.json`, `scoring.py`, `eval_runtime.py`, `manifest.json` all ship with code.
+
+---
+
+## Overall Grade: **B — Fixes Genuinely Landed; Claim Overstatements and Two Unexercised Suspects Prevent an Unqualified Pass**
+
+This is the first batch whose "EXECUTED" column contains actual executions rather than assertions (manifest `process_change_executed_evidence` a/b/c). But the team again confused *comments that say a gate protects them* with *a gate that can fire* (see K7 below), left two PLAUSIBLE runtime defects unexercised because the executed evidence covers only the 27B DDP path, and the `--val-eval-samples` help text describes a cadence the code does not implement. Almost, children. Almost is not clean.
+
+---
+
+## 1. Claimed-Fix Verification
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast (NEON a) | **FIXED** | `code/qlora_train_qwen4.py:354` — `p.data = p.data.float()` inside the per-target-module loop of `apply_full_ft_mask` (`:327`); frozen base stays bf16. Fail-closed on count mismatch against `FULL_FT_TRAINABLE_EXPECTED`. |
+| 2 | rank0-only load (NEON b) | **FIXED** | `:2230` `if use_fsdp and multi and RANK != 0:` → `from_config` meta-init with A1 attn/dtype parity; rank0 alone takes `from_pretrained`. |
+| 3 | Uniform val carve (NEON c / F12) | **FIXED** | `:2343-2345` shuffle-then-head val before weighted train sampling; 27B parity at `code/lora_train_27b_v100.py:360-362`. V11 overlap abort `qlora:2387`, `lora:403`. |
+| 4 | D10 gates in 27B trainer (ND-6) | **FIXED** | `lora:339` merge gate, `:352/:358` holdout+pre-cutoff, `:403` V11, `:405` selection hash, `:280` K10. |
+| 5 | Prune non-empty guard (F5) | **FIXED** | `qlora:1222` `if not keep: raise` **before** any write/delete in `TrainableOnlySave`. |
+| 6 | Dead flags wired, entry forwarding incl. `--resume` (NEON d) | **FIXED** | `code/sagemaker_entry_qwen4.py:164-169` loop forwards `general_val_corpus/val_corpus/gsm8k_val/frozen_suite_dir/shelf_weights`; `:171` `--resume`, `:182` `--no-pre-cutoff`, `:184` `--allow-train-guard`, `:186` selection hash, `:207` time-warmup/reps. All map to real argparse flags. |
+| 7 | Pre-cutoff hard abort (NEW-3) | **FIXED** | `qlora:2319`, missing-file abort in both trainers; `v3_subset.py` R8 parity. Default `eval/pre_cutoff_window_ids.json` exists. |
+| 8 | ZeRO-3 purge (M5) | **FIXED** | Grep over `code/` for `deepspeed|zero_optimization`: sole hit is the docstring at `qlora:1073`. No import, no config. |
+| 9 | Router single-attach (NEW-6) | **FIXED** | `qlora:1427` hooks only `Qwen4MoeTextExperts`; E6 fail-closed in `load_cv`; G7 gate exercises counts>0. |
+| 10 | Decontaminated frozen-suite scoring (F3n) | **FIXED** | `_decontam_suite` `qlora:1765`; recursive sha-verify `:1782-1784`; decontam per component `:1804`; quarantine KEPT+flagged `:1807`; U4/V6 cutoff gate `:1812`. |
+| 11 | Manifest regen + null handling (K6) | **FIXED** | delivery keys carried before final write `qlora:3105-3110`; `eval_runtime.py:214` skips None-recall items from the mean. |
+| 12 | Cooldown continuation (NEON #1 / Y3 / V4 / E3 / G2) | **FIXED** | `qlora:2854-2910`: `num_decay=max(1,int(0.12*eff))`, `cooldown_start` from best ckpt `:2866`, save cadence `:2871`, I5 live refs `:2880`, G2 best-survives assert `:2891`, E3 bounded phase `:2909`. |
+| 13 | DeltaW soups (NEON #2 / R7 / G4 / G6) | **FIXED** | `qlora:493` `dw = scaling * (B @ A)`; independent coverage gates; fp16 materialization `:2954`. 27B parity `lora:626-628` with W7 prefix strip. |
+| 14 | M1 NameError fix | **FIXED** | `lora:53` `_sp.loader.exec_module(_shared)` at module scope; `:190` calls `_shared.check_finite_loss` in `training_step`. |
+| 15 | M2 all-rank I4 gate | **FIXED** (executed on DDP) | manifest evidence (b): 1160 s measured, all-rank. FSDP2 variant unexecuted. |
+| 16 | M4 DTensor-safe masters state_dict | **FIXED in code, DEAD at runtime** — see new defect ND-21-3. |
+| 17 | L1 NaN/Inf, L2 all-rank suite, L3 path dedupe, L4 content-sha merge gate, L5 resume parity, L6 ddp_timeout, L7 PLE, L8 rank-consistent error | **FIXED** | `lora:190`, `qlora:1866-1876`, manifest evidence (c) executed; `lora:548`, L7 at `qlora:2562/2570`. |
+| 18 | NF4 sm70 / fp16 overflow / Heretic re-baseline | **CLOSED** | manifest `sm70_kernel_finding.results`, `fp16_overflow_smoke_T4`, `n10_seq768_rebaseline` — all marked EXECUTED on pluto GPU2. |
+
+**No claimed fix is absent.** That is a first for this series; the failures have moved to the seams.
+
+---
+
+## 2. Pedantic Nitpicks (claims that outrun their own code)
+
+1. **K7 is a tautology masquerading as protection.** `fsdp2_wrap` constructs `MixedPrecisionPolicy(..., reduce_dtype=torch.float32)` and *two lines later* asserts it equals fp32. The "REAL fp32-gradient protection" comment (`qlora`, K7 block) describes a check that cannot ever fire. The J2 assert was withdrawn for being tautological; its replacement is equally vacuous. Either derive `reduce_dtype` from configuration or stop claiming the assert is a guard.
+2. **`RAM_PREFLIGHT_GIB = 113.0` does not contain what its comment says.** The comment claims "bf16 whole-model load (~113GiB) + fp32 trainable upcast + margin"; the constant funds neither the 5.3 GB upcast nor an explicit margin. Saved only because phase2 (160 GiB) dominates `need0` and makes phase1 arithmetic irrelevant.
+3. **`--val-eval-samples` help text is fiction.** It promises "frequent eval on this val subset; full 2000 at save points (roundtable cadence)." No dual-cadence exists: the dict `eval_dataset` evaluates every domain at *every* eval point. Cost was re-priced from measurement (I4), so no budget damage — but the claim is unimplemented.
+4. **`_is_main` (`qlora:1884`) and `_logged_step` (`:1494`) are dead variables** — leftovers of the deleted rank0-only branch. Harmless; sloppy.
+5. **27B executes the 35B module body twice** — module scope `lora:53` *and* again in `main()` at `:288`. Wasteful, not wrong.
+6. **`soup_delta_w` fallback `scaling = 2.0`** (`qlora:475`) silently assumes alpha=2r when `adapter_config.json` is absent; a NoRA artifact (alpha=r) would double-scale. Unreachable in practice (peft always writes the config), but the guard-by-accident pattern is exactly what produced K7.
+
+---
+
+## 3. NEW Defects Introduced/Surfaced by This Batch (5 of max 8)
+
+**ND-21-1 (minor, cost + artifact race) — `FrozenSuiteEvalCallback.on_train_end` is unrank-guarded.** `qlora:1934-1953`: every rank calls `batch_generate` on the 500 novel prompts *and* `judge_novel` → **4× hy4 judge spend** and `subprocess.check_output(["pass", ...])` (`:1946`) executed on every rank; `novel_judged.json` (`:1953`) is written by all ranks concurrently on a shared filesystem — non-atomic writes to the same path. Failure scenario: cooldown completes, 4 ranks judge simultaneously → 2000 judge calls instead of 500, and `novel_judged.json` interleaves. Every other write in this file is rank0-guarded (F3 discipline); this one isn't.
+
+**ND-21-2 (PLAUSIBLE, loud at free gate) — `fused_head_gate` static check may false-NO-GO on `loss_type`.** `qlora:1100/1105` require `checks["loss_type"] == "nll"`; no `loss_type` is set in `SFTConfig`. If transformers 5.27.1's `TrainingArguments.loss_type` defaults to `None` (unverifiable from this snapshot — no library source shipped), `static_ok` is permanently False → F10 aborts at the 35B `--setup-only` gate. Fail-closed and free, so not a paid-spend risk — but the gate cannot pass until someone either sets `loss_type="nll"` explicitly or accepts None. The B1–B5 false-NO-GO traps were corrected; this one wasn't.
+
+**ND-21-3 (suspect, *silent* — the dangerous kind) — masters persistence is dead post-`accelerator.prepare`.** `MastersSaveCallback.on_save` gates on `isinstance(opt, Fp32MasterOptimizer)` where `opt = self.trainer.optimizer` (`qlora:1270`), and `restore_masters` (`:1366`-adjacent) does the same. After `Trainer.train()` wraps the optimizer in `AcceleratedOptimizer` (standard transformers behavior), both isinstance checks fail → **`masters.pt`/`inner_state.pt` are never written and never restored at runtime**; resume falls to the rebuild-from-shards fallback and *silently discards AdamW momentum + fp32 masters*. The G7/H6 gate passes precisely because it runs *before* prepare. Provenance: the isinstance pattern is Y4/Z1-era, but batch 24's M4 touched exactly this machinery and the gate still samples the wrong phase of the object lifecycle. Failure scenario: full_ft multi-rank run early-stops, cooldown resumes from best → masters rebuild without momentum → cooldown LR anneals against a momentum-less optimizer → soup quality degraded with no error. One-line fix: check `getattr(opt, "optimizer", opt)`.
+
+**ND-21-4 (minor, eval validity) — prompt truncation cuts the answer instructions.** `eval/eval_runtime.py:120` sets `padding_side="left"` but never sets `truncation_side`; `:137-138` truncates at `max_length=2048` with the tokenizer default (right). For any prompt over 2048 tokens, truncation removes the *tail* — which is where `score_exact_components` appended "Answer with a letter." / "fixed in: ..." (`:151` caps, A5 prompt builders). Failure scenario: long CyberMetric stems silently lose the instruction suffix → degraded, systematically biased scores recorded as suite accuracy. Fix: `tok.truncation_side = "left"` inside the padded region.
+
+**ND-21-5 (minor, resume edge) — stale checkpoints can poison the cooldown soup set.** E3 classification (`qlora:2909`) tags by raw step numbers against `args.output_dir`'s *entire* directory listing. With `--resume` over a prior attempt, a stale `checkpoint-N` with `cooldown_start < N ≤ cooldown_start+num_decay` is tagged "cooldown" and fed to `soup_delta_w` alongside genuine cooldown checkpoints. Coverage gates will often catch key mismatches, but not weight drift. Fix: bind phase tagging to the resume attempt (e.g. mtime or the `phase.json` set written this run).
+
+---
+
+## 4. Launch Blockers, Ranked
+
+**Path 1 — pluto 27B smoke (compute_pick): NO surviving code defect blocks launch.** M1 fixed at module scope; the executed 3-rank `--time-step` gate (tok/s 491, VRAM 25.55 GiB, eval 1160 s, NaN guard active) covers the actual launch config; D10 gates, V11, cooldown, and soup are wired and parity-checked. The procedural checklist (earlyoom, strata, smokes, selection_hash) is external to this tree.
+
+**Path 2 — 35B FSDP2 paid arm: not launchable, by design and by defect.**
+1. **ND-21-3** (silent, full_ft only) — must be fixed or gate-verified before any full_ft run; it degrades exactly the cooldown/soup delivery the batch built.
+2. **ND-21-2** — loud at the free gate; trivial fix, but it will stop the gate.
+3. ND-21-1/4/5 — quality/cost defects, not launch blockers.
+
+---
+
+## 5. Code Defects vs Declared Gate-Time Live-Verify Items
+
+**Code defects (must be fixed to close clean against the 35B path):** ND-21-1, ND-21-3; ND-21-2 and ND-21-4/5 pending one-line fixes.
+
+**Declared live-verify (correctly labeled, still unexecuted — the entire 35B FSDP2 machinery has zero executed evidence):**
+- `fsdp2_load_full_state_dict` import path/signature against accelerate 1.16.0 (`qlora`, F15 block TODO);
+- PLE `p.data =` assignment onto post-`fully_shard` DTensor shard params (L7 block — whether a plain-tensor assignment onto a DTensor is legal at all);
+- FSDP2 all-rank `model.generate` correctness (27B evidence covers DDP only);
+- ExportableState 2-step resume under 5.27.1 (W4/M3 cover construction, not a real resume);
+- fla kernel-backend attribute (TODO in `fla_kernel_gate`);
+- plan-doc/code drift: `QWEN4-35B-TRAINING-PLAN.md` still instructs `FSDP_STATE_DICT_TYPE=SHARDED_STATE_DICT` while the code sets `FULL_STATE_DICT` (`qlora:2202`) — reconcile the document before someone "helpfully" follows it.
+
+---
+
+## Verdict
+
+**Round 21 closes CLEAN for the pluto 27B smoke** — no surviving code defect on that path. **It does not close clean unqualified**: ND-21-3 is a silent, unexercised defect on the full_ft delivery path the batch itself claims to have hardened, and ND-21-2 will false-NO-GO the 35B free gate. Fix those two (a one-line isinstance unwrap and an explicit `loss_type`), kill the `on_train_end` rank race, set `truncation_side`, and stop writing comments asserting properties your constants and asserts don't have. Then resubmit.

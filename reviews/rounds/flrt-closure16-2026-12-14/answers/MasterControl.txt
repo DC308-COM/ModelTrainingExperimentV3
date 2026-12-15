@@ -1,0 +1,23 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=405
+
+Solo review — I read the tree directly; the only other-agent material I saw was `reviews/` Grep path hits, no conclusions used. No `buzz messages send` tool/CLI exists in this harness, so this text is unposted.
+
+**VERDICT: round 16 does NOT close CLEAN** — two launch-relevant defects survive (ranked below).
+
+**(1) Claimed fixes — category CLEAN: 14/14 FIXED in code, none STILL-CORRECT.**
+- fp32 trainable-only upcast `code/qlora_train_qwen4.py:324-334`; rank0-only load `:2037-2052`.
+- uniform val carve `qlora:2150-2153`, `code/lora_train_27b_v100.py:335-339`, `scripts/v3_subset.py:69-72`.
+- 27B D10 gates `27b:314,327-333,380,388-399,441-447`; prune non-empty guard `qlora:1133-1138`; pre-cutoff hard abort `qlora:2123-2129`, `27b:330-333`, `scripts/v3_subset.py:28-32`.
+- dead flags + `--resume` `code/sagemaker_entry_qwen4.py:163-171,181-209`; ZeRO-3 purge `qlora:2003-2013` (NO_WRAP/FULL_STATE_DICT, `FSDP_SYNC_MODULE_STATES` removed); router single-attach `qlora:1302-1308`, fail-closed `:1312-1319`.
+- decontaminated suite scoring `qlora:1622-1693,1702`, `eval/eval_runtime.py:149-213`, `eval/scoring.py:346-352`; manifest regen/null handling `eval/manifest.json:474-486`, `eval/eval_runtime.py:101-110,204`.
+- cooldown `qlora:2595-2627`, `27b:498-523`; DeltaW soups `qlora:446-486`, `27b:560-569`, `scripts/merge_lora_27b.py:47`.
+
+**(2) NEW defects (batch 19), severe first**
+1. **G5 preflight under-budgets the PLE phase.** Index added only to `_phase1` (`qlora:250-254`), but `train_index` is built `:2211` BEFORE the PLE broadcast `:2360-2380` and retained through training `:2553`; `_phase2` omits `WORLD*2GiB`, as does the non-rank0 branch `:233`. Failure: WORLD=4, 192GiB MemAvailable → `need0=190` passes (`:248-254`), real PLE-phase host peak ≈198GiB → OOM.
+2. **G1 gate/evidence drift (27B launch).** `--time-step` uses `$COMMON` with default `--nora`/ratio4/lr1e-4 (`scripts/pluto-pilot.sh:52-55,61-62`; `27b:212,219-222`); full smoke uses `--no-nora --loraplus-ratio 1.0 --lr 2e-4` (`pluto-pilot.sh:76,84-86`) → `adamw_torch` fp32 (`27b:143-154`). Gate VRAM/tok-s never covers the launch config; manifest contradicts the winner optimizer (`eval/manifest.json:784` = 8bit vs `:853`/`:839` = adamw_torch, "pilot evidence covers launch config exactly").
+3. **G3 replay regression.** `qlora:2164-2165` and `27b:351` omit `prefiltered`, so source-less replay hard-aborts `qlora:712-725`; `eval/v3_replay_general.jsonl:1` has only `text`. Failure: raw `--replay-corpus` Wikipedia path aborts even with `--corpus-prefiltered`; audited path (`pluto-pilot.sh:52`) unaffected.
+4. Low: G7 leaves stale grads before timed steps (`qlora:2473` → `:2504-2505,2515`), contaminating gate timing.
+
+**(3) Ranked blockers:** #2 (27B full-smoke gate fidelity/evidence) → #1 (35B held path) → #3 (off-launch path). All other categories clean.
+
+**(4) Gate-time live-verify, NOT code defects:** FSDP2 signatures/gloo (`qlora:1997,2356-2357,2365`), fla backend (`qlora:1076-1087` prints "hub kernel selected" on import alone), ExportableState 2-step resume (`qlora:1374-1389,2325`; `27b:88-101,421`), cooldown LR endpoint (`qlora:2607`). NF4 sm70, fp16 overflow, Heretic re-baseline are recorded CLOSED (`scripts/v3-prep.sh:32-47,51-77`; `eval/manifest.json:510-519,711-722,841-850`) — not code defects.

@@ -1,0 +1,70 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=341
+
+I've read the authoritative on-disk files (HEAD `12d011b` + the uncommitted batch‑25 N‑list working tree). Note: the prompt's "VERBATIM" renderings are faithful in content but reflowed — the on‑disk `code/qlora_train_qwen4.py` is **3138 lines**, so my line citations below are **on‑disk** and will be ~2× the pasted numbering. Cite these to check.
+
+---
+
+## (1) Claimed-fix verification
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `apply_full_ft_mask` upcasts only targeted-module params `qlora_train_qwen4.py:353‑354`; frozen base stays bf16. `Fp32MasterOptimizer` holds fp32 masters `:1573`; `fsdp2_wrap` asserts `reduce_dtype==fp32` `:725`. |
+| rank0-only load | **FIXED** | `RANK != 0` → `from_config` under `init_empty_weights` `:2238‑2251`; rank0 `from_pretrained` `:2253`; A1 attn/dtype parity set `:2245‑2249`. |
+| uniform val carve | **FIXED** | shuffle-then-head `:2351‑2354` before weighted train sample; 27B parity `lora_train_27b_v100.py` carve block. |
+| D10 gates in 27B trainer | **FIXED** | merge `lora:350`, holdout `:360‑363`, pre-cutoff `:369`, selection-hash `:416`, gsm8k/suite K10 `:293‑296`, general-guard V1, val-overlap V11. |
+| prune non-empty guard | **FIXED** | `TrainableOnlySave.on_save` raises before write/delete `:1222‑1224`; keep-set retains masters/inner/phase `:1241`. |
+| dead flags wired | **FIXED** | `--resume` `:2836`, `--no-pre-cutoff`→store_const→None `:2079` consumed `:2324`, holdout `:2309`, merge `:2181`. |
+| pre-cutoff hard abort | **FIXED** | supplied-but-missing raises `:2326‑2328`; 27B `lora:366‑368`; `v3_subset.py` R8 `:30‑35`. |
+| ZeRO‑3 purge | **FIXED** | no `zero_optimization`/`stage3`/`deepspeed` import in either in-scope trainer (only a doc mention of "strips DDP/DeepSpeed" `:1073`); sharding = FSDP2 `fully_shard` `:715‑752`. |
+| router single-attach | **FIXED** | attaches `Qwen4MoeTextExperts` only `:1431`; router not hooked `:1428`; per-eval reset `:1453`. |
+| decontaminated frozen-suite scoring | **FIXED** | `on_save` calls `_decontam_suite` before scoring `:1858`; sha-verify fail-closed `:1788‑1793`; quarantine kept+flagged `:1815`. |
+| manifest regen + null handling | **FIXED** | K6 carries delivery tag into regen `:3124‑3128`; null-expected skipped in `score_exact_components` (field_recall None → excluded from mean); `null_expected_counts`/`scoring_null_handling` in manifest. |
+| cooldown continuation | **FIXED** | resume-best + decay `:2865‑2937`; 27B `lora:576‑639`. |
+| DeltaW soups | **FIXED** | `(alpha/r)*B@A` `:493`, scaling from `adapter_config` `:480`; vacuous + coverage gates `:499‑507`; 27B routes through shared helper `lora:645`. |
+
+All thirteen are present in code. **But** the N‑list restructure that "fixed" suite judging introduced a new one below.
+
+---
+
+## (2) NEW defects introduced by batch 25
+
+**N‑NEW‑1 (HIGH — regression from N1, on the live pluto launch path): rank0‑then‑collective deadlock in `FrozenSuiteEvalCallback.on_train_end`.**
+`qlora_train_qwen4.py:1927‑1963`. The new shape is: all ranks `batch_generate` (1941) → **only** `_is_main` runs the fallible prep (`subprocess.check_output(["pass","show",...])` `:1944`, network `judge_novel` `:1945`) → **all ranks** then hit `broadcast_object_list` `:1955‑1958` → `except Exception` at `:1962` logs "non‑fatal".
+
+Failure scenario: on the pluto full smoke (`scripts/pluto-pilot.sh:98‑100` runs `lora_train_27b_v100.py` on 3 DDP ranks **with** `--frozen-suite-dir`/`--gsm8k-val`, wired via `_shared.FrozenSuiteEvalCallback` `lora_train_27b_v100.py:483`), if `pass` is unavailable/uninitialized or the token‑hub key lookup throws on rank0, rank0 jumps to the outer `except` and **never calls the broadcast** at `:1957`. Ranks 1–2 (which skip the `if _is_main` block) are already blocked in `broadcast_object_list` → collective mismatch → hang for `ddp_timeout=7200` s, then job-wide failure. The `except` was meant to make judging non-fatal; placed *before* a collective that the other ranks must complete, it makes a rank0 failure fatal-by-hang. This is exactly the bug class L8 eliminated in `on_save` (which correctly captures `_err` per‑rank, then `all_gather_object`, then raises together `:1886‑1892`) — `on_train_end` omits that rank‑consistent error exchange. The manifest "evidence e PASS calls=1" is a single-process check and does not exercise the multi-rank throw path. **This is a surviving code defect, so the round does not close strictly clean.**
+
+**N‑NEW‑2 (LOW — regression from N7): 27B launch now couples to the 35B model class at import time.**
+`lora_train_27b_v100.py:49‑53` executes `qlora_train_qwen4.py` at module scope, which runs `from transformers import Qwen4MoeForConditionalGeneration` `qlora:…/imports`. Any 27B invocation (including `--help`) now hard-fails at import if that symbol is absent/renamed, before argparse. The team executed the import on venv‑v3 (manifest process-change "a"), so it is fine in the target env, but it converts a previously main-local, post-parse failure into an unconditional import-time coupling of the smoke to the 35B class. Not launch-blocking here; flag for hygiene.
+
+**STILL-CORRECT (pre-existing, not corrected this batch): stale RAM number in the manifest gate list.**
+`eval/manifest.json:468` lists `"host-RAM>=76.3GiB"` while the code now enforces `RAM_PREFLIGHT_GIB=113` and `need0=max(113, W·38+W·2)` (`qlora:257‑263`, `:280`). Doc-only inconsistency; the code gate is the real one. Low.
+
+(No other batch‑25 edits — N3 `truncation_side` restore `eval_runtime.py`, N4 `_pre_ckpts`, N5 `loss_type="nll"`, N6 `getattr(opt,"optimizer",opt)` unwrap, N8 shared `dedupe_suite_by_source` — introduced defects I could evidence; each reads correctly on the traced paths.)
+
+---
+
+## (3) Ranked remaining launch blockers
+
+1. **N‑NEW‑1 on_train_end deadlock** — only defect touching the actual pluto 27B full-smoke finalize path. Fix: capture the rank0 judge result/errors and exchange them via `all_gather_object` *before* any collective (mirror `on_save:1884‑1892`), or move `broadcast_object_list` inside `if _is_main`-consistent guards so a rank0 throw cannot strand peers.
+2. **35B FSDP2/multi-rank path is not exercisable locally** (AWS quotas PENDING `docs` Stage 0; pluto lacks the bf16/varlen/4‑rank topology) — but the *chosen compute is pluto 27B*, so this gates the *paid 35B* run, not the next launch.
+3. Secondary/conditional: N‑NEW‑2 import coupling (target env OK); stale manifest RAM line (doc).
+
+The D10/data/optimizer/soup machinery itself is sound for the pluto smoke; the gate now hinges almost entirely on #1 and on the live-verify items below.
+
+---
+
+## (4) Code defects vs declared gate-time live-verify items
+
+**Code defects (must be fixed in-tree):**
+- N‑NEW‑1 (`on_train_end` rank0‑before‑collective hang) — qlora `:1927‑1963`.
+- N‑NEW‑2 import-time coupling (low) — lora `:49‑53`.
+
+**Declared gate-time live-verify (NOT code defects — environment/library assertions the code correctly fails-closed on):**
+- FSDP2 `fsdp2_load_full_state_dict` signature + PLE-on-cpu after broadcast — `:2563`, TODO `:2558`.
+- `fla` CUDA hub-kernel selection under packing — `fla_kernel_gate:1157‑1177` (27B pluto runs **unpacked** seq768, so this is a 35B-only gate).
+- `ExportableState` 2‑step resume of callback state — `restore_callback_states_from_checkpoint=True:2526`, W4 contract `:1500‑1519`.
+- NF4 sm70 kernels — already CLOSED per manifest `sm70_kernel_finding` (triton 3.5.0); re-asserted by `scripts/v3-prep.sh` NF4 smoke exit code.
+- fp16 overflow on the 27B path — manifest `fp16_overflow_smoke_T4` OK; L1 guard `check_finite_loss` active `lora:201`.
+- Heretic N10 re-baseline before arm comparison — `docs`/pilot `:67‑68` TODO; a measurement step, not code.
+
+**Verdict:** Not CLEAN on a strict reading. Twelve of thirteen claimed fixes are genuinely in the committed tree, but the batch‑25 N1 restructure **regressed** `on_train_end` into a multi-rank hang on the exact pluto full-smoke finalize path (N‑NEW‑1). That one defect is small, local, and the fix is already proven in `on_save` — apply the same rank-consistent error exchange there and the round closes clean.

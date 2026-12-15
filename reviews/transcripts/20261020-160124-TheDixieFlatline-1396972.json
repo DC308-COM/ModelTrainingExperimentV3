@@ -1,0 +1,27 @@
+{
+  "run_id": "20261020-160124-cec3ee9a",
+  "brief": "Reply with exactly: OK",
+  "results": [
+    {
+      "lane": "TheDixieFlatline",
+      "model": "gemini-3.1-pro-high",
+      "vendor": "google",
+      "harness": "cli",
+      "answer": "OK",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "agy",
+      "usage": null,
+      "seconds": 5.9,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "run_id": "20261020-160124-cec3ee9a",
+  "brief": "Reply with exactly: OK",
+  "results": [
+    {
+      "lane": "GLaDOS",
+      "model": "grok-4.6",
+      "vendor": "xai",
+      "harness": "cli",
+      "answer": "OK",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "/Users/akclark/.grok/bin/grok",
+      "usage": null,
+      "seconds": 4.3,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

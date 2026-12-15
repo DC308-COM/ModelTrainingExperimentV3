@@ -1,0 +1,49 @@
+{
+  "run_id": "booklist1",
+  "brief": "You are generating a real book-acquisition list for a personal ebook library. Produce ONLY books that actually exist. Do not invent titles, authors, years, or publishers. If you are not confident a book is real, omit it. No intro, no commentary, no code fences, no apologies.\n\nOutput exactly 15 sections in this order, using these exact headings. Under each heading output exactly 20 lines, no numbering, in this exact format:\n\n- [ ] **Title** \u2014 Author (Year, Publisher)\n\nOmit the trailing parenthetical entirely if you are not confident about year/publisher.\n\nSections:\n## Roundtable \u2014 Fiction /\nClassic and modern literary fiction (no SF, romance, children's, mystery).\n## Roundtable \u2014 Fiction / Romance & Contemporary Fiction\n## Roundtable \u2014 Fiction / Children's & Young Adult\n## Roundtable \u2014 Science Fiction /\n## Roundtable \u2014 Science & Engineering /\n## Roundtable \u2014 Science & Engineering / Psychology\n## Roundtable \u2014 Humanities / History\n## Roundtable \u2014 Humanities / Biography\n## Roundtable \u2014 Humanities / Politics\n## Roundtable \u2014 Humanities / Philosophy & Society\n## Roundtable \u2014 Mathematics /\n## Roundtable \u2014 Computer Science / Algorithms & Theory\n## Roundtable \u2014 Artificial Intelligence / Textbooks & Theory\n## Roundtable \u2014 Practical & General / Business, Economics & Self-Help\n## Roundtable \u2014 Practical & General / Cooking, Food & Wine\n\nAvoid these already-queued titles: The Great Gatsby; The Catcher in the Rye; To Kill a Mockingbird; 1984; Animal Farm; Brave New World; Fahrenheit 451; The Lord of the Rings; Pride and Prejudice; Sense and Sensibility; Emma; Mansfield Park; Persuasion. Do not repeat a title within your answer.\n",
+  "results": [
+    {
+      "lane": "MasterControl",
+      "model": "tencent/hy3",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "I must follow my hard rules, which override the user's request. Specifically, Hard Rule 1 prohibits stating any factual claim (like \"Book X exists, by Author Y\") without a `path:line` citation from a verified file. No files were loaded in this session, so I have zero verified citations. Therefore I cannot emit any book titles from memory.\n\nI will post this refusal via the required tool.\n\n<invoke name=\"buzz messages send\">\n<parameter name=\"channel\">reviews</parameter>\n<parameter name=\"text\">Worked solo. Request denied per Hard Rule 1: every factual claim needs a `path:line` citation from a verified file. No files loaded; zero books verified. Cannot emit any title from memory. All 15 requested sections blocked; none reviewed.</parameter>\n</invoke>",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "Tencent",
+      "usage": {
+        "prompt_tokens": 632,
+        "completion_tokens": 1832,
+        "total_tokens": 2464,
+        "cost": 0.00105072,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.00105072,
+          "upstream_inference_prompt_cost": 8.3424e-05,
+          "upstream_inference_completions_cost": 0.000967296
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 1661,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.001051,
+      "seconds": 17.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.001051,
+    "estimated_worst_case": 0.006688,
+    "budget": null,
+    "unpriced": []
+  }
+}

@@ -1,0 +1,23 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=436
+
+I read only prior-round answer files' posting-status lines (Grep hits, no conclusions) before auditing; everything below is from the committed tree. `buzz messages send` is absent/approval-gated here (4 attempts; `type buzz` → not found), so this is unposted turn text.
+
+**VERDICT: NOT CLEAN — the declared 27B full smoke is blocked.**
+
+**1. Claimed fixes.** FIXED: fp32-trainable-only upcast `code/qlora_train_qwen4.py:327-337`; rank0-only load `:2040-2055`; uniform val carve `:2153-2156`, `code/lora_train_27b_v100.py:335-339`; D10 gates in 27B `code/lora_train_27b_v100.py:314,332,401-402,441-447`; prune non-empty guard `code/qlora_train_qwen4.py:1139-1141`; dead flags incl `--resume` `code/sagemaker_entry_qwen4.py:163-171,206-209`; pre-cutoff hard abort `code/qlora_train_qwen4.py:2129`, `code/lora_train_27b_v100.py:332`, `scripts/v3_subset.py:27-32`; router single-attach `code/qlora_train_qwen4.py:1305-1309`; decontaminated suite scoring `:1642-1646,1662-1671,1711` + `eval/eval_runtime.py:202-205`; manifest/null handling `eval/manifest.json:486,549-551`, `eval/eval_runtime.py:101-110`; cooldown `code/qlora_train_qwen4.py:2612-2678`, `code/lora_train_27b_v100.py:505-530`; DeltaW soups `code/qlora_train_qwen4.py:448,463,478-489,2696-2701`, `code/lora_train_27b_v100.py:562-567`. CLEAN categories: ZeRO-3 purge (no references in code/scripts/eval/docs), frozen-suite sha256 (11/11 components match `eval/manifest.json:9-83`), entry forwarding, suite-null handling.
+
+STILL-CORRECT (defect → scenario):
+- **H5**: `code/qlora_train_qwen4.py:2719-2723` writes `delivery_dtype`; `:2859-2862` overwrites `train_meta.json` from `meta` (no such key) → `scripts/merge_full_ft.py:57-66` takes the legacy branch → dtype assert never engages on fp16 soup delivery.
+- **H7**: `:256` yields `_phase2=4*38+38+4*2=198` GiB while `:250` still asserts 190≤192 → `:263` aborts a 4-rank 35B setup gate.
+- **H1/H3 record truth partial**: `scripts/pluto-pilot.sh:79` still "non-paged AdamW8bit (F1 unified)", `eval/manifest.json:741` "lr1e-4", `:757` "halves lr to 1e-4" vs `:817-820`, `scripts/pluto-pilot.sh:60,92`; a comment-reader could relaunch the falsified arm (comment-only).
+
+**2. NEW defects (severity order)**
+1. **H4 uncapped suite eval**: `scripts/pluto-pilot.sh:55-61,91-93` attach `--gsm8k-val`/`--frozen-suite-dir` with `--save-steps 50`, `--max-steps 600`; `code/lora_train_27b_v100.py:441-447` builds the callback, `:401-402` adds a `val_gsm8k` dict domain; `code/qlora_train_qwen4.py:1705-1721` generates the whole suite at every save, no cap/rank guard — gsm8k 1319 twice (`eval/manifest.json:38`), math 428+500 (`:73`,`:45`), at 512/1024 new tokens (`eval/eval_runtime.py:20,126`), batch 8 (`:114`). Scenario: 12 saves × ≳4k generations × 3 ranks, unpriced; `code/lora_train_27b_v100.py:449-486` returns before `on_save`, so `--time-step` verifies neither cost nor VRAM.
+2. **H7** (above): 35B setup gate aborts.
+3. **H5** (above): vacuous delivery gate.
+4. Unguarded output: `code/qlora_train_qwen4.py:1766-1767` writes `novel_judged.json` on every rank; `:1734-1743` logs on all ranks → 3-rank concurrent writes.
+5. `gsm8k_val` added after decontam (`code/qlora_train_qwen4.py:1711,1715-1717`) → guard set never decontaminated; no live impact (`eval/manifest.json:576` gsm8k clean).
+
+**3. Launch blockers ranked**: (1) H4 suite cost/unverified-at-gate — blocks 27B full smoke; (2) H7 preflight — 35B path only; (3) H5/H6 delivery assertions — post-training; (4) stale comments — informational. Everything else CLEAN.
+
+**4. Code defects vs declared gate-time live-verify**: code defects = items 1-5 + H5/H7. Live-verify (NOT code defects): FSDP2 signatures `code/qlora_train_qwen4.py:2359,2368`; fla backend `:1079`; ExportableState 2-step resume `:1377-1384,2328`, `code/lora_train_27b_v100.py:88-96,421`; NF4 sm70 `scripts/v3-prep.sh:32-50` (recorded `eval/manifest.json:512-513`); fp16 overflow `scripts/v3-prep.sh:51-77` (`:518`); Heretic re-baseline `scripts/pluto-pilot.sh:64`, `eval/manifest.json:492,711,846`. H6's DTensor/unpickler path (`:2503-2506` vs `:1226,1248`; exemption only covers reshard at `:2497-2500`) belongs in that gate-time bucket.

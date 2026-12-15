@@ -1,0 +1,49 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1306
+
+**Overall Grade: B− — "Fixes Real, Provenance Falsified."** The fourteen claimed fixes are, almost without exception, present and load-bearing in the working tree — I verified each by opening the files, and I independently recomputed four of the frozen-suite sha256s myself. But the round header's central claim — *"committed tree @12d011b"* — is **false**. Batch 25 (N1–N8) exists **only as uncommitted working-tree deltas** across 5 files (144 insertions per `git diff HEAD --stat`). Every "committed" citation below is a citation of uncommitted work.
+
+---
+
+## 1. Claim-by-Claim Verification (all citations opened in this snapshot)
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:351-357` — upcast inside `apply_full_ft_mask` touches only trainable modules; frozen base stays bf16; dim-assert at 378-381 vs `FULL_FT_TRAINABLE_EXPECTED` (1187) |
+| 2 | rank0-only load | **FIXED** | 2235-2250: non-rank0 `from_config` under `init_empty_weights` with A1 attn-implementation parity; rank0 `from_pretrained` only |
+| 3 | Uniform val carve | **FIXED** | 2346-2352: `ds.shuffle(seed)` → head carve **before** weighted train sample; 27B parity at `code/lora_train_27b_v100.py:371-375` |
+| 4 | D10 gates in 27B trainer | **FIXED** | `lora_train_27b_v100.py:350` merge gate; 360-369 holdout+pre-cutoff; 387-389 E4 replay filters; 414 V11; 416 selection hash; 424-435 V1 guard; 480-484 Y5 index+suite |
+| 5 | Prune non-empty guard | **FIXED** | `qlora_train_qwen4.py:1221-1224` — F5 raise **before** any write/delete |
+| 6 | Dead flags wired | **FIXED** | `code/sagemaker_entry_qwen4.py:164-171` (NEON-d forwarding incl. `--resume` at 171), 181-186, 206-209 (C7) |
+| 7 | Pre-cutoff hard abort | **FIXED** | `qlora_train_qwen4.py:2325-2329`; `v3_subset.py` R8 fail-closed; `eval/pre_cutoff_window_ids.json` present |
+| 8 | ZeRO-3 purge | **FIXED** | Zero hits for `deepspeed/zero_optimization/stage3` across `code/`; F15 comment 2231-2234 confirms FSDP2-only |
+| 9 | Router single-attach | **FIXED** | 1428-1436 Experts-only attach; E6 fail-closed 1440-1446; G7 gate-time proof 2685-2697 |
+| 10 | Decontaminated frozen-suite scoring | **FIXED** | 1780-1790 U8 recursive sha-verify; 1810-1820 F3 decontam w/ quarantine-kept-flagged; Y5 prebuilt-index fail-closed. **My own check: sha256 of novel_reasoning/general_val/time_holdout_post/time_holdout_pre match manifest exactly** — U6 will pass on this tree |
+| 11 | Entry forwarding incl `--resume` | **FIXED** | `sagemaker_entry_qwen4.py:164-171, 181-186` |
+| 12 | Manifest regen + null handling | **FIXED** | K6 carry 3121-3126; manifest `null_expected_counts` + `scoring_null_handling`; code skips None recall in `score_exact_components` |
+| 13 | Cooldown continuation | **FIXED** | 2858-2940 (F2/G2 cadence, G2 best-survives assert, E3 bounded tagging, N4 `_pre_ckpts`); 27B 573-625 parity |
+| 14 | DeltaW soups | **FIXED** | 455-512: R7 `(alpha/r)·B@A`, G4 vacuous + independent-coverage gates, G6 fp16; 27B W7 strip 647; soup-before-cleanup ordering |
+
+---
+
+## 2. New Defects Introduced/Resurfaced by Batch 25 (evidenced, max 8)
+
+1. **N1 judge broadcast is a delivery-corruption hazard** (`qlora_train_qwen4.py:1927-1959`). Rank0 runs a ~500-item *sequential* hy4 judge while ranks 1..N−1 sit in `broadcast_object_list` (1957) on the **default NCCL group** — violating the file's own V8 doctrine (gloo CPU subgroup for object broadcasts) and omitting the L8 error pre-gather pattern that `on_save` (1922 region) uses. Failure path: rank0 `pass`-key/judge exception → no broadcast → non-rank0 blocks until `ddp_timeout=7200` → torchrun teardown **after training completed but before soup/`save_model`** → hours of smoke lost. "Evidence e PASS calls=1" does not exercise this at 500-item scale.
+2. **"Committed tree" claim false** — all of N1–N8 (incl. N5 `loss_type="nll"`, without which `fused_head_gate` static check reads `None` → hard NO-GO abort at the 35B gate) is uncommitted. A rollback/clone to 12d011b is launch-fatal and re-introduces the 3× judge spend and stale-checkpoint soup contamination N4 fixed.
+3. **Non-cooldown `--resume` silently drops guard plumbing**: `CadenceCallback._live_trainer/_live_router_hook` (2896) and `GeneralGuardCallback._live_trainer` (27B:595) are set **only** in the cooldown branch; `from_state` reconstructs with `None` at checkpoint restore, and Y9 (2853-2856) re-attaches only *after* `train()` returns → router-load CV and injected-metric logging absent for the entire resumed run (hard-stop logic survives).
+4. **`restore_masters` silent skip in the non-pruned resume branch** (`qlora_train_qwen4.py:1715`): called while `self.optimizer is None` → `isinstance` fails → returns `False` with **no** "rebuild + warn" log; the documented fallback is unreachable there. Additionally, the J3 uniform-shard assert protects the masters reshard but **not** the inner-momentum reshard (1341-1352) — uneven shard pad would mis-slice momentum silently.
+5. **27B `_load_from_checkpoint` cooldown branch (218-224) lacks the N2 optimizer-None guard** its sibling `_load_optimizer_and_scheduler` got (211-212). Crash-vs-noop hinges on unverified `transformers 5.27.1 create_scheduler(optimizer=None)` semantics.
+6. **full_ft single-card `optim` flag is dead** (1640-1648): `create_optimizer` always builds `Fp32MasterOptimizer(torch.optim.AdamW)`, ignoring `optim="adamw_bnb_8bit"` (2521). The "8-bit opt selectable" doc claim is fiction.
+7. **V1 disjointness is asserted nowhere in the trainers**: `val/train` overlap is hard-aborted (2395), but `general_512` overlap with train is checked only in the pilot script (`pluto-pilot.sh:43-50`). A direct SageMaker run with a wrong-but-existing `--general-val-corpus` silently invalidates the guard.
+8. **Evidence d/e asserted, not committed**: `batch25_N_fixes` N1/N2 cite "evidence d executed"/"evidence e PASS" but `process_change_executed_evidence` contains only a/b/c.
+
+---
+
+## 3. Gate-time live-verify (correctly *not* code defects): `fsdp2_load_full_state_dict` signature + PLE device (2546-2548 TODO); fla kernel-backend attr; ExportableState 2-step resume contract; NF4 sm70 + fp16 overflow (**closed** — EXECUTED results recorded in manifest); Heretic N10 re-baseline (numbers recorded, though `pluto-pilot.sh:67-68` still labels it TODO — stale comment).
+
+## Mandatory Revision Requirements
+
+1. **Commit the working tree** — the round is mislabeled until N1–N8 is a real commit.
+2. Fix #1 with the L8 pattern (error all-gather before broadcast) **before the full smoke**; a 3-line change versus losing the smoke's delivery artifacts.
+3. Commit evidence objects d and e or delete the claim from the manifest.
+
+**Verdict on CLEAN:** No surviving defect blocks *launch* — the gate/training path closes clean on this tree. I do **not** certify the *delivery* path: defects 1–2 are precisely the kind of end-of-run loss this project has been re-fighting for twenty rounds. Close clean for launch; fix #1 and commit before the smoke fires.

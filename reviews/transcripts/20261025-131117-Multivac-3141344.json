@@ -1,0 +1,49 @@
+{
+  "run_id": "20261025-130749-9e8b17df",
+  "brief": "# Is this project worth doing? A candid critique wanted.\n\nYou are one independent reviewer on a panel. Give a falsifiable, specific\ncritique \u2014 not encouragement. We want to know what is wrong, what is missing,\nand what should be cut or re-scoped.\n\n## The project\n\nA solo researcher is fine-tuning a LoRA adapter on an open-weight ~27B\ncode-reasoning model (a Qwen3-class instruct model, served locally on a single\nconsumer GPU). The fine-tuning target domain is **low-level binary / reverse-\nengineering reasoning**: reading disassembly, calling conventions / ABIs (SysV\nx86-64, Microsoft x64, AArch64), ELF and PE/COFF file format, decompiler output\ninterpretation, C struct layout (offsetof/sizeof), and DWARF debug info.\n\nThe training corpus is being assembled from RE/systems books, official specs,\nand archival technical material.\n\n## The methodology (this is the part they are proud of)\n\nThey are building the **evaluation harness first**, before training:\n\n- An item pool, currently **85 items** across the categories above.\n  Distribution: disasm 29, abi 15, format 14, decompiler 10, clayout 9,\n  dwarf 4, memexploit 4. By architecture: **75 are x86-64, only 10 AArch64.**\n  Grading: 76 judged by an LLM, 9 auto-graded (exact/numeric/regex/set).\n- Items were authored partly by hand and partly by other AI sessions from\n  real compiled artifacts (gcc/clang dumps). 18 of the AI-authored items have\n  NOT yet been independently re-verified.\n- A runner/grader that queries an OpenAI-compatible endpoint, auto-grades the\n  objective items, and uses an **LLM judge from a separate model family** for\n  the open-ended ones, reporting per-category means with **bootstrap 95% CIs**.\n- Planned next: a calibration pass against the un-tuned base model to keep\n  ~40 items in the 20\u201380% difficulty band and seal an acceptance set; then\n  rent an H100, pick LoRA hyperparameters, train while watching holdout\n  val-loss; then merge, quantize to ~Q5, deploy, and run the eval before/after.\n- A capability-retention / catastrophic-forgetting suite is listed as OPTIONAL.\n\nThe stated goal is \"good science\" and, eventually, something worth writing up\npublicly.\n\n## Questions \u2014 answer each directly\n\n1. **Will this produce a measurable result?** Base code models already absorb a\n   lot of this material in pretraining. Is a LoRA on a 27B likely to move an\n   eval like this beyond its confidence intervals? If you expect a null result,\n   say so and say why.\n\n2. **Is the eval the real deliverable?** The researcher's current framing is\n   \"an eval-methodology project that happens to train a model.\" Is that the\n   right framing, or is it rationalizing a weak training result in advance?\n\n3. **What is the single biggest methodological hole?** Candidates in view:\n   the 75/10 x86-64/AArch64 skew; only 85 items (power to detect a small delta);\n   18 unverified items; forgetting marked optional; judge-model leakage or bias;\n   no named hypothesis about WHICH capability gap the corpus closes. Pick the\n   one that would most undermine a writeup, and say how to fix it.\n\n4. **Is it worth writing about at all** \u2014 including if the result is null? Who\n   is the audience and what is the minimum result that justifies a public post?\n\n5. **What would you cut or change right now** to raise the odds this is worth\n   the compute and the weeks of effort?\n\nBe concrete. If you think it is a waste of time, say that plainly and justify it.\n",
+  "results": [
+    {
+      "lane": "Multivac",
+      "model": "nousresearch/hermes-4-405b",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "**Candid Critique**\n\nI will answer each question directly, with a focus on falsifiable critiques.\n\n---\n\n### 1. Will this produce a measurable result?  \n**Likely not beyond the confidence intervals.**  \n**Why:**  \n- Base models already absorb significant code/reasoning knowledge during pretraining. A 27B model is powerful, and LoRA adapters\u2014while efficient\u2014often yield marginal gains on narrow tasks compared to full fine-tuning, especially on models not originally optimized for code.  \n- **Measurement Sensitivity:** With only 85 evaluation items, detecting small improvements (e.g., +5-10% accuracy) may be impossible due to high variance in per-item scores. Bootstrap CIs may overlap even if a true delta exists.  \n- **Null Result Expectation:** Unless the base model catastrophically fails on this specific domain (unlikely given its scale), the LoRA may only shift performance within the noise floor. The researcher should pre-specify a minimum detectable effect size (e.g., +15% relative gain) and confirm the eval set has sufficient power to resolve it.  \n\n**What I\u2019d need to know to be certain:**  \n- Baseline scores of the untuned model on the full 85-item set.  \n- Effect size the researcher aims to detect and a power analysis showing the eval set can resolve it.  \n\n---\n\n### 2. Is the eval the real deliverable?  \n**Yes, and that framing is rationalizing a weak training result in advance.**  \n- The emphasis on the \"evaluation harness first\" suggests the researcher anticipates minimal gains from the LoRA and is hedging by positioning the eval as the primary contribution.  \n- **Rationale:** If the goal were truly capability enhancement, the corpus and training strategy would be foregrounded. Instead, the eval is being polished to be publishable even if training yields null results. This is strategically sound but reveals low confidence in the fine-tuning outcome.  \n\n---\n\n### 3. What is the single biggest methodological hole?  \n**The 75/10 x86-64/AArch64 skew.**  \n**Why it undermines a writeup:**  \n- Claims about \"low-level binary reasoning\" cannot be generalized if the model is effectively trained/tested on one dominant architecture. The 10 AArch64 items are insufficient to assess cross-architecture robustness or detect architecture-specific biases.  \n- **Fix:** Either rebalance the eval set (e.g., 40/40 split) or explicitly limit claims to x86-64. If AArch64 is included, add items covering its unique features (e.g., register-based calling conventions, conditional execution).  \n\n**Other holes (in order of severity):**  \n- **18 unverified AI-authored items:** Risk of hallucinations or biases in the eval set, invalidating results. *Fix: Manually verify all items.*  \n- **No named hypothesis:** Without a clear hypothesis (e.g., \"The base model fails at DWARF interpretation due to missing pretraining data\"), the project lacks focus. *Fix: State one capability gap the corpus targets.*  \n- **Optional forgetting suite:** Catastrophic forgetting is a known risk in LoRA fine-tuning. Omitting this makes capability retention claims speculative. *Fix: Make it mandatory.*  \n\n---\n\n### 4. Is it worth writing about at all?  \n**Yes, but only if the result is negative and the methodology is rigorous.**  \n- **Audience:** Researchers working on efficient adaptation (LoRA), code LLM evaluation, or domain-specific fine-tuning.  \n- **Minimum result for a public post:**  \n  - A null result *if* the methodology is airtight (e.g., \"We show that LoRA on 27B models fails to improve low-level RE reasoning despite a carefully curated corpus and eval set, suggesting larger models or full fine-tuning are needed\").  \n  - A positive result must exceed the eval set\u2019s sensitivity threshold (e.g., >15% gain with non-overlapping CIs).  \n- **Not worth writing:** A marginal gain (e.g., +5% with overlapping CIs) or a null result with methodological flaws (e.g., unverified items).  \n\n---\n\n### 5. What would you cut or change right now?  \n**Cut:**  \n- The AArch64 items (unless the set is expanded and rebalanced).  \n- The \"optional\" forgetting suite\u2014**make it mandatory**.  \n\n**Change:**  \n- **Verify all 18 AI-authored items** before proceeding.  \n- **Hypothesize a specific capability gap** (e.g., \"Base models struggle with C struct layout due to lack of compiler output in pretraining\").  \n- **Run a power analysis** to confirm the 85-item set can detect a meaningful effect. If not, expand the set.  \n- **Specify a minimum effect size** (e.g., +15% relative gain) as the success criterion.  \n\n**If no changes are made:**  \nThe project risks being a waste of compute/weeks. The eval skew and small item count could render results uninterpretable, and the lack of a clear hypothesis makes the training phase aimless. Proceed only if the above fixes are implemented.",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "Nebius",
+      "usage": {
+        "prompt_tokens": 912,
+        "completion_tokens": 1086,
+        "total_tokens": 1998,
+        "cost": 0.00417,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.00417,
+          "upstream_inference_prompt_cost": 0.000912,
+          "upstream_inference_completions_cost": 0.003258
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.00417,
+      "seconds": 37.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.00417,
+    "estimated_worst_case": 0.05229,
+    "budget": null,
+    "unpriced": []
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "run_id": "20261207-031027-b38319a9",
+  "brief": "Reply with exactly: GLADOS-SMOKE-OK and name the model you are running.",
+  "results": [
+    {
+      "lane": "GLaDOS",
+      "model": "grok-4.6",
+      "vendor": "xai",
+      "harness": "cli",
+      "answer": "GLADOS-SMOKE-OK\nxAI grok-4.6 (Grok 4.6)",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "/home/akclark/.local/bin/grok-stdin",
+      "usage": null,
+      "seconds": 8.1,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

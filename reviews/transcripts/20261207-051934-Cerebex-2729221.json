@@ -1,0 +1,27 @@
+{
+  "run_id": "20261207-051934-815f09af",
+  "brief": "Reply with exactly: CEREBEX-FIX-OK and name the model you are running.",
+  "results": [
+    {
+      "lane": "Cerebex",
+      "model": "glm-5.3-flash",
+      "vendor": "tencent",
+      "harness": "cli",
+      "answer": "CEREBEX-FIX-OK \u2014 GLM-5.3 Flash (Zhipu), via the claude-tencent launcher.\n\nVerification note: the sandbox declined both `printenv ANTHROPIC_BASE_URL` and the `/v1/models` curl (approval required), so this is per the runtime statement in my brief, not a live endpoint check \u2014 the harness independently reports \"powered by glm-5.3-flash\", which corroborates it.",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "/home/akclark/.local/bin/claude-tencent",
+      "usage": null,
+      "seconds": 35.9,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

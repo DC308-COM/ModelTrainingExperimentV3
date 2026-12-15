@@ -1,0 +1,27 @@
+{
+  "run_id": "20261207-031109-2d50d577",
+  "brief": "Reply with exactly: MASTERCONTROL-SMOKE-OK and name the model you are running.",
+  "results": [
+    {
+      "lane": "MasterControl",
+      "model": "hy4",
+      "vendor": "tencent",
+      "harness": "cli",
+      "answer": "MASTERCONTROL-SMOKE-OK \u2014 Tencent's hy4 (Hy[1m]), via the claude-tencent launcher on CJ's TokenHub plan (`tokenhub-intl.tencentcloudmaas.com/plan/anthropic`).\n\nVerified from `ANTHROPIC_MODEL`/`ANTHROPIC_BASE_URL` and the live `/v1/models` response (`\"id\":\"hy4\"` / `\"name\":\"Hy4\"`, `\"status\":\"online\"`). No `buzz messages send` tool exists in this session (ToolSearch and `command -v buzz` both empty), so this is a direct reply.",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "/home/akclark/.local/bin/claude-tencent",
+      "usage": null,
+      "seconds": 126.4,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

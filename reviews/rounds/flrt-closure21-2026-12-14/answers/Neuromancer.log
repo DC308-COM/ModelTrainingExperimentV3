@@ -1,0 +1,52 @@
+  [Neuromancer] tool grep {"pattern": "fp32.*upcast|upcast.*fp32|NEON.*a.*upcast", "path": "code"}
+  [Neuromancer] tool grep {"pattern": "rank0.*load|load.*rank0|rank0.*only.*materiali", "path": "code"}
+  [Neuromancer] tool grep {"pattern": "uniform.*val.*carve|carve.*val.*uniform", "path": "code"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "D10.*gate|gate.*D10|27B.*trainer.*D10"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "prune.*non.?empty|non.?empty.*prune|trainable_only.*assert|F5.*refusing"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "dead.*flag.*wire|wire.*dead|flag.*wired"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "prune.*non.?empty|F5.*refusing|0 tensors.*refusing|refusing.*delete"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "dead.*flag|dead.*wire|DeadFlag|dead_flag"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "pre.*cutoff.*hard.*abort|NEW-3.*supplied.*missing|hard.*abort.*pre.*cutoff"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "uniform|val.*carve|carve.*val|NEON.*c"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "ZeRO-3|zero_optimization|deepspeed.*stage.*3"}
+  [Neuromancer] tool grep {"path": "code", "pattern": "router.*single.*attach|single.*attach.*router|attach.*ONCE.*Experts"}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 348, "end_line": 355}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2336, "end_line": 2352}
+  [Neuromancer] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1420, "end_line": 1428}
+  [Neuromancer] tool read_file {"end_line": 1230, "path": "code/qlora_train_qwen4.py", "start_line": 1210}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "dead.*flag|dead.*wire|lr_.*sch.*scheduler.*flag|_cooldown_mode|_full_f
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "cooldown.*continuation|continuation.*cooldown"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "decontaminat.*frozen|frozen.*decontam|decontam.*suite|_decontam_suite"
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "entry.*forward|forward.*entry|--resume.*forward"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "manifest.*regen|regen.*manifest|train_meta.*null|null.*train_meta"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "entry.*forward|forward.*entry|--resume.*forward|resume.*entry"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "train_meta\\.json|null.*handling|null.*train_meta|manifest.*null"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "delivery_dtype|delivery_source"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "resume.*checkpoint|resume_from_checkpoint|entry.*--resume|--resume.*fo
+  [Neuromancer] tool grep {"path": "code", "pattern": "deepspeed|zero_optimization|ZeRO-3|stage3"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "soup_delta_w"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "resume.*--resume|--resume.*|entry.*forward|resume.*entry|resume.*defau
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "train_meta.*json|\\.json.*train_meta"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "cooldown_ckpts"}
+  [Neuromancer] tool grep {"path": "code/sagemaker_entry_qwen4.py", "pattern": "resume|resume"}
+  [Neuromancer] tool grep {"path": "code/sagemaker_entry_qwen4.py", "pattern": "forward|entry"}
+  [Neuromancer] tool read_file {"end_line": 65, "path": "code/lora_train_27b_v100.py", "start_line": 30}
+  [Neuromancer] tool read_file {"end_line": 350, "path": "code/lora_train_27b_v100.py", "start_line": 310}
+  [Neuromancer] tool read_file {"end_line": 1800, "path": "code/qlora_train_qwen4.py", "start_line": 1760}
+  [Neuromancer] tool read_file {"end_line": 560, "path": "code/lora_train_27b_v100.py", "start_line": 530}
+  [Neuromancer] tool read_file {"end_line": 2445, "path": "code/qlora_train_qwen4.py", "start_line": 2425}
+  [Neuromancer] tool read_file {"end_line": 1330, "path": "code/qlora_train_qwen4.py", "start_line": 1305}
+  [Neuromancer] tool read_file {"end_line": 2760, "path": "code/qlora_train_qwen4.py", "start_line": 2725}
+  [Neuromancer] tool read_file {"end_line": 538, "path": "code/lora_train_27b_v100.py", "start_line": 498}
+  [Neuromancer] tool read_file {"end_line": 295, "path": "code/qlora_train_qwen4.py", "start_line": 280}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "CHECK.*cooldown|cooldown.*CHECK|check.*cooldown"}
+  [Neuromancer] tool read_file {"end_line": 1395, "path": "code/qlora_train_qwen4.py", "start_line": 1385}
+  [Neuromancer] tool grep {"path": "code/lora_train_27b_v100.py", "pattern": "NanInfGuardCallback|NanInfGuard"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "FSDP2.*signature|signature.*FSDP2|fused.*lm.*head.*gate|fla.*backend"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "assert_merge_complete|merge.*gate|MERGE_QWEN4"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "contains|__contains__|exact_match|__eq__"}
+  [Neuromancer] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "VLLM|vllm|exportable.*state|ExportableState.*2.*step|2.*step.*resume"}
+  [Neuromancer] tool read_file {"path": "scripts/v3-prep.sh"}
+  [Neuromancer] tool read_file {"path": "scripts/v3_subset.py"}
+  [Neuromancer] tool read_file {"end_line": 1660, "path": "code/qlora_train_qwen4.py", "start_line": 1638}
+  [Neuromancer] tool read_file {"end_line": 1705, "path": "code/qlora_train_qwen4.py", "start_line": 1678}

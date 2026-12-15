@@ -1,0 +1,27 @@
+{
+  "run_id": "20261207-031431-e998fb21",
+  "brief": "Reply with exactly: CEREBEX-SMOKE-OK and name the model you are running.",
+  "results": [
+    {
+      "lane": "Cerebex",
+      "model": "glm-5.3-flash",
+      "vendor": "tencent",
+      "harness": "cli",
+      "answer": "Verified what's checkable: `ANTHROPIC_BASE_URL=https://tokenhub-intl.tencentcloudmaas.com/plan/anthropic` (consistent with the claude-tencent/TokenHub launcher); its `/v1/models` returns 404, so the model name comes from the harness's own runtime statement, which matches the persona's runtime block: `glm-5.3-flash` (Zhipu GLM-5.3 Flash).\n\nCEREBEX-SMOKE-OK \u2014 GLM-5.3 Flash (Zhipu, via claude-tencent on the Tencent Cloud TokenHub plan).",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "/home/akclark/.local/bin/claude-tencent",
+      "usage": null,
+      "seconds": 62.4,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

@@ -1,0 +1,5 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=127
+
+This is a launch-blocking adversarial closure: I will read OMI, then the omitted brief and the committed snapshot, and judge each claimed fix against the tree.
+
+OMI requires the git/secrets operational note before repo inspection. Reading that next, then the rest of the brief.

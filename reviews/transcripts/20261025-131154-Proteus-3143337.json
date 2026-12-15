@@ -1,0 +1,49 @@
+{
+  "run_id": "20261025-130749-9e8b17df",
+  "brief": "# Is this project worth doing? A candid critique wanted.\n\nYou are one independent reviewer on a panel. Give a falsifiable, specific\ncritique \u2014 not encouragement. We want to know what is wrong, what is missing,\nand what should be cut or re-scoped.\n\n## The project\n\nA solo researcher is fine-tuning a LoRA adapter on an open-weight ~27B\ncode-reasoning model (a Qwen3-class instruct model, served locally on a single\nconsumer GPU). The fine-tuning target domain is **low-level binary / reverse-\nengineering reasoning**: reading disassembly, calling conventions / ABIs (SysV\nx86-64, Microsoft x64, AArch64), ELF and PE/COFF file format, decompiler output\ninterpretation, C struct layout (offsetof/sizeof), and DWARF debug info.\n\nThe training corpus is being assembled from RE/systems books, official specs,\nand archival technical material.\n\n## The methodology (this is the part they are proud of)\n\nThey are building the **evaluation harness first**, before training:\n\n- An item pool, currently **85 items** across the categories above.\n  Distribution: disasm 29, abi 15, format 14, decompiler 10, clayout 9,\n  dwarf 4, memexploit 4. By architecture: **75 are x86-64, only 10 AArch64.**\n  Grading: 76 judged by an LLM, 9 auto-graded (exact/numeric/regex/set).\n- Items were authored partly by hand and partly by other AI sessions from\n  real compiled artifacts (gcc/clang dumps). 18 of the AI-authored items have\n  NOT yet been independently re-verified.\n- A runner/grader that queries an OpenAI-compatible endpoint, auto-grades the\n  objective items, and uses an **LLM judge from a separate model family** for\n  the open-ended ones, reporting per-category means with **bootstrap 95% CIs**.\n- Planned next: a calibration pass against the un-tuned base model to keep\n  ~40 items in the 20\u201380% difficulty band and seal an acceptance set; then\n  rent an H100, pick LoRA hyperparameters, train while watching holdout\n  val-loss; then merge, quantize to ~Q5, deploy, and run the eval before/after.\n- A capability-retention / catastrophic-forgetting suite is listed as OPTIONAL.\n\nThe stated goal is \"good science\" and, eventually, something worth writing up\npublicly.\n\n## Questions \u2014 answer each directly\n\n1. **Will this produce a measurable result?** Base code models already absorb a\n   lot of this material in pretraining. Is a LoRA on a 27B likely to move an\n   eval like this beyond its confidence intervals? If you expect a null result,\n   say so and say why.\n\n2. **Is the eval the real deliverable?** The researcher's current framing is\n   \"an eval-methodology project that happens to train a model.\" Is that the\n   right framing, or is it rationalizing a weak training result in advance?\n\n3. **What is the single biggest methodological hole?** Candidates in view:\n   the 75/10 x86-64/AArch64 skew; only 85 items (power to detect a small delta);\n   18 unverified items; forgetting marked optional; judge-model leakage or bias;\n   no named hypothesis about WHICH capability gap the corpus closes. Pick the\n   one that would most undermine a writeup, and say how to fix it.\n\n4. **Is it worth writing about at all** \u2014 including if the result is null? Who\n   is the audience and what is the minimum result that justifies a public post?\n\n5. **What would you cut or change right now** to raise the odds this is worth\n   the compute and the weeks of effort?\n\nBe concrete. If you think it is a waste of time, say that plainly and justify it.\n",
+  "results": [
+    {
+      "lane": "Proteus",
+      "model": "qwen/qwen3.7-flash",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "### 1. Will this produce a measurable result?\n**Expected outcome: null or indistinguishable from noise within your reported CIs.** \n\nA ~27B instruction-tuned model has already absorbed SysV/x64 calling conventions, PE/COFF headers, DWARF section layouts, and millions of",
+      "error": null,
+      "finish_reason": "error",
+      "served_by": "Alibaba",
+      "usage": {
+        "prompt_tokens": 950,
+        "completion_tokens": 2584,
+        "total_tokens": 3534,
+        "cost": 0,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.000419083,
+          "upstream_inference_prompt_cost": 3.2775e-05,
+          "upstream_inference_completions_cost": 0.000386308
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 2515,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.000364,
+      "seconds": 31.2
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.000364,
+    "estimated_worst_case": 0.002191,
+    "budget": null,
+    "unpriced": []
+  }
+}

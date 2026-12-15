@@ -1,0 +1,27 @@
+{
+  "run_id": "20261207-051358-29e90285",
+  "brief": "Reply with exactly: PROTEUS-FIX-OK and name the model you are running.",
+  "results": [
+    {
+      "lane": "Proteus",
+      "model": "qwen3.8-flash",
+      "vendor": "alibaba",
+      "harness": "cli",
+      "answer": "PROTEUS-FIX-OK \u2014 running as Qwen3.8 Flash via the claude-alibaba launcher (per the runtime block; live `/v1/models` check was blocked by this session's permission mode).",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "/home/akclark/.local/bin/claude-alibaba",
+      "usage": null,
+      "seconds": 45.6,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

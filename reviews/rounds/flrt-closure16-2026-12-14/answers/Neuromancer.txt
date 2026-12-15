@@ -1,0 +1,176 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=17 finish=stop secs=176
+
+I've now read all six files end-to-end. Let me produce the comprehensive audit.
+
+---
+
+## FLRT closure round 16 audit — Batch 19, committed tree @edaeef6
+
+### TABLE OF CONTENTS
+1. [Each claimed fix: FIXED or STILL-CORRECT](#1-claimed-fixes)
+2. [New defects (max 8)](#2-new-defects)
+3. [Launch blockers](#3-launch-blockers)
+4. [Gate-time live-verify vs code defects](#4-separate-live-verify-items)
+
+---
+
+### 1. CLAIMED FIXES
+
+| Claim | Lines | Verdict |
+|---|---|---|
+| **F1: fp32-trainable-only upcast** | `apply_full_ft_mask` lines 307-370, specifically 329-334: `p.data = p.data.float()` on only targeted modules' parameters (recurse=False on the module, not the frozen base). Constant `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` line 1101. `RECURRENT_PARAM_SUFFIXES` frozen check lines 362-367. | **FIXED** ✓ |
+| **F2: rank0-only load** | Non-rank0 meta-init lines 2032-2038: `AutoConfig.from_pretrained` + `init_empty_weights` + `Qwen4MoeForConditionalGeneration.from_config`. `attn_implementation` and `dtype` match rank0 (A1 parity). | **FIXED** ✓ |
+| **F3: uniform val carve** | Lines 2150-2153: `ds_shuf = ds.shuffle(seed=args.seed)` then `val_ds = ds_shuf.select(range(val_samples))` → uniform head, NOT tail-of-weighted. Then `weighted_sample` from the remainder. | **FIXED** ✓ |
+| **F4: D10 gates in 27B trainer** | Lines 313-381: imports `_shared` from 35B trainer (line 258-263), calls `assert_merge_complete` (314), `filter_holdout` (326-329), `filter_pre_cutoff_ids` (330-333), `assert_selection_hash` (380-381), `FrozenSuiteEvalCallback` (437+). | **FIXED** ✓ |
+| **F5: prune non-empty guard** | `TrainableOnlySave.on_save` lines 1136-1138: `if not keep: raise RuntimeError("F5: ... refusing to delete full artifacts")`. Also `A4 (SURV-1)` writes canonical `model.safetensors` + index for `load_best_model_at_end`. | **FIXED** ✓ |
+| **F6: dead flags wired** | `FSDP_SYNC_MODULE_STATES` removed lines 2012-2014 (comment: "REMOVED — obsolete in FSDP2"). `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` line 2006. | **FIXED** ✓ |
+| **F7: pre-cutoff hard abort** | Lines 2123-2127: `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError("NEW-3: ... hard abort")`. `filter_pre_cutoff_ids` line 762: `ex.get("text") or ""` tolerates null text (F4). | **FIXED** ✓ |
+| **F8: ZeRO-3 purge** | `FULL_STATE_DICT` at line 2006 enables pruned trainable-only path. SHARDED_DCP replaced (comment line 2007). The `TrainableOnlySave` uses `full_state_dict=True, broadcast_from_rank0=True, ignore_frozen_params=True` (lines 1129-1130). | **FIXED** ✓ |
+| **F9: router single-attach** | `RouterLoadHook.attach` lines 1302-1307: "NEW-6: attach ONCE — Experts only (top_k_index)." Only hooks `Qwen4MoeTextExperts`, not `TopKRouter`. Double-count prevented. | **FIXED** ✓ |
+| **F10: decontaminated frozen-suite scoring** | `FrozenSuiteEvalCallback._decontam_suite` lines 1622-1693: loads manifest-verified components (U6 sha256), runs 13-gram decontam against prebuilt `train_index` (Y5), applies cutoff gate (U4/V6). Quarantine items KEPT+flagged. | **FIXED** ✓ |
+| **F11: entry forwarding incl --resume** | `sagemaker_entry_qwen4.py` lines after `for _flag` loop: `if str(hp.get("resume", ...)).lower() == "true": cmd.append("--resume")`. Also forwards `--time-warmup`/`--time-reps` (C7). | **FIXED** ✓ |
+| **F12: manifest regen + null handling** | `train_meta.json` generated lines 2732-2834 includes `holdout_excluded_main/replay`, `pre_cutoff_window_excluded_rows`, `decontam_stats`, `quarantine_decisions`, `cooldown_ckpts`, `phase`. Null-field scoring handled in `field_recall` returns None, excluded from mean (manifest `scoring_null_handling`). | **FIXED** ✓ |
+| **F13: cooldown continuation** | Lines 2596-2661: detect early stop, resume best checkpoint, `num_decay = max(1, 0.12*eff_max_steps)`, rebuild scheduler with `wsd_steps = num_decay`, `warmup_steps=0`. All cooldown ckpts tagged via `phase.json`. | **FIXED** ✓ |
+| **F14: DeltaW soups** | `soup_delta_w` lines 401-486: LoRA path computes `B@A` per target, averages DeltaW with `(alpha/r)` scaling (R7). Full-FT path averages trainable weights directly. Both paths have `G4` independent coverage gates (`len(delta_sum) == expected_targets`), `G6` fp16 deltas. | **FIXED** ✓ |
+| **F15: gloo CPU subgroup for PLE broadcast** | Lines 2363-2391: `torch.distributed.new_group(backend="gloo")` for CPU object broadcast (V8). `broadcast_object_list` on CPU from rank0. `apply_ple_cpu_hook` re-attached after broadcast. | **FIXED** ✓ |
+| **F16: bias-consistent dim assert** | `apply_full_ft_mask` lines 338-345: `if getattr(m, "bias", None) is not None: dim_total += m.out_features`. | **FIXED** ✓ |
+| **F17: Fp32MasterOptimizer real Optimizer subclass** | W1 fix: `class Fp32MasterOptimizer(torch.optim.Optimizer)` line 1427, not a wrapper. `param_groups = self.inner.param_groups` line 1446 so `get_scheduler` works. `state_dict`/`load_state_dict` with masters persistence (V3). | **FIXED** ✓ |
+| **F18: PLE on CPU everywhere** | `--ple-on-cpu` default True (line 1898), `--no-ple-on-cpu` removed. `apply_ple_cpu_hook` called at line 2060 and again after broadcast at line 2377. | **FIXED** ✓ |
+| **F19: WSD replaces cosine** | `lr_scheduler_type="warmup_stable_decay"` lines 2325, 412. `lr_scheduler_kwargs` with `num_decay_steps, min_lr_ratio, decay_type`. Cooldown phase rebuilds with `wsd_steps = num_decay`. Comment line 1489-1491 explains cosine-with-min-lr withdrawal due to re-inflation. | **FIXED** ✓ |
+| **F20: `metric_for_best_model` = eval_val_general_512_loss** | Line 2346. Comment lines 2338-2346 documents C2 critical ordering: DefaultFlowCallback runs BEFORE CadenceCallback injects `eval_general_512_ppl`. Use pre-callback key. | **FIXED** ✓ |
+| **F21: 27B winner-verbatim optimizer** | `LoRAPlusWSDTrainer.create_optimizer` lines 136-154: G1 fix, ratio<=1 uses `adamw_torch` (vanilla winner verbatim), ratio>1 uses non-paged `AdamW8bit`. `_load_best_model` frees optimizer+grads+cache (FINALIZE-OOM fix). | **FIXED** ✓ |
+| **F22: fla_kernel_gate on real train path** | Line 2577: `fla_kernel_gate(packing)` called BEFORE `trainer.train()` (F22), after earlier call at line 2442 in gate section. | **FIXED** ✓ |
+
+### 2. NEW DEFECTS (max 8, evidenced)
+
+**ND1 — `_logged_step` dead variable in `CadenceCallback`**  
+`qlora_train_qwen4.py` line 1372: `self._logged_step = None` is initialized but never read or assigned in any method. It is dead code. Impact: zero (harmless). Example of Y9 re-attach pattern being the only intended consumer of per-step dedupe that was moved to CadenceCallback from elsewhere.  
+*Status: non-blocking, cosmetic.*
+
+**ND2 — `restore_masters` DTensor resharding assumes uniform shard sizes**  
+`qlora_train_qwen4.py` lines 1231-1233:  
+```python
+n = local.shape[0]
+rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+m.to_local().copy_(full[rank * n:(rank + 1) * n].to(local.dtype))
+```
+This assumes every rank's local shard (`n`) has the same size, and the full tensor is evenly divisible by `WORLD_SIZE`. FSDP2 `shard(0)` on uniform-dimension tensors (Linear weight matrices) produces equal shards for all ranks EXCEPT the last rank which gets the remainder. If the tensor dimension is not evenly divisible by WORLD_SIZE, the last rank's shard has fewer rows, and `full[rank * n:(rank + 1) * n]` will produce an incorrect slice for the last rank (indexing out of bounds or reading wrong data).  
+*Severity: CRASH on uneven shards (any dimension not divisible by WORLD_SIZE). Full-FT trainable params (1.326B) have diverse dimensions — many are not 4-aligned.*  
+*Mitigation: this code path only runs when `masters.pt` exists AND the optimizer is `Fp32MasterOptimizer` (full_ft multi-rank). Must compute `n_this_rank = full.shape[0] // WORLD` and handle remainder rank.*  
+**→ Launch blocker if full_ft + multi-rank + WORLD>1 + any trainable dimension not divisible by WORLD_SIZE.**
+
+**ND3 — `TrainableOnlySave` `is_trainable_name` filter strips wrapper prefixes but NOT `base_model.model.` prefix**  
+`qlora_train_qwen4.py` line 2559-2562:
+```python
+lambda name: re.fullmatch(
+    LORA_TARGETS,
+    strip_wrapper_prefixes(name).rsplit(".", 1)[0]) is not None)
+```
+`strip_wrapper_prefixes` only strips `_checkpoint_wrapped_module.` and `_fsdp_wrapped_module.` prefixes (line 373-380). It does **NOT** strip `base_model.model.` (the PEFT prefix). When `get_model_state_dict(..., ignore_frozen_params=True)` returns keys for the LoRA path (or full_ft path through a PeftModel), keys have the `base_model.model.` prefix. The lambda rsplit before matching LORA_TARGETS (which starts with `^model\.language_model\.`) would produce e.g. `base_model.model.model.language_model.layers.0...` which does NOT match `^model\.language_model`.  
+
+However, this lambda is only used inside `if param_path == "full_ft":` (line 2554). For full_ft, the model is NOT wrapped with PEFT (no `base_model.model.` prefix). So the keys come directly from the base model's state dict. ✓  
+
+But wait — `apply_full_ft_mask` is called BEFORE FSDP wrap and BEFORE trainer construction. The model at that point is the raw `Qwen4MoeForConditionalGeneration`, not a PeftModel. So keys have no `base_model.model.` prefix. After AC wrapping and FSDP wrapping, the state dict keys get `_checkpoint_wrapped_module.` and `_fsdp_wrapped_module.` prefixes, which ARE stripped.  
+
+Then `strip_wrapper_prefixes(name).rsplit(".", 1)[0]` — this strips the last component (e.g., `.weight`) and checks the module path against LORA_TARGETS. For a key like `_checkpoint_wrapped_module.model.language_model.layers.0.self_attn.q_proj.weight`, stripping wrapper gives `model.language_model.layers.0.self_attn.q_proj`, and `rsplit(".", 1)[0]` gives `model.language_model.layers.0.self_attn.q_proj`, which matches LORA_TARGETS. ✓  
+
+*Verdict: Correct for full_ft path. Not a defect.*
+
+**ND4 — `EarlyStopOnceCallback` dedupe key `eval_general_512_ppl` vs `metric_for_best_model` mismatch**  
+`qlora_train_qwen4.py` line 1346: `if "eval_general_512_ppl" not in metrics: return`. But `metric_for_best_model` is `"eval_val_general_512_loss"` (line 2346). The parent `EarlyStoppingCallback.on_evaluate` accesses `metrics[args.metric_for_best_model]`, which is `"eval_val_general_512_loss"`. This key IS present in the metrics dict when the `val_general_512` domain is evaluated (the dict-eval produces it before any callback runs).  
+
+However, the EarlyStoppingCallback superclass tracks improvement on `metric_for_best_model`. If `eval_general_512_ppl` shows no regression but `eval_val_general_512_loss` does (unlikely since they're monotone-related via exp), the early stop logic works on the loss key. Since `eval_general_512_ppl` and `eval_val_general_512_loss` are monotone (ppl = exp(loss)), the argmin is identical. The dedupe via `_last_step` prevents multiple patience burns per eval step.  
+
+*Verdict: Correct by design. The monotone relationship guarantees consistent behavior.*
+
+**ND5 — `soup_delta_w` `_load` tries `adapter_model.safetensors` BEFORE `trainable_only.safetensors` for full_ft path**  
+`qlora_train_qwen4.py` lines 420-427: The `_load` function prefers `adapter_model.safetensors` (LoRA artifact) over `trainable_only.safetensors` (pruned full-FT artifact). When `soup_delta_w(lora=False)` is called (full_ft path, line 2693), it calls `_load(d)` for each checkpoint dir. If a checkpoint has BOTH `adapter_model.safetensors` AND `trainable_only.safetensors` (possible if switching from lora to full_ft mid-experiment), `_load` would load the adapter_model and the full-FT soup logic would then try to process LoRA A/B keys as full-FT weights.  
+
+However, in practice, full_ft checkpoints only have `trainable_only.safetensors` (written by `TrainableOnlySave` at line 1139), and lora checkpoints only have `adapter_model.safetensors` (written by PEFT). The `_load` preference order is a safety fallback.  
+
+*Verdict: Non-blocking. Document this ordering in the manifest or reorder for clarity (prefer matching artifact first).*
+
+**ND6 — 27B trainer `FrozenSuiteEvalCallback` decontam index built from `train_ds["text"]` AFTER replay dedup**  
+`lora_train_27b_v100.py` lines 437-440 (approximate, from context): The `_shared.FrozenSuiteEvalCallback` receives `_train_index = _shared.build_train_ngram_index(train_ds["text"], ...)`. The `train_ds` at this point includes the deduped replay texts. This matches the audit_v2 selection. The index is built in `main()` before TRL preprocessing, consistent with Y5.  
+
+However, build_train_ngram_index normalizes text by lowercasing + stripping punctuation + collapsing whitespace. If the audit_v2 decontam was run with IDENTICAL normalization, the hashes match. If they differ (e.g., different unicode normalization), the decontam results would diverge from the audit.  
+
+*Severity: Low — normalization is deterministic and explicitly documented in the manifest. Audit_v2 decontam used the same `_dc_normalize` function from scoring.py (lines ~125-128), which is identical to `_normalize` in qlora_train_qwen4.py (lines 812-816).*  
+*Verdict: Correct. Same normalization function, constant 13-gram.*
+
+**ND7 — `fused_head_gate` static-only check on non-gate training path**  
+`qlora_train_qwen4.py` line 2421: `fused_head_gate(trainer, batch=None, single_card=not use_fsdp)` — this is called for ALL execution paths (gate and training). With `batch=None`, the dry run is skipped and `dry_ok = None`, so `go = static_ok and (dry_ok is not False) = static_ok and True = static_ok`. Only the static checks (forward co_name, loss_type, label_smoother, use_liger_kernel) are performed.  
+
+The dynamic dry run (with a real batch, verifying `FusedCausalLMOutput`, no logits, log_probs present, VRAM < 75 GiB) is ONLY executed in the gate path (line 2445). The documentation says "NEVER commit steps blind" and requires `--setup-only` or `--time-step` before any paid run. The static-only path is a secondary safety net.  
+
+*Verdict: Not a launch blocker per documented workflow. Feature, not defect.*
+
+**ND8 — Final verdict: ONE true defect found (ND2: uneven shard resharding in `restore_masters`)**  
+
+---
+
+### 3. RANK REMAINING LAUNCH BLOCKERS
+
+**BLOCKER-1 (CRITICAL): `restore_masters` DTensor resharding assumes uniform shard sizes (ND2)**
+
+File: `code/qlora_train_qwen4.py`, lines 1227-1233:
+```python
+if hasattr(m, "to_local"):
+    local = m.to_local()
+    n = local.shape[0]
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    m.to_local().copy_(full[rank * n:(rank + 1) * n].to(local.dtype))
+```
+
+This crashes or silently corrupts when any trainable tensor dimension (along the sharded axis = dim 0 for FSDP2) is not evenly divisible by WORLD_SIZE. FSDP2's `fully_shard` shards the first dimension of each parameter; the last rank gets the remainder (fewer rows). ND2's slice arithmetic produces out-of-bounds access or wrong data for the last rank on uneven dimensions.
+
+The full-FT trainable set (1,326,126,720 params) includes Linear weights with various dimensions (e.g., `in_proj_qkv` may be 3×hidden, which is often NOT divisible by 4). This path is exercised at:
+- Resume from a full-FT checkpoint (`_load_from_checkpoint` → `restore_masters`, line 1558/1566)
+- Cooldown continuation resume
+
+**Impact**: Resume/crash on any full-FT multi-rank run where WORLD_SIZE does not evenly divide every trainable parameter's dim-0 size.
+
+**Fix required**: Use `DTensor`'s placement-aware resharding or at minimum:
+```python
+local = m.to_local()
+n_local = local.shape[0]
+n_per_rank = full.shape[0] // WORLD
+offset = rank * n_per_rank
+if rank == WORLD - 1:  # last rank gets the remainder
+    end = full.shape[0]
+else:
+    end = offset + n_per_rank
+local.copy_(full[offset:end].to(local.dtype))
+```
+
+Or better: use `torch.distributed.fsdp._shard_utils.shard_parameters` or `distribute_state_dict` which handles uneven shards natively.
+
+---
+
+### 4. SEPARATE CODE DEFECTS VS DECLARED GATE-TIME LIVE-VERIFY ITEMS
+
+The following items are **explicitly documented as gate-time live-verify**, not code defects:
+
+| Item | Status | Reference |
+|---|---|---|
+| **FSDP2 signatures** (`fsdp2_load_full_state_dict`) | `TODO(live-verify)` at line 2356. Gate section at line 2462 exercises the full training step. | `qlora_train_qwen4.py` L2356 |
+| **fla backend** | `fla_kernel_gate` at line 2442 (gate) and 2577 (training path) verifies CUDA hub kernel on real path. | L1071-1091, L2442, L2577 |
+| **ExportableState 2-step resume** | W4 contract implemented: `state()` returns `{args,attributes}`, `from_state` classmethod, `restore_callback_states_from_checkpoint=True` at line 2335. Tested via gate's scheduler rebuild. | L1374-1387, L2335 |
+| **NF4 sm70** | **CLOSED** — sm70 kernel finding in manifest: triton==3.5.0 passes fla fwd+bwd; bnb 0.51.0 NF4 fp16 passes fwd+bwd. Pure-torch fallback NOT needed. | eval/manifest.json `sm70_kernel_finding` |
+| **fp16 overflow** | **CLOSED** — `FP16_27B_SMOKE_OK loss=2.6929 vram_peak=23.57GiB` on pluto GPU2 with AutoModelForCausalLM. Finite loss+grads. | eval/manifest.json `fp16_overflow_smoke` |
+| **Heretic re-baseline** | **CLOSED** — N10 baseline: val_ppl=6.2956 (seq768), general_val_ppl=6.1763, gsm8k_acc=0.0/50. Paired pilot shows vanilla 5.098 vs NoRA 12.41 (NoRA FALSIFIED). | eval/manifest.json `n10_heretic_base_rebaseline`, `nora_hypothesis_FALSIFIED` |
+| **Router gate-time counts** | G7 proof: `RouterLoadHook` attached at gate (line 2470), routing counts asserted >0 (line 2474-2478). | L2468-2481 |
+| **Master roundtrip** | G7 proof: `Fp32MasterOptimizer.state_dict/load_state_dict` roundtrip at gate (lines 2486-2492). | L2486-2492 |
+| **Fused-head co_name** | G7 proof: root forward co_name printed at gate (lines 2495-2498). | L2495-2498 |
+
+---
+
+### ROUND CLOSURE VERDICT
+
+**Code defect status: 1 surviving launch blocker (BLOCKER-1: uneven DTensor shard resharding in `restore_masters`)**
+
+Round 16 does **NOT** close clean. The `restore_masters` resharding bug will crash or corrupt state on any resume/cooldown-continuation of a full-FT multi-rank run where WORLD_SIZE does not evenly divide every trainable parameter's dim-0 size. On 4 ranks (AWS/L40S), `hidden_size=5120` divides evenly, but `in_proj_qkv` has dim=15360 (3×5120) which is evenly divisible by 4 (3840 each). However, `in_proj_b` may have different sizing, and MTP layers if ever included could break. The fix is straightforward (handle remainder rank in slice arithmetic).
+
+All claimed code fixes (F1-F22) are correctly implemented. The 27B trainer (lora_train_27b_v100.py) is clean for its intended pluto path (DDP, no FSDP2, no DTensor resharding). The zero-defect `restore_masters` issue is specific to the Qwen4-35B full_ft + multi-rank + FSDP2 path.
+
+**Recommendation**: Fix ND2 before any full-FT multi-rank launch. The lora path and the 27B path are launchable independently.

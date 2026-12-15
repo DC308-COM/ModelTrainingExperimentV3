@@ -1,0 +1,75 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1053
+
+# FLRT Closure Round 18 — Audit Verdict
+
+**Overall Grade: B− — Real fixes, real citations, one self-inflicted arithmetic wound that blocks the batch's own declared launch path.** Fourteen of fourteen claimed fixes are present in the committed tree as described; that is more than I can usually say. But the batch's headline claim — "ALL code-fixable items fixed" — is quietly false: the G5/H7 host-RAM index budget the same batch added pushes the J1 preflight past the planned instance's physical RAM, so the 4-rank AWS 35B path aborts *by construction* before a single weight loads. A batch that reconciles arithmetic on line 254 and falsifies it on line 259 has not finished its homework.
+
+---
+
+## 1. Claimed-fix verification (all citations opened in the committed snapshot @043a72e)
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:326-353` — `apply_full_ft_mask` freezes all, unfreeves targeted modules, upcasts *only* those params (`:349-353`); exact-constant assert `:378`. Residual shard-dtype ambiguity post-wrap is printed, not assumed (`T7_SHARD_EVIDENCE` `:2460`) — correctly demoted to gate-time |
+| 2 | rank0-only load | **FIXED** | `:2091-2101` non-rank0 meta-init via `init_empty_weights` + `from_config`, with A1 attn-implementation parity (`:2099`); rank0 captures SD by reference then `to(meta)`; `fsdp2_load_full_state_dict` + `del original_sd` `:2415-2416` |
+| 3 | uniform val carve | **FIXED** | 35B `:2200-2207` (shuffle→head val, weighted train from remainder); 27B mirror `code/lora_train_27b_v100.py:339-343` |
+| 4 | D10 gates in 27B | **FIXED** | 27B `:317-318` merge gate, `:334-337` NEW-3 pre-cutoff abort, `:355-357` replay pre-cutoff, `:379-384` V11 + selection hash, `:389-391` V1 guard, `:569-573` DeltaW soup |
+| 5 | prune non-empty guard | **FIXED** | `:1155-1156` raise *before* delete; `:1163-1174` standard-name artifacts; `:1178-1180` deletes full artifacts only after the guard. (Rank0-only raise → sibling ranks will hang at the next collective rather than abort cleanly — nit, not leak) |
+| 6 | dead flags wired | **FIXED** | entry `:135-137` T2 audited files, `:164-169` NEON-d forwarding, `:171` `--resume`, `:181` V10, `:206-207` C7, `:130-131` R10, `:185-186` audited hash |
+| 7 | pre-cutoff hard abort | **FIXED** | 35B `:1929-1936` (S2 default to repo file) + `:2180-2181` NEW-3 raise; 27B `:334-336`; sentinel `eval/pre_cutoff_window_ids.json` **exists** in-tree (verified) |
+| 8 | ZeRO-3 purge | **FIXED** (verified absence) | repo-wide grep of `code/` for `deepspeed|ZeRO|zero_3`: zero hits; only prose mentions in logs/docs |
+| 9 | router single-attach | **FIXED** | `:1331` NEW-6 comment; attach loop binds `Qwen4MoeTextExperts` only; E6 fail-closed + G7 gate-time location proof `:2524-2534` |
+| 10 | decontaminated frozen-suite scoring | **FIXED** | `:1663` `_decontam_suite`, `:1698-1700` Y5 fail-closed index, invoked before scoring at `:1749` |
+| 11 | entry forwarding incl `--resume` | **FIXED** | entry `:171` |
+| 12 | manifest regen + null handling | **FIXED** | `eval/manifest.json:474-486` (`null_expected_counts`, `scoring_null_handling`), `:549-552` audit_v2 hash/n_train, `:657`; `eval/eval_runtime.py:110` (`field_recall` → None), `:214` (None skipped from mean) |
+| 13 | cooldown continuation | **FIXED** | 35B `:2687-2754` (decay, save/eval cadence, G2 assert `:2726`, phase.json `:2749`, barrier `:2754`); 27B `:518-523`, G2 `:536` |
+| 14 | DeltaW soups | **FIXED** | `:454-505` G4 vacuous + *independent* coverage gates, `(α/r)·B@A` at `:474-489`, fp16 `:464/:505`; soup-before-cleanup ordering `:2771-2775` precedes rmtree `:2813` |
+
+**Citation audit, honestly stated:** every line above is from the committed tree. Claims that rest on *library* behavior (trl `on_evaluate`-per-domain at trainer.py:2899-2908; `fsdp2_load_full_state_dict` signature; FSDP2 DCP save layout; trl fused-head patching of non-peft models) are **not verifiable from this snapshot** — I treat them as gate-time items, and so should you. The batch mostly labels them so; credit where due.
+
+## 2. NEW defects introduced/exposed by this batch (max 8, as permitted)
+
+**ND-1 (BLOCKS the planned 35B AWS path): J1 preflight arithmetic now exceeds the box.** `:149-156` constants; `:257-260` phase math. At WORLD=4: `_phase2 = 4×38 + 38 + 4×2 = 198 GiB > BOX_RAM_GIB 192` → "J1 UNSATISFIABLE / 35B launch HELD" (`:273-275`) and the fail-closed raise at `:279-284` — on a 192 GiB host, `MemAvailable` can never reach 198, so the abort is structural. The comment at `:253-254` still asserts "rebased max(113, 4×38+38=190) = 190 <= 192" — the G5/H7 index budget invalidated that arithmetic and nobody re-read the comment. Fail-closed, yes; but it makes the *only* AWS instance in `docs/QWEN4-35B-TRAINING-PLAN.md` unusable, contradicting the batch's own "disk/RAM arithmetic reconciled" claim. RunPod single-card (WORLD=1 → need0=115) remains satisfiable; pluto 27B unaffected.
+
+**ND-2: `--val-corpus` handoff is dead on the audited path — in both trainers.** 35B `:2208-2211` sits inside the raw-corpus `else:` branch (verified by indentation, `:2200-2211`); 27B `:377-378` likewise. `--train-texts + --val-corpus` silently ignores the handoff → val = head of train → guaranteed V11 abort. Fail-closed, but a silently swallowed flag is a defect, not a feature.
+
+**ND-3: judged novel_reasoning silently skipped when `pass` is absent — fail-open on the PRIMARY generalization claim.** `:1811` shells `pass show tencent/api-key` inside `on_train_end` (`:1799`); any failure is caught as "non-fatal" (`:1820`). On SageMaker/RunPod (no `pass`), `novel_reasoning` — the manifest's PRIMARY generalization component — is simply absent from results, and the run reports success. A primary claim that can evaporate without a single warning line is not a claim; it is a wish.
+
+**ND-4: entry volume sizing ignores the transient full FSDP2 checkpoint state.** entry `:214-216` sizes `_pruned_gb(24) × limit + 20`; yet `TrainableOnlySave`'s own docstring says `on_save` fires **after** `Trainer._save_checkpoint` (`:1130-1131`) and its deletion list (`.distcp`, full `.safetensors`, `:1178-1180`) proves the full-size DCP state sits on the volume pre-prune. At late saves: ~5×24 GB pruned + ~113 GB transient ≫ 164 GB implied volume → `OSError 28` mid-run on the AWS full_ft path.
+
+**ND-5: 27B file defaults are the falsified loser config.** 27B `:211` (seq 1024), `:215` (r 64), `:216` (ratio 4.0 → `:147` takes the non-paged AdamW8bit branch), `:223` (`nora` default True) = the exact config the manifest records as both falsified (nora_hypothesis_FALSIFIED) and OOM'd (rank_deviation: "non-paged AdamW8bit OOM at r64/seq1024, 29.44 GiB"). The docstring's bare `torchrun … --time-step` launch line reproduces it. Mitigated — barely — by `scripts/pluto-pilot.sh:60` (`--seq-len 768 --lora-r 32`) and `:82` (`WINNER_FLAGS=--no-nora --loraplus-ratio 1.0`). Defaults that re-run a falsified arm unless the operator remembers three flags are defaults in name only.
+
+**ND-6: `v3_subset.py` defaults cannot reproduce the audited selection.** `:19-21` (40k train + 2k val + 8k replay → 48,000-text selection) vs `eval/manifest.json:552` `audit_v2.n_train = 39992`. The selection-hash gate fails closed, but shipping a generator whose defaults diverge from the audit it claims to bind is how the next operator "fixes" the hash mismatch by hand.
+
+**ND-7 (minor): gate-time forwards pollute the first router-CV window.** Production hook attaches at `:2632-2633` *before* the setup gate; gate `training_step`s (`:2510+`) then fire it, so the first real `load_cv()` averages gate-step routing counts. F14's per-eval reset only helps from eval two onward.
+
+**ND-8 (minor): `flash-attn` is unpinned** in `code/requirements-qwen4.txt` ("TODO(codex): pin a PREBUILT wheel"), while the D3 packing path *requires* FA2 varlen. An unpinned source-build lottery against torch 2.8.0+cu128 is not a pin; it is a shrug with a TODO.
+
+## 3. Ranked launch blockers (surviving)
+
+1. **ND-1** — 35B on ml.g6e.12xlarge aborts at preflight by arithmetic. Hard stop for the AWS path; requires instance upgrade, PLE streaming, or an honest correction of which path is viable.
+2. **ND-3** — silent loss of the primary generalization claim on non-`pass` hosts. Blocks any run whose *deliverable* is the claim, even though the process itself runs.
+3. **ND-4** — mid-run disk-full on AWS full_ft; deterministic at ≥5 saves + rotation.
+4. **ND-2** — fail-closed abort (wasted launch, no leakage).
+5. **ND-5** — footgun only on ungated invocations; pluto-pilot.sh carries correct flags.
+6. **ND-6, ND-7, ND-8** — hygiene.
+
+**27B pluto smoke path: no surviving launch-blocking code defect** — ND-5 is bypassed by the gated pilot script, ND-2/ND-6 fail closed, sentinels exist, pins match the sm70 findings (triton 3.5.0). That path can close clean.
+
+## 4. Code defects vs gate-time live-verify
+
+**Code (above):** ND-1…ND-8, plus nitpicks: stale `EarlyStopOnce` docstring metric (`:1369`) vs actual `:2387`; dead `if idx is not None:` after an unconditional raise (`:1698-1700`); silent full_ft ceiling `min(max_steps, 1000)` at `:1982` contradicting both the docstring (`:74`, "Ceiling 1000") and the roundtable's adopted 4000 (`--max-steps` help text promises "~4000 / ~33M tokens" — the code delivers 8.2M; the meta records the truth, the help text lies); `best_eval_loss` actually holds general-512 loss; `warmup_ratio: 0.03` in meta while code passes `warmup_steps`.
+
+**Gate-time live-verify (correctly *not* code-claimed):** `fsdp2_load_full_state_dict` signature + post-broadcast PLE device (`:2408-2420`, TODO marked); fla hub-kernel attribute vs 0.6.0; ExportableState two-step callback resume on 5.27.1 (`:2379`, `from_state` `:1412-1416`); trl dict-eval per-domain `on_evaluate` semantics; fused-head `co_name` on the non-peft full_ft root (F10 aborts all paths on NO-GO, `:1083-1085` — the gate is honest); accelerate's optimizer save/load path against `Fp32MasterOptimizer` (H6 exercises single-card only; multi-rank DTensor reshard is documented-exempt, which is the correct way to admit a gap); fp32-upcast survival through `MixedPrecisionPolicy` + full-state-dict load (printed as `T7_SHARD_EVIDENCE`, asserted nowhere — acceptable as a *printed* gate, not an assert).
+
+## 5. Mandatory revisions before this round closes clean
+
+1. **ND-1:** fix the arithmetic or the plan — either raise `BOX_RAM_GIB` honesty (declare g6e.12xlarge UNSATISFIABLE and pick the upgrade/streaming option *now*, not at preflight), or move index construction off the phase-2 budget. Delete the falsified `:253-254` comment. Re-derive both phases line-by-line.
+2. **ND-3:** make the judge path fail-closed on hosts lacking `pass` (or ship the key via env), and log loudly when the primary component is skipped.
+3. **ND-4:** include the transient full DCP state in the C5 sizing arithmetic or prune *before* the full artifact hits the volume.
+4. **ND-2:** hoist the `--val-corpus` handoff out of the `else:` in both trainers.
+5. **ND-5:** default the 27B flags to the accepted deviation (r32/seq768, ratio 1.0, `--no-nora`) so the file cannot launch its own falsified config.
+6. **ND-6:** regenerate v3_subset defaults (or the audit) so `n_train` agrees, and say which is authoritative.
+7. Reconcile `:1982` with the roundtable ceiling decision in writing — whichever wins, the help text and docstring must say the same thing.
+
+The 27B smoke may proceed to its gate-time checks. The 35B round does **not** close clean until ND-1 is resolved — a launch gate that guarantees its own abort is not a gate; it is a locked door with the key taped to the inside.

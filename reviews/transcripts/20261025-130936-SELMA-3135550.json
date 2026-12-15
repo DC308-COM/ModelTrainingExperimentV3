@@ -1,0 +1,49 @@
+{
+  "run_id": "20261025-130749-9e8b17df",
+  "brief": "# Is this project worth doing? A candid critique wanted.\n\nYou are one independent reviewer on a panel. Give a falsifiable, specific\ncritique \u2014 not encouragement. We want to know what is wrong, what is missing,\nand what should be cut or re-scoped.\n\n## The project\n\nA solo researcher is fine-tuning a LoRA adapter on an open-weight ~27B\ncode-reasoning model (a Qwen3-class instruct model, served locally on a single\nconsumer GPU). The fine-tuning target domain is **low-level binary / reverse-\nengineering reasoning**: reading disassembly, calling conventions / ABIs (SysV\nx86-64, Microsoft x64, AArch64), ELF and PE/COFF file format, decompiler output\ninterpretation, C struct layout (offsetof/sizeof), and DWARF debug info.\n\nThe training corpus is being assembled from RE/systems books, official specs,\nand archival technical material.\n\n## The methodology (this is the part they are proud of)\n\nThey are building the **evaluation harness first**, before training:\n\n- An item pool, currently **85 items** across the categories above.\n  Distribution: disasm 29, abi 15, format 14, decompiler 10, clayout 9,\n  dwarf 4, memexploit 4. By architecture: **75 are x86-64, only 10 AArch64.**\n  Grading: 76 judged by an LLM, 9 auto-graded (exact/numeric/regex/set).\n- Items were authored partly by hand and partly by other AI sessions from\n  real compiled artifacts (gcc/clang dumps). 18 of the AI-authored items have\n  NOT yet been independently re-verified.\n- A runner/grader that queries an OpenAI-compatible endpoint, auto-grades the\n  objective items, and uses an **LLM judge from a separate model family** for\n  the open-ended ones, reporting per-category means with **bootstrap 95% CIs**.\n- Planned next: a calibration pass against the un-tuned base model to keep\n  ~40 items in the 20\u201380% difficulty band and seal an acceptance set; then\n  rent an H100, pick LoRA hyperparameters, train while watching holdout\n  val-loss; then merge, quantize to ~Q5, deploy, and run the eval before/after.\n- A capability-retention / catastrophic-forgetting suite is listed as OPTIONAL.\n\nThe stated goal is \"good science\" and, eventually, something worth writing up\npublicly.\n\n## Questions \u2014 answer each directly\n\n1. **Will this produce a measurable result?** Base code models already absorb a\n   lot of this material in pretraining. Is a LoRA on a 27B likely to move an\n   eval like this beyond its confidence intervals? If you expect a null result,\n   say so and say why.\n\n2. **Is the eval the real deliverable?** The researcher's current framing is\n   \"an eval-methodology project that happens to train a model.\" Is that the\n   right framing, or is it rationalizing a weak training result in advance?\n\n3. **What is the single biggest methodological hole?** Candidates in view:\n   the 75/10 x86-64/AArch64 skew; only 85 items (power to detect a small delta);\n   18 unverified items; forgetting marked optional; judge-model leakage or bias;\n   no named hypothesis about WHICH capability gap the corpus closes. Pick the\n   one that would most undermine a writeup, and say how to fix it.\n\n4. **Is it worth writing about at all** \u2014 including if the result is null? Who\n   is the audience and what is the minimum result that justifies a public post?\n\n5. **What would you cut or change right now** to raise the odds this is worth\n   the compute and the weeks of effort?\n\nBe concrete. If you think it is a waste of time, say that plainly and justify it.\n",
+  "results": [
+    {
+      "lane": "SELMA",
+      "model": "nvidia/nemotron-3-super-120b-a12b",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "I am Selma, running on `nvidia/nemotron-3-super-120b-a12b` via OpenRouter.\n\n1. **Will this produce a measurable result?**  \n   **REFUTED \u2014 likely null.**  \n   Evidence: Base Qwen3 27B models already see reverse-engineering material in pretraining (public code repos, binaries, spec PDFs, and Q&A sites). LoRA adapters on 27B-scale models typically yield <1\u20132% absolute gains on narrow, in-domain tasks when pretraining already covers the distribution. The eval\u2019s 85-item pool gives a standard error of roughly \u221a(p(1\u2212p)/85) \u2248 5.5% for a 50% baseline; bootstrapped 95% CIs will span \u2248 \u00b111%. A LoRA shift of 1\u20132% falls inside that noise band, making a statistically significant delta unlikely without heroic sample size or a distributional shift the corpus does not provide.\n\n2. **Is the eval the real deliverable?**  \n   **CONFIRMED.**  \n   Evidence: The researcher is investing disproportionate effort in the harness (item authoring, dual grading, bootstrap CIs, calibration pass) while treating training as a later, rented-H100 step. The training plan lacks intermediate diagnostics (no probing of intermediate checkpoints, no ablation of corpus subsets). This matches the pattern of rationalizing a weak training result in advance: the eval becomes the \u201cmethodology contribution\u201d that salvages the project if the LoRA shows no move.\n\n3. **What is the single biggest methodological hole?**  \n   **CONFIRMED \u2014 18 unverified AI-authored items.**  \n   Evidence: 18/85 \u2248 21% of the pool rests on unverified AI outputs. If those items contain systematic errors (e.g., mistaken calling conventions, wrong struct offsets), they inject bias that can swamp any true LoRA signal. Unlike architectural skew or small N, this is a validity threat: the eval may no longer measure the target capability but instead measure agreement with the AI\u2019s mistakes.  \n   Fix: Before any training run, re-verify all 18 items against a disassembler (objdump/llvm-objdump) or a compiler explorer snapshot. Replace any item that fails verification with a hand-authored counterpart from a trusted source (e.g., Intel SDM, System V ABI, DWARF spec).\n\n4. **Is it worth writing about at all \u2014 including if the result is null?**  \n   **CONFIRMED \u2014 yes, if the eval is cleaned and the null result is framed as a boundary condition.**  \n   Evidence: Audience: practitioners building RE/LLM toolchains who need to know when fine-tuning is unnecessary. Minimum publishable result: a clear statement that, for this model size and domain, LoRA fine-tuning on human-curated RE corpora does not yield statistically significant gains over a well-prompted base model. That is a useful negative result if backed by a verified eval and a power analysis showing the design could have detected a 5% shift.\n\n5. **What would you cut or change right now to raise the odds this is worth the compute and the weeks of effort?**  \n   **CONFIRMED \u2014 cut the LoRA training; double down on the eval as a standalone artifact.**  \n   Evidence: Compute on an H100 for a single LoRA run (~3\u20134 hours) costs \u2248$15\u201320, but the opportunity cost of weeks of effort is higher. Redirect that time to:  \n   - Expand and verify the item pool to \u2265300 verified items (stratify AArch64 to \u226530 items).  \n   - Publish the harness, item pool, and grading rubric as an open benchmark (e.g., on Hugging Face).  \n   - Run a ablation study comparing zero-shot, few-shot, and chain-of-thought prompting on the base model \u2014 this costs near-zero compute and directly answers the practical question: \u201cDo we need to fine-tune at all?\u201d  \n   If, after that, a clear and reproducible weakness appears (e.g., consistently <50% on DWARF items), then a targeted LoRA on a smaller, high-quality subset becomes justifiable. Until then, the training step is speculative overhead.",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "Crusoe",
+      "usage": {
+        "prompt_tokens": 1942,
+        "completion_tokens": 943,
+        "total_tokens": 2885,
+        "cost": 0.0028458,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.0028458,
+          "upstream_inference_prompt_cost": 0.0005826,
+          "upstream_inference_completions_cost": 0.0022632
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.002846,
+      "seconds": 7.3
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.002846,
+    "estimated_worst_case": 0.059958,
+    "budget": null,
+    "unpriced": []
+  }
+}

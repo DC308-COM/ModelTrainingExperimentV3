@@ -1,0 +1,23 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=434
+
+`buzz messages send` was called with the full review as `--content`; the Bash permission check returned "This command requires approval", so **no channel post was delivered**. Review text below for relay.
+
+---
+
+I read a prior-round MasterControl transcript first (reviews/transcripts/20261213-225839-MasterControl-3723029.json:10); findings below are mine.
+
+**FLRT closure 22 / batch 25** — tree 12d011b plus working-tree diff (5 files, +144/-68).
+
+**CLAIMED FIXES: all 14 FIXED.** fp32 trainable-only upcast + dim/const assert `code/qlora_train_qwen4.py:344-355,376-381`; rank0-only load `2238-2253`; uniform val carve `2351-2353` + `code/lora_train_27b_v100.py:371-375`, V11 overlap abort `code/qlora_train_qwen4.py:2395`; 27B D10 gates `code/lora_train_27b_v100.py:350,360-369,416`; prune non-empty guard `code/qlora_train_qwen4.py:1222-1224`; dead flags + `--resume` forwarding `code/sagemaker_entry_qwen4.py:163-209`; pre-cutoff hard abort `code/qlora_train_qwen4.py:2324-2330`, `scripts/v3_subset.py:30`; ZeRO-3 purge clean (no deepspeed/zero_optimization/stage3 config in `code/`; only docstring `code/qlora_train_qwen4.py:1073`; recorded `eval/manifest.json:945`); router single-attach `code/qlora_train_qwen4.py:1428-1445`; decontaminated frozen-suite scoring `1772-1815`, `eval/eval_runtime.py:159-177,241`; manifest regen + null handling `eval/manifest.json:474-486`, `code/qlora_train_qwen4.py:3121-3126`; cooldown `2846,2860-2902` + `code/lora_train_27b_v100.py:587-605`; DeltaW soups `code/qlora_train_qwen4.py:421-510,2955-2971`, `code/lora_train_27b_v100.py:644-649`. Frozen-suite sha256s I computed match every declared digest `eval/manifest.json:11,18,25,32,39,46,53,60,67,74,81`. Category CLEAN.
+
+**NEW DEFECTS (most severe first)**
+
+1. **P0, launch-blocking 35B / hang risk 27B — N1 rank0-only failure deadlocks.** Rank0-only `pass`/judge work and the collective broadcast sit in ONE `try` with a non-fatal `except` (`code/qlora_train_qwen4.py:1939-1963`). If `pass show tencent/api-key` (1944) or `judge_novel` raises on rank0, rank0 skips `broadcast_object_list` (1957) while ranks 1..N-1 block there (ddp_timeout 7200). Callback is wired into 27B (`code/lora_train_27b_v100.py:483-485`, `scripts/pluto-pilot.sh:60-63`). It also broadcasts host objects on the default group, contradicting `code/qlora_train_qwen4.py:2565-2568`.
+2. **P1 — judge measures the wrong model.** `_judge_fired` (1925,1933,1959) returns early on the second `train()` (2846→2902; 27B 563→605), so the 500 judged novel_reasoning items are scored at stable-phase end, never on delivered best/cooldown/soup weights; `eval/manifest.json:880` requires final/best. PRIMARY generalization claim invalidated.
+3. **P2 — test-only hook in production guard.** `LORA_TEST_FORCE_COOLDOWN=1` forces `regress=0.05` on 2nd eval (`code/lora_train_27b_v100.py:116-134`); class counter survives callback restore; inherited env silently forces early stop+cooldown on full smoke.
+4. **P2 — N3 left truncation** (`eval/eval_runtime.py:120-124,141-145`) keeps the tail of prompts built text-first with instructions appended (211-233); item >2048 tokens loses its question/advisory.
+5. **Process** — "evidence d/e" claimed at `eval/manifest.json:953-954` do not exist; `process_change_executed_evidence` holds only a/b/c (947-951).
+
+**LAUNCH BLOCKERS:** only #1 is a code blocker; #2 is a validity blocker for citing generalization, not for launch. **Round NOT CLEAN** until #1 is fixed. Gates, data plumbing, delivery, manifest integrity: CLEAN.
+
+**DECLARED GATE-TIME LIVE-VERIFY (not code defects):** `fsdp2_load_full_state_dict` signature + PLE device `code/qlora_train_qwen4.py:2558-2559`; gloo subgroup 2567; fla backend 1162-1163; ExportableState 2-step resume 2529; decay endpoint 2875-2876; generation/judge harness 1728; NF4 sm70 + fp16 overflow smokes `scripts/v3-prep.sh:12-76`; Heretic re-baseline `scripts/pluto-pilot.sh:67-68`.

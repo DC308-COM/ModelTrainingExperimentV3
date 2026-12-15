@@ -1,0 +1,5 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=118
+
+This is a launch-blocker judgment, so I will engage. First I will read OMI and the rest of the brief, then verify each claimed fix against the committed snapshot.
+
+OMI requires the repo operational-rules note before I can open the snapshot. Reading that now, then continuing the brief.

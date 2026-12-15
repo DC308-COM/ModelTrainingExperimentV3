@@ -41,3 +41,6 @@ venv/
 # === Frozen Qwen4 generalization eval suite — eval artifacts, NOT training corpus ===
 !eval/*.jsonl
 !eval/public_ood/*.jsonl
+# === Roundtable review transcripts are archival records, NOT training corpus (CJ 2026-12-15) ===
+!reviews/transcripts/
+!reviews/transcripts/*.json

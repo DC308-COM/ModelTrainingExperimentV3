@@ -1,0 +1,43 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=414
+
+Verified against the actual tree at `a4521c8` (commit log + `git show` diff + AST parse all clean). Here's the adversarial read.
+
+**Verdict: NOT CLEAN.** One surviving code defect blocks the pending pluto 27B launch, and two claimed fixes are defective. The 35B FSDP path is fine on the specific deadlock below (it uses the safe all-ranks branch); the **27B DDP path is not**.
+
+**Claimed fixes**
+
+- **fp32-trainable-only upcast — FIXED but moot:** `code/qlora_train_qwen4.py:351-354` upcasts only trainable modules; however with `MixedPrecisionPolicy(param_dtype=bf16,...)` (`:701`) FSDP re-casts the shard to bf16 for compute, so precision actually comes from the `Fp32MasterOptimizer` masters (`:1517`, `:1602`). Present, but redundant as a precision mechanism.
+- **rank0-only load / meta-init — FIXED:** `:2170-2182` (`from_config` under `init_empty_weights` for `RANK!=0`).
+- **uniform val carve — FIXED:** `:2283-2286`; 27B parallel `code/lora_train_27b_v100.py:343-347`.
+- **D10 gates in 27B — FIXED:** `code/lora_train_27b_v100.py:322-361,388,450` (merge/holdout/pre-cutoff/hash/decontam wired via `_shared`).
+- **prune non-empty guard (F5) — FIXED:** `:1199-1203` (aborts before delete-on-miss).
+- **dead flags wired — FIXED:** `code/sagemaker_entry_qwen4.py:129-133` (R10), `:163-172` (NEON d incl `--resume`), `:205-209` (C7).
+- **pre-cutoff hard abort — FIXED:** `:2257-2260`; `27B:340`; `scripts/v3_subset.py:28-31`.
+- **ZeRO-3 purge — FIXED (as finalize+prune):** `:1602-1611` (del optimizer before `_load_best_model`), `27B:161-172`, prune delete `:1214+`.
+- **router single-attach (NEW-6) — FIXED:** `:1377-1383` (Experts only, router not hooked).
+- **decontaminated frozen-suite scoring — FIXED (logic):** `:1705-1776`, invoked `:1791`.
+- **entry forwarding incl --resume — FIXED:** `code/sagemaker_entry_qwen4.py:163-172`.
+- **manifest regen + null handling (K6) — FIXED:** `:3033-3040`; None-skip `:1846-1847`, `eval_runtime.py` `field_recall` returns None.
+- **cooldown continuation — FIXED:** `:2774-2849`; `27B:532-557` (double scheduler rebuild is redundant, not harmful).
+- **DeltaW soups — FIXED:** `:421-509` (G4 coverage, G6 fp16); `27B` strips prefix, trailing-dot key is intentional and handled by `scripts/merge_lora_27b.py:62-63`.
+
+**New defects (this batch)**
+
+- **DDP on_save frozen-suite scoring is a collective deadlock — blocks launch.** `code/qlora_train_qwen4.py:1827-1840`: in the DDP branch, rank0 runs `score_exact_components(self.trainer.model, …)` on the **DDP-wrapped** model while rank1/2 skip straight to `broadcast_object_list`. DDP `forward()` performs a buffer-broadcast collective (default `broadcast_buffers=True`, rotary `inv_freq` buffers present); rank0 entering many DDP forwards while peers enter one object-broadcast is a mismatched-collective deadlock. The code's own K2 quote says rank0-only "would DEADLOCK on collective mismatch" — it just wrongly assumes DDP has no forward collectives. Carried from I2, but newly activated because `scripts/pluto-pilot.sh:58-60` wires `--gsm8k-val`/`--frozen-suite-dir` into **every DDP run** with `--save-steps 50`. Fix: `accelerator.unwrap_model` for the rank0-only path (or all-ranks like FSDP).
+- **K1 "NaN/Inf hard stop" is claimed but absent.** Commit msg + `manifest.json:k1_noise_rationale` state the only hard stop is "general_512 PPL >2% … + NaN/Inf", but there is no `isfinite`/`isnan` guard in either trainer. At `:1488-1504` (35B) and `27B:118-121`, a NaN loss gives `ppl=NaN`, `regress=NaN`, and `NaN > 0.02` is `False` → no stop. Best-checkpoint reload protects delivery, but the stated safety property does not exist.
+- **K4 gsm8k dedupe never fires.** `:1793-1810` hashes `self.suite` items *after* `_decontam_suite` annotates them (`_overlap_rate`, `_decontam`, …) against the *raw* `self.gsm8k_val`; shas never match, so gsm8k is still scored twice (the exact thing K4 claims to fix). Compute-only, report-only, non-blocking.
+- **Config footgun (risk, not defect):** 27B defaults are the falsified/OOM arm — `--lora-r 64`, `--seq-len 1024`, `--nora True`, `--loraplus-ratio 4.0` (`code/lora_train_27b_v100.py:211-225`) — whereas the mandated winner is r32/seq768/vanilla/ratio1. Only `pluto-pilot.sh:60,82` overrides save it; any direct or SageMaker-style invocation runs the loser/OOM config.
+- **Minor:** `on_train_end` novel judge (`qlora…:~1862+`) is not `RANK==0`-guarded, so all DDP ranks call `pass` + the hy4 judge (N× API cost); non-blocking (post-training, try/except-swallowed).
+
+**Launch blockers (ranked)**
+
+- **B1 — DDP on_save deadlock (hard blocker, code).** `pluto-pilot.sh` runs time-step, then the nora pilot (first `train()`). Time-step `return`s before `train()` so the model isn't DDP-wrapped there — **the gate passes green and hides the bug**; the nora pilot then hangs at step 50, and the 600-step smoke likewise. This is a surviving code defect → round cannot close clean.
+- **B2 — N10 Heretic re-baseline not done (declared gate, unmet).** `scripts/pluto-pilot.sh:63-64` is a literal `# TODO: base eval … record baseline`. Plan requires re-baseline *before* arms; it's not implemented.
+- **B3 — default-vs-winner config mismatch (watch):** safe only because the pilot passes explicit overrides.
+
+**Code defects vs. gate-time live-verify**
+
+- Code defects: **B1 (DDP deadlock)**, K1 NaN-guard absence, K4 dedupe miss, on_train_end no rank guard. These should be fixed in code, not deferred.
+- Declared gate-time live-verify (not code defects): FSDP2 signatures (`fsdp2_load_full_state_dict`, gloo group, `FSDP_STATE_DICT` env), fla backend on the packing path, ExportableState 2-step resume (`CadenceCallback.from_state` round-trip), NF4 sm70, fp16 overflow, Heretic re-baseline. Per `manifest.json`, **NF4 sm70 is CLOSED** (triton 3.5.0 OK) and **fp16 overflow is PASS** (FP16_27B_SMOKE_OK, vram 23.57 GiB); FSDP2/fla/ExportableState remain genuine live-verify; Heretic re-baseline is outstanding (B2).
+
+Bottom line: everything code-fixable is *not* fixed — B1 must be addressed before the pluto run, and K1/K4 are dishonest "FIXED" claims.

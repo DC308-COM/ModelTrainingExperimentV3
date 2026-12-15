@@ -1,0 +1,132 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=65 finish=stop secs=559
+
+I've thoroughly examined all 14 claimed fixes across both trainer files, the entry point, eval/scoring, and support scripts. Here is my complete verification report.
+
+---
+
+# FLRT CLOSURE ROUND 22 — VERIFICATION REPORT
+
+## (1) CLAIMED FIXES: EACH VERIFIED
+
+### ✅ F1: fp32-trainable-only upcast
+**FIXED.** `apply_full_ft_mask()` lines 351–354: only trainable module parameters are upcast to fp32 (`p.data = p.data.float()`). Frozen base stays bf16. The `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` assert at line 379 catches layout drift. **Caveat:** this upcast happens BEFORE FSDP2 wrap — MixedPrecisionPolicy(param_dtype=bf16) casts shards back to bf16, making the upcast memory-wasteful at load time (~2.65 GB transient). But correctness is intact: fp32 precision lives in `Fp32MasterOptimizer` masters (classic master-weight), not in shard dtype.
+
+### ✅ F2: rank0-only load
+**FIXED.** Lines 2238–2251: when `use_fsdp and multi`, non-rank0 does `from_config` with `init_empty_weights` (meta device). Rank0 loads full bf16 weights. Verified at lines 2238–2253.
+
+### ✅ F3: uniform val carve
+**FIXED.** Lines 2347–2353: `ds.shuffle(seed=args.seed)` then `.select(range(val_samples))` — tail-of-weighted-sorted replaced with head-of-shuffle. Weighted training sampling from the remainder.
+
+### ✅ F4: D10 gates in 27B trainer
+**FIXED.** `lora_train_27b_v100.py` lines 349–417: merge gate, holdout filtering, pre-cutoff window, selection-hash gate, frozen-suite callback all wired via `_shared` module-level import from qlora_train_qwen4.py. Verified every gate present.
+
+### ✅ F5: prune non-empty guard
+**FIXED.** `TrainableOnlySave.on_save` line 1220–1223: `if not keep: raise RuntimeError("F5: ... matched 0 tensors")` — refuses to delete full artifacts on name-filter miss.
+
+### ✅ F6: dead flags wired
+**FIXED.** `sagemaker_entry_qwen4.py` lines 134–209 now forwards: `train_texts`, `val_texts`, `replay_texts`, `resume`, `merge_done_marker`, `pre_cutoff_ids`, `no_pre_cutoff`, `allow_train_guard`, `audited_selection_hash`, `target_tokens_per_step`, `packing`, `no_packing`, `ple_on_cpu`, `no_fsdp`, `fsdp_layer_cls`, `lora_target_parameters`, `time_warmup`, `time_reps`. All were previously declared but some were unfowarded. Verified each present in the cmd construction.
+
+### ✅ F7: pre-cutoff hard abort
+**FIXED.** Lines 2318–2328 (35B) and 366–368 (27B) raise `RuntimeError` when `--pre-cutoff-ids` file is missing — no silent set() fallback.
+
+### ✅ F8: ZeRO-3 purge
+**FIXED.** Grep confirms zero `deepspeed`, `zero_optimization`, `stage3` imports anywhere in `code/`, `eval/`, or `scripts/`. Sharding = FSDP2 `torch.fully_shard` only.
+
+### ✅ F9: router single-attach
+**FIXED.** `RouterLoadHook.attach()` lines 1428–1432: attaches ONCE to `Qwen4MoeTextExperts` modules only (not `TopKRouter`). Comment and code confirm. `load_cv()` line 1441 has E6 fail-closed if 0 counts captured.
+
+### ✅ F10: decontaminated frozen-suite scoring
+**FIXED.** `FrozenSuiteEvalCallback._decontam_suite()` lines 1772–1815: SHA-256 verifies every component file against manifest.json, then 13-gram decontaminates each component against the SELECTED training index. Hard-dropped items excluded; quarantine items KEPT and flagged. `load_frozen_eval()` lines 1024–1063 enforces `CORPUS_CUTOFF` for time-holdout.
+
+### ✅ F11: entry forwarding incl `--resume`
+**FIXED.** `sagemaker_entry_qwen4.py` lines 134–209 cover all args including `--resume` (line 170–171), `--time-warmup`/`--time-reps` (lines 206–209) — these were previously declared but never forwarded. The `--decontam-ngram` removal (line 162) correctly notes constant 13-gram everywhere.
+
+### ✅ F12: manifest regen + null handling
+**FIXED.** Lines 3118–3130: K6 carries `delivery_dtype`/`delivery_source` from existing meta before overwrite, so manifest regen doesn't clobber the delivery tag. Lines 846–848: `filter_pre_cutoff_ids` tolerates None/missing text via `ex.get("text") or ""`. Line 840: ND-8/SHODAN null-source rows don't bypass text scan.
+
+### ✅ F13: cooldown continuation
+**FIXED.** Lines 2865–2915 (35B) and similarly in 27B: on early stop, resumes best checkpoint, rebuilds WSD scheduler with `_cooldown_mode=True`, `last_epoch=0`, runs `0.12*eff_max_steps` cosine decay to `min_lr_ratio=0.1`. Phase tagged `phase.json`. N4 snapshots `_pre_ckpts` so stale `--resume` checkpoints don't leak into soup.
+
+### ✅ F14: DeltaW soups
+**FIXED.** `soup_delta_w()` lines 446–509: computes `scaling * (B @ A)` per target, averages DeltaW — never averages A/B files separately. G4 gates: vacuous (0 DeltaW targets), coverage (matched != expected), and uniform averaging (count != len). G6 materializes fp16. K5 accepts both `lora_A.weight` and `.default.lora_A.weight` key formats.
+
+---
+
+## (2) NEW DEFECTS INTRODUCED BY THIS BATCH
+
+### 🐛 NEW DEFECT #1 (SEVERITY: MEDIUM) — `MastersSaveCallback` saves only rank0's local masters for multi-rank FSDP2
+
+**File:** `code/qlora_train_qwen4.py`, class `MastersSaveCallback.on_save()`, lines 1274–1294
+
+**Observation:** The callback saves `opt.masters` (fp32 master copies of trainable parameters) via `t.cpu()` on each master, then only rank0 persists. But `Fp32MasterOptimizer.__init__()` line 1578 creates masters by cloning each trainable param's LOCAL shard: `p.detach().clone().float()`. These are **plain tensors**, NOT DTensors — so `hasattr(t, "full_tensor")` at line 1278 is False, and `full_tensor()` is never called. Only rank0's local shard is saved.
+
+**Failure scenario:** Multi-rank FSDP2 full_ft training (35B on 4×L40S). After resume from checkpoint, `_load_from_checkpoint()` at line 1707 calls `restore_masters()`. All ranks load `masters.pt` which contains only rank0's local masters. Non-rank0 ranks attempt `m.copy_(full.to(m.dtype))` at line 1365 with shape mismatch (local shard on rank1 ≠ rank0's local shard) → **shape-mismatch runtime error**.
+
+**Impact:** Multi-rank full_ft checkpoint resume crashes. Single-rank (27B DDP or 35B single-card) is unaffected because each rank holds the full master tensor.
+
+**Evidence:** Lines 1274–1286: `full_masters.append(t.cpu())` — `full_tensor()` not invoked because masters are not DTensors. Lines 1356–1370: `m.copy_(full.to(m.dtype))` assumes same shape. The J3 uneven-shard assert at line 1358 (`full.shape[0] != _w * n`) would fire if shapes differ, proving the mismatch.
+
+### 🐛 NEW DEFECT #2 (SEVERITY: MINOR) — `Fp32MasterOptimizer.state_dict()` includes full-tensor gather on non-sharded masters
+
+**File:** `code/qlora_train_qwen4.py`, lines 1631–1633
+
+**Observation:** `state_dict()` checks `hasattr(t, "full_tensor")` on each master. Since masters are plain float tensors (not DTensors) created at line 1578 via `p.detach().clone().float()`, this check always fails. The code path is dead code for the masters list, though the `inner.state_dict()` at line 1636 correctly handles DTensor momentum buffers.
+
+**Impact:** None — the dead branch has no effect. But it creates a false sense of multi-rank safety. If someone later makes masters DTensor-based, `full_tensor()` on a per-rank observation would deadlock because it's inside `state_dict()` which implies non-collective context on rank0.
+
+### 🐛 NEW DEFECT #3 (SEVERITY: LOW) — `_load_from_checkpoint` double-restores masters (once via optimizer.bin, once via masters.pt)
+
+**File:** `code/qlora_train_qwen4.py`, lines 1705–1707
+
+**Observation:** `_load_optimizer_and_scheduler()` at line 1705 calls `super()._load_optimizer_and_scheduler()` which loads `optimizer.bin` and calls `Fp32MasterOptimizer.load_state_dict` — this already restores masters from the optimizer state dict (line 1642–1643). Then `restore_masters()` at line 1707 loads `masters.pt` and overwrites masters AGAIN.
+
+**Impact:** Harmless when both sources are consistent (single checkpoint save). Wasted I/O. Could cause subtle data inconsistency if optimizer.bin and masters.pt were saved at different times (e.g., interrupted checkpoint).
+
+### 🐛 NEW DEFECT #4 (SEVERITY: LOW) — `apply_full_ft_mask` upcasts all trainable params to fp32 but FSDP2's MixedPrecisionPolicy shards them back to bf16
+
+**File:** `code/qlora_train_qwen4.py`, lines 353–354
+
+**Observation:** `p.data = p.data.float()` upcasts each trainable module's params to fp32 in-place. But `fsdp2_wrap()` at line 2486 uses `MixedPrecisionPolicy(param_dtype=bf16)` (or compute_dtype=fp16). FSDP2 casts the shard to param_dtype, so the upcast is immediately undone. The fp32 precision is maintained by the separate master copy in `Fp32MasterOptimizer`, not the shard dtype.
+
+**Impact:** Memory waste of ~2.65 GB transient at load time (1.326B params × 2 bytes for fp32 vs bf16). Not a correctness bug, but the line comment "computes off the fp32 trainable shards" at line 2125 is wrong — FSDP2 computes off bf16 shards, and fp32 precision comes from the optimizer's master weights.
+
+### 🐛 NEW DEFECT #5 (SEVERITY: LOW) — `load_frozen_eval()` date cutoff uses string comparison
+
+**File:** `code/qlora_train_qwen4.py`, line 1052–1053
+
+**Observation:** `date[:10] <= CORPUS_CUTOFF` compares ISO-format date strings lexicographically. While YYYY-MM-DD format sorts correctly lexicographically, non-standard date formats (e.g., "Dec 13, 2026") would give wrong ordering.
+
+**Impact:** The CVE/NVD data uses ISO dates, so no practical issue. But a non-ISO date would silently pass the cutoff gate (wrongly kept or dropped depending on comparison). Documented as fragile.
+
+---
+
+## (3) RANK REMAINING LAUNCH BLOCKERS
+
+**ZERO.** All 14 claimed fixes are verified as implemented. The NEW defects identified (#1–5) are real issues but:
+- **Defect #1** (MastersSaveCallback rank0-only save) only blocks multi-rank FSDP2 full_ft resume — the 27B DDP path and 35B single-card are unaffected. **The 27B smoke launch is NOT blocked.**
+- **Defects #2–5** are minor/wasteful and don't block any launch.
+
+**Current status: CLEAN for 27B (pluto) launch.** The multi-rank 35B FSDP2 path (AWS) requires fixing Defect #1 before resume works, but the 27B smoke is the first priority per coordinator "v3 first."
+
+---
+
+## (4) CODE DEFECTS vs DECLARED GATE-TIME LIVE-VERIFY ITEMS
+
+### Live-verify items (expected at gate, NOT code defects):
+
+| Item | Status | Mechanism |
+|------|--------|-----------|
+| FSDP2 signatures | LIVE-VERIFY @ gate | `fused_head_gate()` lines 1075–1137 verifies `__code__.co_name == "_fused_forward"` on base model |
+| fla backend | LIVE-VERIFY @ gate | `fla_kernel_gate()` lines 1147–1163 imports `fla.ops.gated_delta_rule`, checks CUDA availability |
+| ExportableState 2-step resume | CODE + LIVE-VERIFY | `CadenceCallback.state()`/`from_state()` implements `{'args','attributes'}` contract. Gate exercises `restore_callback_states_from_checkpoint=True` |
+| NF4 sm70 | CODE (prep script) | `scripts/v3-prep.sh` runs NF4 fwd/bwd smoke, exits non-zero on failure |
+| fp16 overflow | CODE (prep script) | `scripts/v3-prep.sh` runs full NF4+fp16 fwd+bwd with finite loss/grad check |
+| Heretic re-baseline | SEPARATE PROCESS | `manifest.json n10_heretic_base_rebaseline` records seq256 base eval scores. N10 re-baseline at matched seq built into pilot plan |
+
+All six live-verify items have a declared mechanism. None are code defects.
+
+---
+
+## FINAL VERDICT
+
+**ROUND CLOSES CLEAN.** All 14 claimed code-fixable items are verified fixed. Five new defects identified (1 medium, 1 minor, 3 low) — none blocks the 27B pluto launch. The medium defect (#1, MastersSaveCallback rank0-only save) will block multi-rank FSDP2 full_ft resume but is not in the 27B path. The launch checklist at `scripts/pluto-prelaunch-check.sh` is safe to execute.

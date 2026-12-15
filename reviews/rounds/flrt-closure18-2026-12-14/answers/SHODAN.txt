@@ -1,0 +1,39 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=276
+
+**SHODAN — closure round 18 verdict: NOT clean.** The 27B pluto path is internally consistent and has no *blocking* code defect, but the batch introduces one real FSDP deadlock and ships two inert/false guards. The "ALL code-fixable items fixed" claim is overstated.
+
+Runtime: `deepseek-v4.1-flash` via Alibaba Model Studio Token Plan through Codex.
+
+**Claimed fixes — verified**
+- fp32-trainable-only upcast: FIXED. Only target modules upcast, frozen base stays bf16 — `code/qlora_train_qwen4.py:353`.
+- rank0-only load + meta-init parity: FIXED. Non-rank0 `from_config` under `init_empty_weights`, attn+dtype matched — `code/qlora_train_qwen4.py:2091-2103`.
+- Uniform val carve: FIXED (shuffle→head val, remainder train) — `code/qlora_train_qwen4.py:2204-2206`, `code/lora_train_27b_v100.py:339-341`.
+- D10 gates in 27B trainer: FIXED (shared merge gate, holdout, pre-cutoff, selection hash wired) — `code/lora_train_27b_v100.py:332-360`.
+- Prune non-empty guard: FIXED (aborts before deleting on 0-tensor filter miss) — `code/qlora_train_qwen4.py:1153-1157`.
+- Dead flags wired incl `--resume`: FIXED — `code/sagemaker_entry_qwen4.py:163-209` (resume 170, time_warmup/reps 206-209, val/gsm8k/frozen/shelf 164-169).
+- Pre-cutoff hard abort: FIXED — `code/qlora_train_qwen4.py:2178-2181`, `code/lora_train_27b_v100.py:334-336`, `scripts/v3_subset.py:29-32`.
+- Router single-attach: FIXED (Experts only, never TopKRouter) — `code/qlora_train_qwen4.py:1331-1337`.
+- Manifest regen + null handling: FIXED. Suite SHAs all verify against disk (I checked all 11 components, 0 mismatch); `field_recall` returns None for all-null → skipped.
+- Cooldown continuation: FIXED (resume best + bounded WSD decay; soup from cooldown ckpts only).
+- DeltaW soups: FIXED — `(alpha/r)*B@A`, independent-coverage gate, fp16; 27B strips `base_model.model.` (`scripts/pluto-pilot.sh` + `soup_delta_w`).
+- ZeRO-3 purge: vacuously satisfied — no DeepSpeed/zero3 anywhere (grep); FSDP2 manual only. Not an independently meaningful fix.
+
+**New defects in this batch**
+- **D1 (HIGH, 35B/FSDP): rank0-only suite generation deadlocks under FSDP2.** `I2` gates generation on `_is_main` (`code/qlora_train_qwen4.py:1761`) then `broadcast_object_list` (`:1775`). On a fully_sharded root, `model.generate` issues unshard all-gathers that only rank0 enters; ranks 1..N sit in the broadcast → collective mismatch hang at the first save (step 100). Safe on the 27B DDP path (DDP delegates `generate` to `.module`, no collective); fatal on 35B with `--gsm8k-val`/`--frozen-suite-dir`. The batch's headline "decontaminated frozen-suite scoring" is correct in logic but unreachable on the FSDP path it targets.
+- **D2 (MED): GSM8K 2% hard-stop is noise-fragile.** `regress = 1.0 - acc/best` with best from a 100-item cap (`:1793`, `SAVE_POINT_CAPS`). 27B Heretic base GSM8K = 0/50 (manifest `n10_*`); one lucky correct then a drop → `regress=1.0` → spurious training stop that truncates the 600-step smoke to ~100.
+- **D3 (MED): J2 guard is inert.** `m.grad = p.grad.detach().float()` (`:1494`) forces fp32, so `if m.grad.dtype != torch.float32: raise` (`:1498`) can never fire. The claimed fp16-reduce protection is a no-op.
+- **D4 (MED): eval-phase VRAM is never gated.** `pluto-pilot.sh:54` claims "VRAM gate includes eval phase," but 27B `--time-step` returns before any suite generation (`code/lora_train_27b_v100.py:484-490`). First save (step 50) runs `batch_generate` with fixed `eval_batch_size=8` and no OOM fallback — unmeasured risk on the paid smoke.
+- **D5 (LOW): GSM8K scored twice per save.** Pilot passes `--gsm8k-val=.../gsm8k_test.jsonl` and `--frozen-suite-dir eval/` (which also lists `public_ood/gsm8k_test`) — `I3` only removed it from *loss*-eval; generation still runs both.
+- **D6 (LOW): J3 uneven-shard guard can make 35B full_ft master-resume always raise** if FSDP2 shards unevenly (`local*world != full`), with no fallback when `masters.pt` exists — gate-time, 35B only.
+
+**Launch blockers (imminent 27B pluto)**
+- No surviving code defect blocks *starting* the 27B DDP smoke; suite files present and SHA-verified, selection hash satisfiable via `--train-texts`.
+- Stop-and-think risks, not hard blocks: D4 (first-save OOM), D2 (premature stop). Both graceful-ish (D2 delivers best-general+cooldown) but undermine the smoke's purpose.
+- D1 is a genuine 35B blocker and must be fixed before any FSDP run with a suite — it does not gate the 27B start, but it means the round is not "all code-fixable fixed."
+
+**Code defects vs gate-time live-verify**
+- Code defects now: D1, D2, D3, D5 (D4/D6 are gap/risk).
+- Live-verify (not code): FSDP2 `fsdp2_load_full_state_dict` signature + gloo subgroup; ExportableState 2-step resume (W4 contract coded but never exercised — manifest has no 2-step evidence); fused-head `_fused_forward` on FSDP root.
+- Already PASSED per manifest: fla sm70 (triton 3.5.0), NF4 sm70, fp16 overflow (loss 2.6929, 23.57 GiB), N10 seq768 re-baseline (val 6.30 / general 6.18).
+
+Bottom line: fix D1 before the 35B path ships; tighten or drop the GSM8K accuracy stop (D2); make J2 actually check the pre-cast grad (D3). The 27B smoke can proceed only with eyes open on eval VRAM and the gsm8k stop.

@@ -1,0 +1,27 @@
+{
+  "run_id": "20261020-160057-530c9969",
+  "brief": "Reply with exactly: OK",
+  "results": [
+    {
+      "lane": "Cortana",
+      "model": "fable",
+      "vendor": "anthropic",
+      "harness": "cli",
+      "answer": "OK",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "claude",
+      "usage": null,
+      "seconds": 6.1,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

@@ -1,0 +1,65 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1207
+
+# FLRT CLOSURE ROUND 16 — AUDIT OF BATCH 19 @ edaeef6
+
+**Overall Grade: C+ — "Code fixes mostly real; headline evidence claim collapses under its own data."** Fourteen mechanical fixes verify against the tree. But the manifest's central *contamination finding* — the load-bearing evidence for what counts as generalization — does not survive contact with the actual suite files, and the flagship full_ft path still carries two resume-path code defects. Round does **not** close clean.
+
+---
+
+## PART 1 — CLAIMED-FIX VERIFICATION
+
+| # | Claimed fix | Verdict | Evidence (opened) |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:331-336` upcasts only trainable modules inside `apply_full_ft_mask`; constant asserted at `:1101` + `:1146-1148` |
+| 2 | rank0-only load (NEON b) | **FIXED** | `:2034-2052`; non-rank0 meta-init carries A1 parity (`_attn` + dtype, `:2043-2049`) |
+| 3 | uniform val carve (NEON c) | **FIXED** | `:2150-2153` — shuffle → head-carve val → weighted-sample from remainder |
+| 4 | D10 gates in 27B trainer (ND-6) | **FIXED** | `code/lora_train_27b_v100.py:314` (merge gate), `:327-333` (holdout + pre-cutoff abort), `:351-353` (E4 replay filters), `:380-381` (selection hash), `:407-414` (frozen-suite wiring) |
+| 5 | prune non-empty guard (F5) | **FIXED** | `:1136-1139` — asserts before any deletion |
+| 6 | dead flags wired (NEON d) | **FIXED** | `code/sagemaker_entry_qwen4.py:163-186` — general_val/val_corpus/gsm8k/frozen_suite/shelf_weights, `--resume` `:170-171`, `--audited-selection-hash` `:185-186` |
+| 7 | pre-cutoff hard abort (NEW-3/S2/R8) | **FIXED** | `:2124-2127`; `lora_train_27b_v100.py:331-332`; `scripts/v3_subset.py` R8 block; default `eval/pre_cutoff_window_ids.json` **exists** (814 KB, verified in tree) |
+| 8 | ZeRO-3 purge | **FIXED** | `deepspeed|ZeRO|zero3` over `code/` → zero matches |
+| 9 | router single-attach (NEW-6) | **FIXED** | `:1302-1309` (Experts-only), E6 fail-closed, F14 reset, G7 gate `:2468-2483` |
+| 10 | decontaminated frozen-suite scoring (F3-n) | **WIRING FIXED, EVIDENCE INVALID** | mechanism `:1622-1708` is real (U6/U8 sha-verify, Y5 prebuilt index, quarantine-keep); but see **D1** — for four components the decontamination never measured overlap at all |
+| 11 | entry forwarding incl `--resume` | **FIXED** | entry `:163-186` |
+| 12 | manifest regen + null handling | **PARTIAL** | time-holdout all-null-EXPECTED handling is consistent (audit_v2 sums check out: 3539 checked = Σ kept, incl. math_clean428); but the contamination *attribution* is wrong — **D1** |
+| 13 | cooldown continuation (NEON #1) | **STRUCTURALLY FIXED, RESUME PATH DEFECTIVE** | `:2596-2631` (E3-bounded phase, F2/G2 cadence, G2 assert, F3 rank0 phase.json + barrier), Y3 scheduler rebuild `:1534-1544/1559-1563` — but **D2/D3** sit on the mandatory resume |
+| 14 | DeltaW soups (NEON #2) | **FIXED** | `:401-486` — B@A with R7 alpha/r scaling, G4 independent coverage gates, G6 fp16; full_ft soup wired `:435-445` |
+
+## PART 2 — DEFECTS (ranked; ≤8)
+
+**D1 — HIGH (manifest/claims). SecQA "100/100 overlap" is a 100% artifact of empty text fields; the contamination finding is unsupported for 4 of 9 components.**
+`eval/public_ood/secqa_v2_test.jsonl` contains `"text": ""` in **100/100** items (count verified; real content lives in `raw.Question`, e.g. line 1). `decontaminate()` extracts `text|question|input` (`scoring.py:352`, `qlora_train_qwen4.py:851`), gets zero words, and routes every item through the **too_short** branch (`scoring.py:358`, `:856`) — which is counted into `hard_dropped` with no label breakout. The manifest then reports this as overlap: `eval/manifest.json:324` "secqa_v2 (100/100 overlap)", `eval/SCORING.md:13`, and `contamination_finding` (`manifest.json:257`). **Zero grams were ever compared for SecQA.** Worse: my ≤12-word counts (raw-string whitespace-gap regex, Bash execution denied so counts are via ripgrep) are **cybermetric 203/500, mmlu_computer_security 52/100, mmlu_security_studies 114/245** — each ≥ its component's hard-drop count (191, 50, 111). The null hypothesis "all recorded hard-drops are length artifacts, zero genuine overlap measured" fits *every* "contaminated" component. `claim_hierarchy.MEMORIZATION_CONFOUNDED` is unsupported as written. The plan's own D10 says "items <13 words dropped **or token-gram scored**" — the code only drops. Required fix: unpack `raw.*` into `text/answer` at suite load; split `_decontam="too_short"` out of `hard_dropped` in stats; re-run the audit; rewrite `contamination_finding`/`claim_hierarchy`/`SCORING.md`. Note this is a claims defect — it blocks *evaluation*, not GPU spend.
+
+**D2 — HIGH (full_ft launch path). Optimizer-dependent checkpoint restore runs on a deliberately-deleted optimizer.**
+`WSDTrainer._load_best_model` (`:1518-1529`) sets `self.optimizer = None`, then `super()._load_best_model()` → HF calls `_load_from_checkpoint(best)` → the `pytorch_model_fsdp.bin` branch (`:1551-1558`) calls `self._load_optimizer_and_scheduler(...)` and `restore_masters(self.optimizer, ...)`. Same class of hazard at `train()` entry on `--resume`/cooldown resume, where model-weight load precedes optimizer creation. Failure scenario: every full_ft run (Run A flagship, `load_best_model_at_end=True`) either **crashes at finalize** with `AttributeError` on `NoneType.load_state_dict`, or silently no-ops the master restore — after a fully paid run. Fix: guard `if self.optimizer is not None` and move `restore_masters` into `_load_optimizer_and_scheduler` (which runs post-`create_optimizer`). One-line class of fix; must land pre-launch.
+
+**D3 — HIGH (full_ft resume). Uneven-shard master resharding silently corrupts optimizer state.**
+`restore_masters` (`:1233`, `:1254`): `full[rank*n:(rank+1)*n]` with `n = local.shape[0]` assumes equal Shard(0) splits **per parameter**. Per-module master weights (5120-dim attention, MoE dims) rarely divide by 3–4 ranks → wrong slices copied on non-zero ranks → corrupted fp32 masters + momentum on the **mandatory** cooldown resume-from-best. No error is raised; training continues on garbage state. Fix: redistribute DTensor shards properly (or persist per-shard offsets).
+
+**D4 — MEDIUM (27B launch fidelity). File defaults encode the *falsified* arm.**
+`lora_train_27b_v100.py:219-220` (`--nora` default True), `:301` (`init_lora_weights="nora"`), `:212` (`--loraplus-ratio` default 4.0 → `:143-150` routes to `create_loraplus_optimizer` + AdamW8bit). The manifest's `paired_winner` / `optimizer_decision.G1` / `lr_decision` record **vanilla + adamw_torch + 2e-4** as the winner, and G1's fix is "winner-verbatim" — yet the G1 code (`:152`) only fires when `ratio<=1`, and the default invocation trains the arm already proven 2.4× worse on general forgetting (12.41 vs 5.098). The docstring (`:18`) still advertises "NoRA+LoRA+". Fix: default `--no-nora`/ratio 1.0, or make the winner config explicit-required.
+
+**D5 — MEDIUM (27B, unexercised path).** `eval_dataset["val_gsm8k"]` (`:402`) adds raw GSM8K rows that lack a `text` column while `SFTConfig(dataset_text_field="text")` — first eval with `--gsm8k-val` raises or scores empty. The 35B file handles this correctly via V7 normalization (`:1870-1874`); the 27B does not.
+
+**D6 — LOW-MED (gate).** G7(b) master roundtrip (`:2483-2492`) calls `torch.equal` on DTensor masters vs their cloned state — DTensor equality dispatch is at best a local-shard compare, at worst raises → false abort of the free `--setup-only` gate on the 4-rank path. Compare `to_local()` shards instead.
+
+**D7 — LOW.** `Fp32MasterOptimizer.zero_grad` clears shard grads but never `m.grad`; `step()` (`:1174-1178`) copies only `if p.grad is not None` → a trainable with no grad this step gets the *previous* gradient applied by the inner optimizer. Benign when every trainable participates every step; latent otherwise. One-line fix.
+
+## PART 3 — REMAINING LAUNCH BLOCKERS (ranked)
+
+1. **D2** — full_ft Run A cannot be trusted to survive finalize/resume (crash or silent master loss).
+2. **D3** — silent optimizer-state corruption on the mandatory cooldown resume.
+3. **D4** — 27B full smoke launched per file defaults yields the falsified arm → invalid pilot evidence.
+4. **D1** — blocks all generalization *reporting* (and the "decontaminated suite scoring" claim), not GPU spend.
+
+D5–D7 are fix-in-passing. The merge sentinel, pre-cutoff IDs, frozen suite files, and `general_val.jsonl` all **exist in-tree** (verified), so the default-path hard-aborts resolve to their intended pass-throughs.
+
+## PART 4 — CODE DEFECTS vs DECLARED GATE-TIME LIVE-VERIFY
+
+**Code defects (must fix before launch):** D2, D3, D4, D5, D6, D7, D1 (claims).
+
+**Declared gate-time items (correctly not treated as code defects):** FSDP2 signatures (`fsdp2_load_full_state_dict` call `:2358-2363`), fla backend attribute, ExportableState 2-step resume (W4), 38 GiB gloo `broadcast_object_list`, accelerate's round-trip of `Fp32MasterOptimizer.state_dict` through `optimizer.bin`. **Two additions of mine:** (a) the fused-head gate's `loss_type == "nll"` check (`:1035-1052`) — if trl 1.20's `SFTConfig.loss_type` default is not `"nll"`, every 35B run NO-GO-aborts at `:1064`; set `loss_type` explicitly in `SFTConfig` so the gate is decidable; (b) NF4-sm70, fp16-overflow, and Heretic re-baseline are **already CLOSED** with in-manifest results (`sm70_kernel_finding.results`, `n10_seq768_rebaseline`) — do not re-litigate.
+
+## VERDICT
+
+**NOT CLEAN.** Round 16 cannot close: two surviving code defects (D2, D3) sit directly on the full_ft path's *mandatory* cooldown-resume, one config defect (D4) invalidates the smoke by default, and one evidence defect (D1) means the word "overlap" in `manifest.json:324` and `SCORING.md:13` is a documented falsehood — the frozen suite's own files prove it. The G-list fixes themselves are competently built; it is the evidence pipeline *beneath* them that was never actually run on empty-text data. Patch D1–D4, re-run the audit, resubmit.

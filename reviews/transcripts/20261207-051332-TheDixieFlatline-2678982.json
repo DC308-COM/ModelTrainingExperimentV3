@@ -1,0 +1,27 @@
+{
+  "run_id": "20261207-051332-bccc9d71",
+  "brief": "Reply with exactly: DIXIE-FIX-OK and name the model you are running.",
+  "results": [
+    {
+      "lane": "TheDixieFlatline",
+      "model": "gemini-4-hydrogen-high",
+      "vendor": "google",
+      "harness": "cli",
+      "answer": "DIXIE-FIX-OK\nGemini 4 Hydrogen",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "agy",
+      "usage": null,
+      "seconds": 7.5,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

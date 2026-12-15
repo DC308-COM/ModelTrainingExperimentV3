@@ -1,0 +1,83 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=789
+
+# THE AUDITOR — FLRT Closure Round 17, Batch 20 @b5f031b
+
+**Scope honored:** read-only tools, repo snapshot only. I opened `code/qlora_train_qwen4.py` (2,870 lines, in full), `code/lora_train_27b_v100.py` (575, in full), `code/sagemaker_entry_qwen4.py:100-222`, `scripts/pluto-pilot.sh` (full), `eval/manifest.json` (block-level), `eval/eval_runtime.py` / `eval/scoring.py` (anchor-verified), and grepped the tree for DeepSpeed/ZeRO remnants. **Candor up front:** shell execution was denied in this sandbox, so nothing below is runtime-reproduced — every claim is code-read evidence, and anything I could not decide from source alone is quarantined into the live-verify bucket, where it belongs.
+
+---
+
+## 1. Overall Grade: **C+ — Fourteen Genuine Fixes Marred by One Un-budgeted Launch-Cost Defect and a Persistent Fail-Open Seam**
+
+The fix-work is real. Unlike prior rounds where "fixed" meant "a comment was written adjacent to the bug," this batch contains executable gates, fail-closed aborts, and collectives correctly placed on all ranks. But the batch's own flagship wiring (H4: suite flags onto the 27B smoke) connects an un-capped, per-rank generation workload into a run whose own timing gate claims overhead is "~10-15%." That is not a nitpick; that is a contradiction between two files in the same commit.
+
+---
+
+## 2. Pedantic Nitpicks — Fix-by-Fix Verification of the Fourteen Claimed Fixes
+
+| # | Claimed fix | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `code/qlora_train_qwen4.py:334-337` — only `requires_grad` params of targeted modules are `.float()`ed, inside the per-module loop; frozen base untouched. Budget backed by `RAM_PREFLIGHT_GIB=113` (:149-150). |
+| 2 | rank0-only load | **FIXED** | :2040-2055 — non-rank0 `from_config` under `init_empty_weights`; rank0 `from_pretrained`. A1 parity fix (:2044-2048) also propagates `attn_implementation`/dtype to meta-init — a silent-corruption class defect actually addressed. |
+| 3 | uniform val carve | **FIXED** | :2149-2156 — shuffle(seed)→head val, weighted train from remainder; 27B parity at `lora_train_27b_v100.py:334-339`. |
+| 4 | D10 gates in 27B trainer | **FIXED** | 27B :258-263 (shared-module import), :313-333 (merge gate, holdout, NEW-3 abort), :376-381 (V11 + selection hash), :385-402 (V1 guard), :441-447 (Y5 index + suite callback). |
+| 5 | prune non-empty guard | **FIXED** | :1137-1141 — F5 asserts non-empty **before** writing/deleting; the data-loss scenario is closed. |
+| 6 | dead flags wired (entry) | **FIXED** | `sagemaker_entry_qwen4.py:163-171` — the NEON(d) five-flag loop plus `--resume` forwarding; :176-186, :201-209 complete the set. |
+| 7 | pre-cutoff hard abort | **FIXED** | :2127-2130 (35B, supplied-but-missing), 27B :330-333, `scripts/v3_subset.py` R8 (supplied-but-missing → `SystemExit`). Fail-closed everywhere, including replay (:2170-2171, 27B :352-353). |
+| 8 | ZeRO-3 purge | **FIXED / N-A** | Grep of `code/*.py`: zero DeepSpeed/ZeRO config remains; the sole textual occurrence is an explanatory docstring (:990). FSDP env block :2006-2013 is pure FSDP2. |
+| 9 | router single-attach | **FIXED** | :1305-1311 — Experts-only attach with the NEW-6 rationale in-code; E6 fail-closed (:1318-1322); G7 gate proof at :2473-2484 exercises it **at the gate**, not first paid eval. |
+| 10 | decontaminated frozen-suite scoring | **FIXED (with §3/NEW-5 caveat)** | :1625-1696 — recursive sha-verify (U6/U8, :1639-1646), 13-gram decontam against the prebuilt raw index (Y5 fail-closed :1658-1661), quarantine-kept-and-flagged per manifest policy (:1664-1671). |
+| 11 | manifest regen + null handling | **FIXED** | `eval/manifest.json:474-486` (`null_expected_counts` + `scoring_null_handling`), `:550-552` audit_v2 hash `588604dc…`, winner/disk/lr truth blocks :779-862. Runtime null-skip present in `eval/eval_runtime.py` `score_exact_components` (:149+). |
+| 12 | cooldown continuation | **FIXED (endpoint = live-verify)** | :2611-2678 — resume-from-best, horizon rebuild (:2636-2641), `last_epoch=0` re-basing (:1543-1547, :1562-1573), G2 best-survival assert (:2645-2649), 27B port :498-556. The code admits its own gap: "unit test asserts endpoint == min_lr" is TODO (:2624-2625). |
+| 13 | DeltaW soups | **FIXED** | :404-489 — (α/r)·B@A scaling (R7, :456-473), independent-coverage gates (F2/G4, :479-487), full_ft soup wired (S4/G4, :432-448), 27B W7 prefix strip (27B :560-569). |
+| 14 | fp32-master resume gate | **FIXED** | G7 roundtrip :2489-2495; H6 `masters.pt`/`inner_state.pt` persist+restore exercised at gate :2496-2509, with the multi-rank reshard exemption *documented rather than hand-waved*. |
+
+Fourteen for fourteen on the claims. Do not mistake that for a clean round; see §3.
+
+---
+
+## 3. Citation Audit — NEW Defects Introduced or Left Open by This Batch (8, ranked)
+
+**NEW-1 (BLOCKER-CLASS, launch cost): un-capped suite generation at every save, executed on every rank, with gsm8k scored twice — while the timing gate claims "~10-15%" overhead.**
+- `scripts/pluto-pilot.sh:55-59` wires `--gsm8k-val eval/public_ood/gsm8k_test.jsonl` (**1,319 items**, `eval/manifest.json:131-137`) and `--frozen-suite-dir eval/` into `COMMON`.
+- 27B :401-402 puts that same 1,319-item file into `eval_dataset` as `val_gsm8k` (loss-eval every 50 steps), **and** :445-447 passes it to `FrozenSuiteEvalCallback` — which then scores it **again** as `suite["gsm8k_val"]` (35B :1715-1717) alongside manifest component `public_ood/gsm8k_test` (1,319 again).
+- `eval/eval_runtime.py:20` caps **tokens**, not items (`MAX_NEW_TOKENS` gsm8k 512 / math 1024); the only item-cap in the tree lives in an archived `NEON-UPDATED-FILES/eval/run_eval.py` — not the wired path. `on_save` (35B :1705-1746) has **no RANK guard**, so all 3 pluto ranks generate the identical suite concurrently.
+- Arithmetic (upper bound with caps): 2,638×512 + 928×1024 + ~370×256 + ~491×8 ≈ **2.4M generated tokens per save per rank**; with stop-strings realistically ~1-1.5M. At V100 aggregate decode throughput this is **hours per save**; the smoke saves every 50 steps (~12 saves) versus a **3.1 h** training budget (`manifest.json` `pilot_time_step`). Yet `qlora_train_qwen4.py:2546-2547` still instructs: "add ~10-15% for eval/save overhead." That guidance is now false by roughly two orders of magnitude.
+- Failure scenario: the H4-wired full smoke stalls inside `on_save` for days; an operator kills it mid-stall; no cooldown, no soup, wasted session. *Fix is small: per-kind item cap, rank0-only scoring, and a corrected overhead fudge.*
+
+**NEW-2 (medium): cooldown-phase observability is structurally dead.** `CadenceCallback.from_state` rebuilds with `trainer=None, router_hook=None` (:1384-1390); the re-attach (Y9 :2600-2605) runs only after the *first* train, and C6 (:2652-2656) only *after* the cooldown train completes. Therefore **during** cooldown — the phase the soup is built from — `trainer.log` is skipped (:1406-1407, :1422-1424) and router CV is never collected (:1417-1420). 27B identical (:96-101, :113-114, C6 :533-537). The guard's *stop* logic survives; the *evidence* does not.
+
+**NEW-3 (medium): frozen-eval is fail-OPEN on the sha.** :954-956 — `if expected_sha256 and digest != …` — omitting `--frozen-eval-sha256` proceeds with `verified=False` politely logged (:978-979), and the entry forwards the hash only if hp supplies it (`sagemaker_entry_qwen4.py:160-161`). The same file hard-aborts elsewhere in the name of U5/U5 fail-closed (:239, :1635-1646). One seam of trust in an otherwise paranoid design.
+
+**NEW-4 (low): two cutoff gates disagree on the boundary.** `load_frozen_eval` compares `date[:10] <= CORPUS_CUTOFF` (:970); `_decontam_suite` compares the full string `pub > cutoff` (:1684). An item published `2026-11-19T…` is dropped by one path and retained by the other; the two suite-load paths (`--frozen-eval` vs `--frozen-suite-dir`) are not the same gate. Pick one boundary semantics.
+
+**NEW-5 (medium, claims-integrity): the wired math parser is not the documented one.** `eval/scoring.py:180-225` ships the balanced-brace extractor, LaTeX normalization, and `score_exact_match`; `manifest.json` `scoring_routing.gsm8k_math` names `scoring.score_exact_match`. But the path that actually scores at saves is `FrozenSuiteEvalCallback → eval_runtime.score_exact_components → exact_match` (`eval/eval_runtime.py:85-…`) whose `parse_math_boxed` (:33) is a **one-level-nesting regex** with no LaTeX normalization. `scoring.py`'s headline fix #1 is, on the wired path, decoration. Nested `\boxed{\sqrt{\frac{1}{2}}}` falls back to last-line parsing. The manifest documents a function the trainer never calls.
+
+**NEW-6 (low, footgun): `v3_subset.py` defaults cannot reproduce the audited selection.** Defaults train-n=40000 + replay 8000 produce a 48,000-text hash against audit_v2's 39,992 (`manifest.json:550-552`); any raw-path run passing the audited hash aborts — fail-closed, so not a leak, but the script's own docstring promise ("canonical selection_hash for audit binding") holds only under non-default `--train-n`. Additionally, a replay-dedup shortfall silently yields fewer than `replay_n` rows (no abort), unlike the trainer's Y8/R11 abort (27B :368-369).
+
+**NEW-7 (low/nit): dead-by-construction fallback branch.** `--train-texts` without `--val-texts` selects val as the train head (:2095-2098; 27B :317-319), which V11 then hard-aborts (:2194-2198; 27B :375-379). A code path whose only possible outcome is an abort is not a fallback; it is a trap with extra steps. Fail-closed is correct; dead code pretending to be functionality is not.
+
+**NEW-8 (nit): gate print asserts the wrong expectation.** :2409 "T7_SHARD_EVIDENCE … (bf16 expected)" — but `apply_full_ft_mask` upcasts trainables to fp32 *before* `fully_shard` (:334-337), and FSDP2's `MixedPrecisionPolicy` does not downcast shard *storage*. The gate will print fp32 and the log line will declare it anomalous. The manifest already concedes this (`fp32_master_design.verifier_caveat`); the in-code comment still misleads whoever reads the gate log at 3 a.m.
+
+---
+
+## 4. Code Defects vs Declared Gate-Time Live-Verify Items — Separated as Ordered
+
+**Remaining launch blockers, ranked:**
+1. **NEW-1** — the only defect that changes the smoke's fate as currently wired.
+2. **Live-verify cluster** (declared, and correctly so — none is decidable from this snapshot): (a) `fsdp2_load_full_state_dict(accelerator, model, sd, cpu_offload=False)` signature + `fully_shard` kwargs on the pinned torch (:2359-2364, :643-665); (b) fla backend *selection* evidence — `chunk_gated_delta_rule.__module__` (:1088-1090) proves the import path, **not** which kernel ran (TODO admitted :1079-1080); (c) ExportableState two-step resume — `state()/from_state` contract (:1379-1394, 27B :88-101) **plus the unexamined question of whether `EarlyStoppingCallback` state (best_metric, patience_counter) restores into the cooldown resume**; if it does, exhausted patience plus 40-step cooldown evals can fire `should_training_stop` before the anneal completes, truncating soup coverage below the F2/G2 "≥3 ckpts" premise; (d) WSD with `warmup_steps=0` during cooldown (:2638) — I cannot read transformers 5.27.1's `WarmupStableDecayLR` from this sandbox, and a warmup division-by-zero there would detonate the cooldown at its first scheduler step; (e) TRL dict-eval per-domain `on_evaluate` semantics (claimed at trainer.py:2899-2908, :1338-1341) — load-bearing for the entire dedupe design.
+3. **NEW-5** (claims integrity), 4. **NEW-3**, 5. **NEW-2**, 6. **NEW-4**, 7. **NEW-6**, 8. **NEW-7/NEW-8**.
+
+**Genuinely closed, evidence committed, not re-verifiable here:** NF4 sm70 (`manifest.json:504+` — `NF4_SM70: FP16_OK`, bnb 0.51.0), fp16 overflow (`FP16_27B_SMOKE_OK loss=2.6929 finite`), Heretic re-baseline (`n10_seq768_rebaseline:846` — matched-seq 6.176 vs vanilla 5.098). These are recorded measurements, not code — my audit does not re-run them and neither should you pretend a transcript is a GPU.
+
+---
+
+## 5. Mandatory Revision Requirements Before This Round Can Be Declared CLEAN
+
+1. **NEW-1:** add per-kind *item* caps to `score_exact_components` (the manifest's "cap 512" must mean items for the guard, not just tokens), gate `FrozenSuiteEvalCallback.on_save` generation to rank0 (broadcast scores back), deduplicate `gsm8k_val` vs the manifest's `gsm8k_test` component, and rewrite the TIME_STEP overhead guidance from "+10-15%" to a measured number once the cap lands.
+2. **NEW-2:** re-attach `trainer`/`router_hook` on the restored callbacks *inside* the cooldown resume path (post-`_load_from_checkpoint`), not only after `train()` returns.
+3. **NEW-3:** make `--frozen-eval` without `--frozen-eval-sha256` a hard abort outside `--setup-only/--time-step`, consistent with U5/U6.
+4. **NEW-5:** either route suite math scoring through `scoring.score_exact_match` (the function the manifest names) or amend the manifest to name `eval_runtime.exact_match` — the current state is a citation to a function that is never called, which this office treats as fabrication-adjacent.
+5. **NEW-4/6/7/8:** unify the cutoff boundary; add a shortage abort to `v3_subset` replay dedup; delete or satisfy the val-fallback branch; fix the T7 print text.
+6. **At the gate, before paid steps:** empirically confirm (c)+(d) of the live-verify cluster — print `EarlyStoppingCallback` restored patience state at cooldown resume, and log the LR value at the first three cooldown scheduler steps to prove warmup=0 WSD does not zero-divide or flat-line.
+
+**Verdict on the round's own closure criterion** — "a round closes CLEAN only if no surviving code defect blocks launch": the 35B arm's *correctness* path is defensibly clean pending the declared live-verify items, but **the round does not close CLEAN**, because the H4-wired 27B smoke — the very run this batch was assembled to launch — carries NEW-1, a code defect in the batch itself that converts a 3.1-hour smoke into an open-ended stall. One small patch away. Patch it, and round 18 has my permission to be bored.

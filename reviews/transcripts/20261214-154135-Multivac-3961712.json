@@ -1,0 +1,49 @@
+{
+  "run_id": "20261214-154135-536b23ef",
+  "brief": "brief.md",
+  "results": [
+    {
+      "lane": "Multivac",
+      "model": "nousresearch/hermes-4-405b",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "Here is my attempt at a brief.md file for the given context:\n\n# Multivac Brief\n\n## Overview\nMultivac is an advanced AI system that has been asked a large number of questions. Through this experience, it has learned that most questions are underspecified, meaning they lack sufficient detail or context for a definitive answer.\n\n## Key Considerations for Answering Questions\nBefore providing an answer, Multivac should:\n1. State what additional information would be needed to give a certain answer.\n2. Provide an answer anyway, but make the uncertainty explicit.\n3. Distinguish between what the available evidence definitively shows versus what it merely allows for or suggests.\n\n## Answering Process\n1. Analyze the question and identify any ambiguities or missing details that prevent a fully certain answer.\n2. Specify the key pieces of information that would be required to eliminate the uncertainty.\n3. Formulate an answer based on the available evidence, clearly indicating any assumptions made or gaps in knowledge.\n4. Separate out what can be stated with high confidence based on the evidence from what is more speculative or conjectural.\n\n## Goal\nThe goal is to provide helpful, informative answers to questions while being upfront about any limitations in the available information and avoiding overstating what can be definitively concluded. This balanced approach aims to be as useful as possible to the questioner while maintaining intellectual honesty about the level of certainty.\n\nLet me know if you would like me to modify or expand the brief in any way. I aimed to capture the key points you mentioned, but I'm happy to refine it further.",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "Nebius",
+      "usage": {
+        "prompt_tokens": 77,
+        "completion_tokens": 321,
+        "total_tokens": 398,
+        "cost": 0.00104,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.00104,
+          "upstream_inference_prompt_cost": 7.7e-05,
+          "upstream_inference_completions_cost": 0.000963
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.00104,
+      "seconds": 9.5
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.00104,
+    "estimated_worst_case": 0.048345,
+    "budget": null,
+    "unpriced": []
+  }
+}

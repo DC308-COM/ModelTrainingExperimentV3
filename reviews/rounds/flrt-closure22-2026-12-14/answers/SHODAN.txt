@@ -1,0 +1,50 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=262
+
+**Verdict: NOT CLEAN.** One surviving code defect very likely blocks the imminent pluto 27B smoke, and a second blocks 35B FSDP launches whenever `--fsdp-layer-cls` is set. Details below. (Snapshot note: batch 25 is uncommitted working-tree change on top of `12d011b` — 5 files modified; I reviewed the working tree, which matches the prompt verbatim. OMI MCP was unreachable in this exec mode — `search-vault`/`recall-note` were cancelled — so this review is from the snapshot only.)
+
+**Claimed Fixes**
+- `fp32-trainable-only upcast` — present but inert. `code/qlora_train_qwen4.py:353` upcasts trainable weights, but FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` recasts at forward (`code/qlora_train_qwen4.py:721`), so the upcast never survives; the real fp32 is the master copy (`code/qlora_train_qwen4.py:1645`). Fix claim is cosmetic; memory accounting must be on masters.
+- `rank0-only load` — FIXED. Non-rank0 meta-init with attn/dtype parity (`code/qlora_train_qwen4.py:2238`), broadcast at `code/qlora_train_qwen4.py:2563`.
+- `uniform val carve` — FIXED. Shuffle-then-head carve before weighted sampling (`code/qlora_train_qwen4.py:2352`; 27B `code/lora_train_27b_v100.py:371`).
+- `D10 gates in 27B` — FIXED on the raw path (`code/lora_train_27b_v100.py:363`, `:369`); the audited `--train-texts` path intentionally relies on `selection_hash` (`code/lora_train_27b_v100.py:416`) and skips holdout/pre-cutoff.
+- `prune non-empty guard` — FIXED (`code/qlora_train_qwen4.py:1222`).
+- `dead flags wired` — FIXED; entry forwards time-warmup/reps, resume, cooldown, no-pre-cutoff, allow-train-guard, etc. (`code/sagemaker_entry_qwen4.py`).
+- `pre-cutoff hard abort` — FIXED (`code/qlora_train_qwen4.py:2327`, `:367` in 27B, `scripts/v3_subset.py:30`).
+- `ZeRO-3 purge` — CONFIRMED absent (no `deepspeed`/`zero_optimization` matches).
+- `router single-attach` — FIXED as written (`code/qlora_train_qwen4.py:1431`) but fail-open on class-name mismatch (see defect L).
+- `decontaminated frozen-suite scoring` — FIXED; `_decontam_suite` gates both `on_save` and the gate measurement (`code/qlora_train_qwen4.py:1862`).
+- `entry forwarding incl --resume` — FIXED.
+- `manifest regen + null handling` — null path FIXED (`eval/eval_runtime.py:220` returns None; skip verified by running `eval/eval_runtime.py`). Manifest still carries contradictory stale lr records (`lr_deviation` 1e-4 vs `lr_decision` 2e-4) — doc defect only.
+- `cooldown continuation` — FIXED (`code/qlora_train_qwen4.py:2892`, `:2902`; 27B `code/lora_train_27b_v100.py:594`).
+- `DeltaW soups` — FIXED (`code/qlora_train_qwen4.py:2956`, `:2969`); `scripts/merge_lora_27b.py:53` adds the already-scaled soup directly (no double `alpha/r`) — verified.
+
+**New Defects Introduced By Batch 25**
+- **N1 deadlock (launch blocker).** `on_train_end` runs `pass show tencent/api-key` and the judge only on rank0, then `broadcast_object_list` on all ranks (`code/qlora_train_qwen4.py:1957`). If rank0 raises (pluto has no `tencent/api-key` — keys live only on ronin28/makemake), the `except` at `code/qlora_train_qwen4.py:1962` swallows it and rank0 returns while ranks 1..N block in the collective. The 27B smoke passes `--frozen-suite-dir` (`scripts/pluto-pilot.sh`), so this fires at end of phase‑1 — the job hangs before cooldown/soup/delivery.
+- **N1 scores the wrong weights.** `_judge_fired` (`code/qlora_train_qwen4.py:1959`) fires at end of the first `train()`, but delivery is the cooldown soup (`code/qlora_train_qwen4.py:2956`). The PRIMARY generalization number then describes the early‑stop checkpoint, not the delivered model.
+- **N1 regression vs own doctrine.** The broadcast uses the default (NCCL) group, while the code deliberately created a gloo CPU group for host-object broadcast (`code/qlora_train_qwen4.py:2568`). Contradiction; NCCL object broadcast of a 500-verdict list is fragile.
+- **N6 doesn't fix the real resume bug.** `Fp32MasterOptimizer.load_state_dict` does `m.copy_(saved.to(m.device))` where `m` is a DTensor shard and `saved` is the gathered full tensor (`code/qlora_train_qwen4.py:1617`). On multi-rank full_ft resume this shape-mismatches and raises inside `_load_optimizer_and_scheduler`, so `restore_masters` (`code/qlora_train_qwen4.py:1304`) is never reached. Resume fidelity claim is not met.
+- **N8 dedupe is silent.** `dedupe_suite_by_source` drops `gsm8k_val` when it realpaths to `public_ood/gsm8k_test` with no log (`eval/eval_runtime.py:159`); the old code logged the skip. Minor, but it hides that the GSM8K guard is scored under a different key (the `scores.get("gsm8k_val", …public_ood/gsm8k_test…)` fallback at `code/qlora_train_qwen4.py:1922` masks it).
+- **N4 step-collision.** `_pre_ckpts` exclusion (`code/qlora_train_qwen4.py:2899`, filter at `:2920`) drops any cooldown save that reuses a phase‑1 step number, silently degrading to no-soup. Low probability at current cadence.
+- **N3 shared-tokenizer mutation.** `truncation_side="left"` is set on the shared `tok` (`eval/eval_runtime.py:122`) and only restored on normal exit; an exception leaves the training tokenizer left-truncating. Low.
+
+**Surviving Code Defects (not introduced this batch)**
+- **NEW-D class check is incompatible with AC ordering.** `apply_ac_wrappers` replaces each layer with a `CheckpointWrapper` (`code/qlora_train_qwen4.py:705`), then `fsdp2_wrap` compares `type(m).__name__` against `--fsdp-layer-cls` (`code/qlora_train_qwen4.py:733`). With AC applied first, `cls_names == {"CheckpointWrapper"}`, so passing the documented `--fsdp-layer-cls Qwen4MoeTextDecoderLayer` aborts (`code/qlora_train_qwen4.py:737`). The entry forwards this flag.
+- **Single-card full_ft 8-bit bypass.** `create_optimizer` hardcodes `torch.optim.AdamW` (`code/qlora_train_qwen4.py:1646`), ignoring `SFTConfig(optim="adamw_bnb_8bit")` — the "8-bit keeps 1×A100 feasible" path never takes effect for single-card full_ft.
+- **`--frozen-eval` is decorative.** `load_frozen_eval` output is only used for manifest stats; actual scoring requires `--frozen-suite-dir`. A run passing the documented D10 flag alone scores nothing.
+- **27B replay overshoot.** Raw path samples `max_samples` main then appends `n_rep` (`code/lora_train_27b_v100.py:375`, `:381`, `:406`) → 48k rows, not 40k; mismatches the metered budget and the 35B `max_samples - n_replay` arithmetic (`code/qlora_train_qwen4.py:2338`).
+- **Router hook fail-open.** If `Qwen4MoeTextExperts` isn't the real class name, zero handles attach and G7 declares "dense path — documented exemption" on a known MoE (`code/qlora_train_qwen4.py:1431`, gate message at `:2697`). E6 only fail-closes when handles exist.
+- **Merge gate is vacuous on the audited path.** The sentinel is committed (`eval/MERGE_QWEN4_DONE`) and L4 content binding requires a real `corpus_path` (`code/qlora_train_qwen4.py:638`); `--train-texts` runs pass `corpus=None`, so the gate passes unconditionally. Audit hash is the real bind, so low risk — but it is not the gate it claims to be.
+- **torch/triton pin conflict.** `code/requirements-qwen4.txt:18` allows `torch>=2.6,<3` while `:29` pins `triton==3.5.0`; torch 2.8+cu128 declares `triton==3.4.0`, so the SageMaker entry will silently downgrade/upgrade triton under torch. Only relevant to the AWS path, not pluto.
+
+**Launch Blockers, Ranked**
+- `P0` N1 judge deadlock — pluto 27B smoke cannot terminate (`code/qlora_train_qwen4.py:1957`). Code defect.
+- `P0` NEW-D class abort if `--fsdp-layer-cls` set — 35B FSDP launch aborts at wrap (`code/qlora_train_qwen4.py:737`). Code defect.
+- `P1` full_ft multi-rank resume DTensor `copy_` crash (`code/qlora_train_qwen4.py:1617`). Code defect (blocks resume fidelity).
+- `P1` `FULL_FT_TRAINABLE_EXPECTED = 1_326_126_720` hard assert (`code/qlora_train_qwen4.py:379`) — abort at load if the dim audit is off. Gate-time verifiable, not yet proven.
+- `P2` single-card full_ft 8-bit bypass (`code/qlora_train_qwen4.py:1646`) — only if that path is chosen.
+
+**Code Defect vs Gate-Time Live-Verify**
+- Code defects: N1 deadlock, N1 wrong-model scoring, N6 masters load, NEW-D class check, 8-bit bypass, 27B replay overshoot, router fail-open.
+- Declared live-verify (legitimate, keep out of code-fix count): `fsdp2_load_full_state_dict` signature + PLE device (`code/qlora_train_qwen4.py:2563`), fla backend selection (already CLOSED sm70 in manifest), ExportableState 2-step resume, NF4 sm70 + fp16 overflow (CLOSED, 23.57 GiB), N10 Heretic re-baseline (seq768 recorded), eval-generation VRAM on 32 GB V100 under `EVAL_BATCH_SIZE=8` with 1024 new tokens, `SFTConfig(loss_type=...)` acceptance in trl 1.20.
+
+Bottom line: the batch fixes most of F1–F22/N1–N16 mechanically, but N1's judge path and the NEW-D class check are real, reachable failures. Round 22 should not close until the `on_train_end` judge is made rank-consistent (all-rank error gather or a flag broadcast before any collective) and the class check compares the pre-AC layer class.

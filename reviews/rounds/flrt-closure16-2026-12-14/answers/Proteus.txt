@@ -1,0 +1,95 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=885
+
+# FLRT Closure Round 16 — Proteus IV report (tree @edaeef6, both paths)
+
+Method: read all ten committed files verbatim, took the actual batch-19 diff (`git show edaeef6`), checked out the pilot-era code (`git show 4285d53 / f135897`), recomputed every frozen-suite sha256, and traced `main()` execution order for the RAM claim. All cites are lines I opened.
+
+---
+
+## Part 1 — Verification of claimed fixes
+
+**Verdict: 11 of 13 batch-listed fixes are genuinely fixed in code; "cooldown continuation" survives with a reachable mis-tag defect; the "winner-verbatim" claim is right in code but its stated evidence is contradicted by the repo's own record; the G5 preflight change makes a wrong-direction gate worse.**
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast (F17/NEON a) | **FIXED** | `qlora_train_qwen4.py:334` — `p.data = p.data.float()` only inside the `requires_grad` loop of `apply_full_ft_mask`; base loads at `compute_dtype` (`:2052`, `:2039`). Caveat: `Fp32MasterOptimizer` (`:1427`, `:1441`) clones fp32 masters over already-fp32 shards — self-admitted redundancy (`:1427-1436` NOTE), and it invalidates the "~8 GB/checkpoint" math (`:1100`, `:1116`) → see Blocker B2. |
+| 2 | rank0-only load (NEON b) | **FIXED in code** | non-rank0 `from_config` meta-init with A1 attn/dtype parity `:2035-2049`; SD captured by reference `:2310-2320` (Y6); `del original_sd` `:2362` precedes PLE broadcast `:2366-2372`; `gc.collect()` `:2392`. The *accounting built on top of it* is wrong — see N1/S1. |
+| 3 | uniform val carve (NEON c) | **FIXED** | `:2150-2153` — `ds.shuffle(seed)` → head-carve val → weighted-sample the remainder; `27b:335-339` identical shape. |
+| 4 | D10 gates in 27B trainer (ND-6) | **FIXED** | `27b:314` merge gate, `:327-329` holdout (G3 threaded), `:332` NEW-3 hard abort, `:351` replay parity, `:378` V11, `:380` selection hash, `:388/:396` V1 fail-closed guard, `:442/:445` Y5 index + FrozenSuite wiring. |
+| 5 | prune non-empty guard (F5) | **FIXED** | `:1137` raise precedes any write/delete (`:1138-1148`, `:1152-1163`). |
+| 6 | dead flags wired | **FIXED (spot-audited)** | `--time-warmup/--time-reps` consumed `:2504/:2507` and forwarded `entry:205-208`; `--wsd-*` `:1930-1933`; `--val-eval-samples` in the general slice; `--ple-on-cpu` pinned-true. Doc drift only: `entry:16` still advertises `SHARDED_STATE_DICT` vs code `:2009` `FULL_STATE_DICT`. |
+| 7 | pre-cutoff hard abort | **FIXED** | `:2125-2127` (supplied-but-missing raises), S2 source-less scan `:753`, replay parity `:2193`-region, `27b:332`, `v3_subset.py:22-27` (R8), `--no-pre-cutoff` opt-out only. |
+| 8 | ZeRO-3 purge | **VERIFIED CLEAN** | sweep of `code/` + `scripts/` finds no ZeRO-3/FSDP-sync references outside the `:2011` "REMOVED" comment. |
+| 9 | router single-attach (NEW-6) | **FIXED for double-count** | Experts-only attach `:1305`, E6 fail-closed `:1315`. But the match is defeated under FSDP2 — see N2. |
+| 10 | decontaminated frozen-suite scoring | **FIXED** | W6 manifest-only load + fail-closed, U8 recursive sha verify, U6 quarantine-KEEP, Y5 mandatory prebuilt index — all present in `FrozenSuiteEvalCallback`. Independently verified: I recomputed sha256 of all 11 committed suite files (`eval/novel_reasoning.jsonl`, both `time_holdout_*`, `general_val.jsonl`, 6× `public_ood/*`) — **every one matches `eval/manifest.json`**. The freeze is real. |
+| 11 | entry forwarding incl `--resume` | **FIXED** | `entry:170-171` (resume), `:173` (`--no-cooldown`), `:182` (`--no-pre-cutoff`), `:184` (`--allow-train-guard`), `:163-169` (eval/val/sampler args), `:205-208` (C7). No declared knob left unforwarded that I could find. |
+| 12 | manifest regen + null handling | **FIXED** | `null_expected_counts` recorded (31/20 post, 20/200 pre unscoreable); `eval_runtime.py` skips `None` field-recall from the mean; E5 tags post/pre on load. Hygiene residuals: `manifest.json:468` gate_list still says "host-RAM>=76.3GiB" (the code gate is 190/113+8) and `:784` `pilot_vanilla_arm.optimizer` contradicts G1 → see N3. |
+| 13 | cooldown continuation (NEON 1) | **WIRED, STILL-DEFECTIVE** | Present on both paths (`:2596-2659`, `27b:502-556`), G2 alignment `:2617`/`27b:515`, G2 asserts `:2631`/`27b:529`, soup-before-cleanup `:2680` < `:2706-2710`. **Surviving defect:** the phase tag `:2651` / `27b:548` (`cooldown_start < step ≤ cooldown_start+num_decay`) cannot distinguish a *stable*-phase checkpoint saved after `best` from a cooldown checkpoint — with patience 3 the early stop is ≥3 evals after best, so peak-LR tail ckpts are tagged `"cooldown"` and averaged into the soup, violating the code's own E3 claim ("stable-tail excluded"). Failure: best@400, early-stop@600 → 500 (stable, peak LR) enters the DeltaW soup. |
+| 14 | DeltaW soup (NEON 2 + G4) | **FIXED** | `:429-486`: α/r scaling `:455-463`, per-base B@A averaging, independent `expected_targets` `:463/:479-481`, all-ckpts coverage `:483-485`, full_ft gates `:434-445`, W7 prefix strip `27b:566`; merge contract exercised once for real (C4: 496 merged, 0 missing). Residual: the `lora_A.weight` key-shape is peft-version-dependent — if 0.22 saved `lora_A.default.weight`, soup aborts VACUOUS (fail-closed, but delivery-time only). |
+| G1 | winner-verbatim optimizer | **CODE FIXED / CLAIM UNSOUND** | `27b:143-153`: `ratio > 1.0` gate restored, `ratio<=1 → super()` → `adamw_torch` (`27b:418`), and pilot used `--loraplus-ratio 1.0` (`pluto-pilot.sh:68`). I verified the code at the pilot commit (`git show f135897:...:137`) had the same `>1.0` condition — so the vanilla arm did run `adamw_torch`, and G1's *decision* is correct. But see N3 for the record contradiction the batch left in place. |
+| G3 | holdout fail-closed | **FIXED** | `:713-729` abort unless `prefiltered`; callers threaded `:2113-2115`, `27b:327-329`. |
+| G5 | preflight +index | **DEFECTIVE (new)** | see N1. |
+| G7 | gate proofs | **PARTIAL** | proofs exist `:2468-2493`, but (b) is vacuous and (a) can rubber-stamp — see N2/N6. |
+| G8 | smoke RAM/disk hard stops | **WIRED** | `pluto-pilot.sh:79-83` (`avail≥70`, `disk≥12`) — was computed-unused before this commit (diff confirms). Threshold soundness → N5. |
+
+---
+
+## Part 2 — NEW defects introduced by batch 19 (max 8, evidenced)
+
+**N1. (35B) G5 charges the decontam index to a phase it provably cannot be in, and the rebased preflight now passes on the target box.** `:248-252` adds `WORLD×2 GiB` to `_phase1` (the rank0 `from_pretrained` window) because the index is "built in main() BEFORE PLE broadcast." The order in `main()` is exactly inverted from the comment: model load `:2052` → **index build `:2211`** → F15/PLE broadcast `:2366-2372`, and `train_index` is never freed (kept alive to `:2553` for the callback for the whole run). So the +8 GiB is added to a phase the index *misses* and omitted from the phase it *coexists with*. The printed need (`max(121, 190)=190 ≤ 192`) green-lights the 192-GiB g6e.12xlarge; the true PLE-broadcast footprint on that colocated host is ≥ `4×38 (steady tables) + 38 (rank0 pickle) + 3×38 (receiver byte buffers, co-resident with their 3×38 unpickled tables) + 8 (index) ≈ 300 GiB`. **Failure scenario:** job passes `RAM_PREFLIGHT rank0 ... need=190.0`, loads, reaches `broadcast_object_list(ple_list…)` `:2370`, host crosses the edge and the kernel/OOM killer takes a rank mid-broadcast — after paid instance-hours. (The receiver 2× undercount in the phase-2 base formula is batch-18 legacy; this batch's contribution is the mis-attributed +8 and the "fits 190≤192" passability claim. Either way the gate is broken — see S1.)
+
+**N2. (35B) G7's "documented dense exemption" turns the router telemetry failure mode from fail-closed into a PASS line on exactly the MoE+FsDP path it exists to protect.** The gate `:2470-2483`: `_gate_router.attach(trainer.model)` matches `type(m).__name__ == "Qwen4MoeTextExperts"` `:1305`. On the FSDP2 path `trainer.model` has been through `fully_shard`, which re-assigns `__class__` to a generated subclass (name ≠ the bare class name — the file's own `ple_wrapper_modules` `:352` hedges this with an FQN-endswith fallback; the router hook has no fallback). Zero handles ⇒ the `else` prints *"no Experts modules (dense path) — documented exemption"* `:2483` for a 256-expert MoE, and the production hook `:2543` then silently collects nothing — while `load_cv`'s E6 fail-closed is `if self._handles and not self.counts` `:1315`, i.e. **empty handles = never raises**. The batch converted a hard abort (first paid eval) into a green line plus a permanently absent ROUTER_LOAD_CV metric — a gate failing in the author's intended direction of "continue." Same class-name fragility would hit the pre-wrap single-card proof, where it *works*, so the gate result is path-dependent and misleading.
+
+**N3. (record) Batch 19 authored `optimizer_decision.G1` ("pilot evidence covers launch config exactly") while leaving `manifest.json:784` asserting the opposite.** `pilot_vanilla_arm.optimizer: "non-paged AdamW8bit LoRA+ ratio1"` — contradicted both by the new entry ("Vanilla arm WON with adamw_torch, fit ~28.5GiB") and by the code that ran (f135897 `:137` ratio>1 gate). One of the repo's two authoritative records of the winner run is false, and the fix that relies on it self-certifies "no re-run needed." On a project whose stated doctrine is evidence discipline, the batch that invoked "winner fidelity" as the reason to skip re-validation shipped without reconciling the winner record. (Also `rank_deviation.optimizer` "non-paged bnb AdamW8bit" still stands unretracted for the winner arm.)
+
+**N4. (35B, new with G4/G6) full-FT delivery dtype now depends on which exit path ran.** Cooldown soup returns `.half()` per key `:445`; the non-cooldown path returns `trainable_state_dict` in the fp32 (master) dtype `:2696` — same artifact name (`trainable_weights.pt`), different dtype, no tag in `train_meta.json`. Downstream `scripts/merge_full_ft.py` inherits a silently different contract depending on whether early stop happened. The 27B LoRA soup fp16 is fine (documented against the C4 merge-verify); the full-FT dual-dtype is new with G6 and unattested.
+
+**N5. (27B, new with G8) The G8 disk gate encodes numbers that cannot coexist.** `pluto-pilot.sh:77` says ckpts are "~9GB" at limit 3 (→ 27 GB steady, 36 GB during the 4th-save rotation) but `:82` hard-stops only below **12 GB** avail. At the script's own ckpt-size claim, the gate passes while the run ENOSPCs at the first rotation save; at the arithmetic that actually holds (r32 adapter ≈0.5 GB + fp32 adamw states ≈1.9 GB ≈ 2.5 GB/ckpt, consistent with `disk_config`'s "6=~18GB" era note), the "~9GB" comment is fiction. Either the threshold or the size is wrong; a hard stop whose budget rests on two mutually contradictory records is not a gate. `manifest.json` `disk_config` was not reconciled in this batch.
+
+**N6. (35B, new with G7b) The fp32-master "roundtrip proof" is unfailable and proves nothing about resume.** `:2487-2493`: `state_dict()` `:1470-1474` exports master clones; `load_state_dict` `:1476-1486` copies exactly those values back; then `torch.equal(masters, _pre)` is true by construction — no step, no dtype edge, no DTensor resharding is exercised (the actual resume hazard is `restore_masters`'s rank-offset slice, `:1233/:1254`, which this gate does not touch). A gate that cannot fail converts audit noise into false assurance that "masters resume is proven."
+
+**N7. (27B gate script, new this batch) `pluto-pilot.sh` still gates at the withdrawn config.** `COMMON` carries `--lr 1e-4` `:52-55` and the header comments cite "E1 r32/seq768/lr1e-4" `:50-51` and "F1 unified… AdamW8bit" `:73-74` — both superseded on the same day by `lr_decision.D2_REVISED` (2e-4) and G1 (adamw_torch). The smoke command survives only because `--lr 2e-4` `:85` is last-arg-wins. So the time-step gate `:61-62` and the paired arms `:65-68` re-run at lr 1e-4 while delivery runs at 2e-4 — the exact E1 config-drift class the project has already been made to close twice. Not smoke-blocking; but it re-falsifies the NoRA hypothesis under an LR different from the recorded falsification.
+
+**N8. (27B, new-by-omission) The frozen-suite scoring path is attached on neither gate.** `pluto-pilot.sh` passes no `--gsm8k-val`/`--frozen-suite-dir` in `COMMON` `:52-55`, so `27b:445` `FrozenSuiteEvalCallback` is never constructed; and `27b:442` `build_train_ngram_index` (the Y5 fail-closed dependency) is inside that skipped branch. Every D10 in-training scoring claim (U6/W6/Y2 fail-closed, decontam-at-save) ships into the first paid 35B run with zero prior execution — batch 19 added G7 proofs for router/masters/fused-head but left the suite path as the unproven branch.
+
+---
+
+## Part 3 — Surviving defects not introduced by this batch
+
+**S1. (35B, blocker-adjacent, from the batch-18 F5 rebase)** The phase-2 model `W×38+38` ignores receiver-side unpickle temporaries (N1 math). Correct even without the index, 190 is not an upper bound. The design (full 38 GiB table pickled through `broadcast_object_list` to every colocated rank) exceeds 192 GiB regardless of what the preflight says; the code's own fallback advice — "load PLE straight to CPU" per rank — is unimplemented.
+
+**S2. (35B, C5 volume undercount)** `entry:211-219` prints "≥164 GB volume (24GB/ckpt ×6)"; actual per full-FT ckpt: three copies of the fp32 trainables (`:1138` trainable_only, `:1140` `pytorch_model_fsdp.bin`, `:1146-1148` A4's `model.safetensors`+index) ≈ 3×5.3, `masters.pt` 5.3, `inner_state.pt` ~10.6, `optimizer.bin` via `Fp32MasterOptimizer.state_dict` (opt state 10.6 + masters 5.3) ≈ 16 → **~48 GB/ckpt, ~290 GB at limit 6**. Mid-training ENOSPC on a paid job; the `:1116` "~8 GB/checkpoint" docstring is two refactors stale.
+
+**S3. (35B, `--resume` correctness)** `restore_masters` `:1233` / inner-state `:1254` reshard by `full[rank*n:(rank+1)*n]` assuming even dim-0 sharding. FSDP2 pads uneven shards; with `n = local.shape[0]` (padded) any trainable param whose dim0 % WORLD ≠ 0 silently shifts every rank's slice by the padding (worst on the doc-mentioned 3-rank pluto-35B path: 5120 % 3 ≠ 0). Not on the pluto-27B path; on the 4-rank AWS path it is *probably* safe (power-of-two dims) — but "probably divisible" is load-bearing for silent weight corruption.
+
+**S4. (35B, multi-rank `lora`)** No prune callback is registered on the lora path (`:2601`-region gates on full_ft), so the Trainer's own `save_pretrained` against DTensor params is the first save behavior — either crash or 113 GB ckpts; and the lora soup then reads `adapter_model.safetensors`, which presupposes that save worked. Covered by the declared handoff TODO; listed because `--param-path lora` is still reachable via hyperparameter.
+
+**S5. (35B, WORLD=3 tokens/step)** `grad_accum = max(1, round(8192/(seq*batch*W)))` `:1974-1976` yields 12288 tokens/step at bf16/3-rank (seq2048 b2) with no assert against the Decision-A invariant — logged, never enforced.
+
+---
+
+## Part 4 — Ranked launch blockers
+
+**Path A: pluto 27B smoke (authorized, free, imminent)**
+1. **N3 record contradiction** — fix `pilot_vanilla_arm.optimizer` (and `rank_deviation.optimizer`) or re-derive the winner claim from logs; do not ship "evidence covers config exactly" over an unreconciled record. *Hygiene, but it is the load-bearing premise of the launch.*
+2. **N7 pilot lr drift + N5 disk threshold unsoundness** — one-line fixes in `pluto-pilot.sh`; if the "~9GB" ckpt figure is real, `--save-total-limit 3` cannot survive rotation on 19 GB.
+3. **N8 + cooldown branch untested** — the vanilla pilot hit its 100-step ceiling (`manifest:pilot_vanilla_arm.steps=100`), so **cooldown-from-best, 2-step resume, and suite scoring have never executed end-to-end**; the smoke is their first run. Acceptable *because pluto is free*, not because they are proven.
+
+No surviving *code* defect hard-blocks the 27B smoke: the gate chain (merge `27b:314`, holdout `:327`, pre-cutoff `:332`, V11 `:378`, selection hash `:380`, V1 `:396`, G8 `pilot:79-83`, G2 asserts `:529`) fails closed in the right direction everywhere I could reach.
+
+**Path B: 35B paid launch (already HELD per commit message)**
+1. **N1 + S1** — the preflight cannot be trusted on the 192-GiB target in either direction (passes then OOMs, or false-aborts a legit box). 2. **S2** — volume sizing ~2× short. 3. **N2** — router telemetry silently exempted. 4. **N4/N6** — delivery-dtype ambiguity, vacuous resume proof. 5. **S3/S4** — resume and lora-multi latent. 6. **Manifest gate_list `:468`** still cites the dead 76.3 GiB threshold.
+
+---
+
+## Part 5 — Code defect vs declared gate-time live-verify
+
+Genuinely live-verify (correctly declared, not code defects): `fsdp2_load_full_state_dict` signature + PLE device `:2356`, gloo subgroup `:2365`, fla hub-kernel attribute `:1076`, ExportableState 2-step resume (W4 — pluto smoke will be its first exercise), cooldown LR-endpoint `:2607`, double-wrap handoff, DTensor save on multi-rank lora (S4), FSDP2 class-name behavior that decides N2's exact blast radius, peft 0.22 adapter key layout for soup.
+Already closed by evidence in-repo, no longer live items: NF4 sm70 (`sm70_kernel_finding: FP16_OK`), fp16 overflow (`FP16_27B_SMOKE_OK` 23.57 GiB), Heretic re-baseline (`n10_seq768_rebaseline` done — though `pluto-pilot.sh:57-58` is still a TODO stub echo), frozen-suite sha integrity (I re-verified all 11 files match).
+Mis-filed as "live-verify" but actually code defects: N1/S1 (the arithmetic is wrong on paper, a live run will only confirm the death), S2 (sizing), N2's exemption branch (a code bug wearing a gate costume).
+
+---
+
+## Verdict
+
+**Round 16 does not close CLEAN on the both-paths mandate.** The 27B pluto smoke has no surviving launch-blocking code defect and may run on the existing authorization (fix N3/N5/N7 first — all are single-line changes). The 35B path is blocked by code defects introduced or mis-claimed in this batch (N1, N2, N6; plus survivors S1-S3), and the batch's own commit message concedes "35B HELD." Batch 19's real score: 8 G-items → 6 fixed (G1 code, G2, G3, G4, G6, G8), G5 wrong-phase, G7 one-proof-vacuous-one-exemption-unsafe.

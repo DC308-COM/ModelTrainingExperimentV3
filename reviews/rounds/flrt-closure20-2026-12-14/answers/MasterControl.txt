@@ -1,0 +1,19 @@
+# MasterControl (hy4, cli) status=ok tool_calls=None finish=stop secs=335
+
+First: I read prior-round reviewer output (`reviews/rounds/flrt-closure19-2026-12-14/answers/MasterControl.txt:10-20`, `reviews/rounds/flrt-closure2-2026-12-14/answers/SELMA.txt:1103-1106`) before auditing; everything below is verified in the committed tree @ab9977c. Posting failed: `type buzz` → not found; `buzz messages send` requires approval. This is unposted turn text.
+
+**VERDICT: NOT CLEAN — 27B full smoke blocked; 35B path still broken.**
+
+**NEW defects (batch 23, most severe first)**
+1. **L1 crashes the 27B trainer on its first step.** `code/lora_train_27b_v100.py:181` calls `_shared.check_finite_loss`, but `_shared` is a local of `main()` (`:278`, main at `:203`), never a module global → `NameError` on every `training_step`, including `--time-step` (`scripts/pluto-pilot.sh:68`) and full smoke (`:94-96`), the picked compute (`eval/manifest.json:488`). This contradicts the commit's "FULL SMOKE GO" claim.
+2. **L7 converts the surviving K9 key bug into a rank-inconsistent hang.** `load_ple_from_disk` selects `k.endswith(".ngram_embedding.weight")` (`code/qlora_train_qwen4.py:577,588`); raw names are `ngram_embedding.shard_0..127.weight` (`reviews/brief-closure.md:414`; `:36-37`), and no concat exists. L7 now feeds rank0 from `ple_sd` (`:2560-2562`) and streams only ranks 1..N-1 (`:2564`): the `_matched==0` guard (`:2571-2573`) fires on non-rank0 ranks alone while rank0 reaches `broadcast_object_list` (`:2581-2582`) → deadlock. Key bug pre-existing (`.../MasterControl.txt:10`); the rank-split failure mode is new.
+3. **L4 content gate inert on the picked path.** Check is `if corpus_path and os.path.exists(corpus_path)` (`:638`), while 27B passes `args.corpus=None` (`code/lora_train_27b_v100.py:206,330`) → existence-only; `--time-step` also skips the selection hash (`:396-397`). Stale sentinel + changed audited texts passes. Sentinel does carry sha256 (`eval/MERGE_QWEN4_DONE:5`), so FIXED for the 35B raw-corpus path only.
+4. **L3 gate measurement ≠ production.** Gate adds `gsm8k_val` with no dedupe (`code/qlora_train_qwen4.py:2755-2760`; `code/lora_train_27b_v100.py:509-515`), whereas `on_save` dedupes by realpath (`code/qlora_train_qwen4.py:1861-1871`); `eval/manifest.json:919-927` still prices 6 evals × 1146.2s. Conservative over-price, not a stop.
+
+**Claimed fixes — FIXED:** fp32-trainable upcast `code/qlora_train_qwen4.py:344-355`; rank0-only load `:2221-2239`; uniform val carve `:2335-2341`, `code/lora_train_27b_v100.py:351-355`; 27B D10 gates `:274-279,330,346-349,396-418,460`; prune guard `code/qlora_train_qwen4.py:1220-1224`; dead flags/--resume `code/sagemaker_entry_qwen4.py:163-209`; pre-cutoff abort `code/qlora_train_qwen4.py:2311-2316`, `scripts/v3_subset.py:30`; router single-attach `:1423-1432`; decontaminated scoring `:1759-1830,1845`; manifest regen `:3093-3105` + null handling `eval/eval_runtime.py:47,101,214`, `eval/manifest.json:486`; cooldown `:2847-2912`, `code/lora_train_27b_v100.py:548-610`; DeltaW soups `:421-510,2931`, `code/lora_train_27b_v100.py:615`. **STILL-CORRECT:** L4 on 27B (#3), L7 streaming (#2).
+
+**Blockers ranked:** (1) #1; (2) surviving `on_train_end` 3-rank judge fan-out, 3-writer `novel_judged.json`, swallowed errors, fires twice via cooldown (`code/qlora_train_qwen4.py:1931-1949`, `code/qlora_train_27b_v100.py:576`; suite wired `scripts/pluto-pilot.sh:55-59`); (3) #2 (35B).
+
+**CLEAN categories:** ZeRO-3 purge (no DS/ZeRO config; `:2194-2200`); L5/L6/L8 and forwarding; K1/K5/K6/K10 wiring.
+
+**Gate-time live-verify, NOT code defects:** FSDP2 signatures/gloo `:2544-2545,2553`; fla backend `:1162`; ExportableState resume `:1496-1510`, `:2512`; cooldown endpoint `:2853`; NF4 sm70/fp16 overflow `scripts/v3-prep.sh:32-49,51-77`, `eval/manifest.json:513,518`; Heretic re-baseline `eval/manifest.json:711,806`.

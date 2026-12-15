@@ -1,0 +1,5 @@
+# GLaDOS (grok-4.6, cli) status=ok tool_calls=None finish=stop secs=116
+
+This is a launch-blocking closure audit. I’ll read OMI and the rest of the brief, then inspect the committed tree against each claimed fix.
+
+OMI requires the operational-rules note first. Reading that, then continuing the closure audit.

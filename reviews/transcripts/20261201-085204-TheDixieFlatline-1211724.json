@@ -1,0 +1,25 @@
+{
+  "run_id": "booklist1",
+  "brief": "You are generating a real book-acquisition list for a personal ebook library. Produce ONLY books that actually exist. Do not invent titles, authors, years, or publishers. If you are not confident a book is real, omit it. No intro, no commentary, no code fences, no apologies.\n\nOutput exactly 15 sections in this order, using these exact headings. Under each heading output exactly 20 lines, no numbering, in this exact format:\n\n- [ ] **Title** \u2014 Author (Year, Publisher)\n\nOmit the trailing parenthetical entirely if you are not confident about year/publisher.\n\nSections:\n## Roundtable \u2014 Fiction /\nClassic and modern literary fiction (no SF, romance, children's, mystery).\n## Roundtable \u2014 Fiction / Romance & Contemporary Fiction\n## Roundtable \u2014 Fiction / Children's & Young Adult\n## Roundtable \u2014 Science Fiction /\n## Roundtable \u2014 Science & Engineering /\n## Roundtable \u2014 Science & Engineering / Psychology\n## Roundtable \u2014 Humanities / History\n## Roundtable \u2014 Humanities / Biography\n## Roundtable \u2014 Humanities / Politics\n## Roundtable \u2014 Humanities / Philosophy & Society\n## Roundtable \u2014 Mathematics /\n## Roundtable \u2014 Computer Science / Algorithms & Theory\n## Roundtable \u2014 Artificial Intelligence / Textbooks & Theory\n## Roundtable \u2014 Practical & General / Business, Economics & Self-Help\n## Roundtable \u2014 Practical & General / Cooking, Food & Wine\n\nAvoid these already-queued titles: The Great Gatsby; The Catcher in the Rye; To Kill a Mockingbird; 1984; Animal Farm; Brave New World; Fahrenheit 451; The Lord of the Rings; Pride and Prejudice; Sense and Sensibility; Emma; Mansfield Park; Persuasion. Do not repeat a title within your answer.\n",
+  "results": [
+    {
+      "lane": "TheDixieFlatline",
+      "model": "gemini-3.1-pro-high",
+      "vendor": "google",
+      "harness": "cli",
+      "answer": null,
+      "error": "agy exit 1: error: invalid model selection (--model \"gemini-3.8-flash-high\" --effort \"\"): model gemini-3.8-flash-high is not recognized as a known model or custom model in settings\nAvailable models:\n  Gemini 4 Hy",
+      "finish_reason": null,
+      "seconds": 2.3,
+      "cost": 0.0
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.0,
+    "estimated_worst_case": 0.0,
+    "budget": null,
+    "unpriced": []
+  }
+}

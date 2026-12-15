@@ -1,0 +1,41 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=855
+
+**Verdict: NOT CLEAN.** Two code defects block the pending 27B full smoke; the held 35B path has three hard blockers of its own.
+
+**Claimed Fixes**
+- `fp32-trainable-only upcast` — FIXED mechanically at `code/qlora_train_qwen4.py:343-355`, but precision actually comes from `Fp32MasterOptimizer`; mixed fp32/bf16 params inside one FSDP2 layer remain unverified.
+- `rank0-only load` — FIXED: non-rank0 `from_config` under meta init at `code/qlora_train_qwen4.py:2224-2239`.
+- `uniform val carve` — FIXED: shuffle-then-head at `code/qlora_train_qwen4.py:2337-2340`; 27B at `code/lora_train_27b_v100.py:351-355`.
+- `D10 gates in 27B` — FIXED: merge gate `code/lora_train_27b_v100.py:330`, holdout/pre-cutoff `:343-349`, selection hash `:396`.
+- `prune non-empty guard` — FIXED: `code/qlora_train_qwen4.py:1220-1224`.
+- `dead flags wired` — FIXED: `code/sagemaker_entry_qwen4.py:164-171` and `:206-209` forward eval/val/sampler/resume/time flags.
+- `pre-cutoff hard abort` — FIXED: `code/qlora_train_qwen4.py:2311-2316`; 27B `:346-349`; `scripts/v3_subset.py:28-31`.
+- `ZeRO-3 purge` — FIXED as code-state: no DeepSpeed/ZeRO configuration exists in `code/`; only comments.
+- `router single-attach` — FIXED: Experts only at `code/qlora_train_qwen4.py:1427-1430`.
+- `decontaminated frozen-suite scoring` — PARTIAL: sha/decontam mechanics at `code/qlora_train_qwen4.py:1759-1830`, invoked at `:1882-1884`; final judged path remains broken below.
+- `entry forwarding incl --resume` — FIXED: `code/sagemaker_entry_qwen4.py:164-171`.
+- `manifest regen + null handling` — FIXED for K6 at `code/qlora_train_qwen4.py:3096-3102`; null-skip at `eval/eval_runtime.py:101-110`. Manifest text still stale (`eval/manifest.json:465-472`, `:881`).
+- `cooldown continuation` — PRESENT at `code/qlora_train_qwen4.py:2836-2912`, `code/lora_train_27b_v100.py:548-609`; 27B crash and phase-tagging defects below.
+- `DeltaW soups` — PRESENT at `code/qlora_train_qwen4.py:421-509`, `:2930-2945`, `code/lora_train_27b_v100.py:613-620`; phase contamination below.
+
+**Surviving / New Code Defects**
+- **27B cooldown resume crashes before anneal.** `_load_best_model` deletes the optimizer (`code/lora_train_27b_v100.py:166-168`); cooldown then sets `_cooldown_mode=True` and calls `trainer.train(resume_from_checkpoint=best)` (`:571-576`). For DDP, Transformers calls `_load_from_checkpoint` before optimizer creation; the override calls `create_scheduler(..., optimizer=self.optimizer)` with `self.optimizer is None` (`:194-200`). Failure: full smoke early-stops, then dies immediately in the mandatory cooldown phase.
+- **`on_train_end` judged novel-reasoning runs on every rank, races, and fails open.** `code/qlora_train_qwen4.py:1928-1949` has no `RANK==0` guard: every rank runs 500 generations, calls `pass show tencent/api-key`, calls the hy4 judge, and writes `novel_judged.json` concurrently. On pluto the key is not present, the exception is caught as “non-fatal” (`:1948-1949`), and the manifest’s PRIMARY novel-reasoning claim silently disappears. Cooldown invokes `train()` twice, doubling the fan-out.
+- **35B PLE disk streaming still cannot match the raw safetensors keys.** The code states raw keys are `ngram_embedding.shard_0..127.weight` (`code/qlora_train_qwen4.py:36-37`), but `load_ple_from_disk` filters `k.endswith(".ngram_embedding.weight")` (`:577`, `:588`). Ranks 1..N-1 call that loader (`:2564`) and then abort on `_matched == 0` (`:2571-2573`). Rank 0 works only because L7 assigns from `ple_sd`; the multi-rank 35B launch hard-aborts.
+- **35B `--time-step` still deadlocks FSDP2.** The gate measures the suite only on rank 0: `if _fcb is not None and RANK == 0` at `code/qlora_train_qwen4.py:2754`. `score_exact_components` calls `model.generate`, which is collective on FSDP2; other ranks skip and return. The gate hangs before any paid step.
+- **35B full_ft best-checkpoint reload is incompatible with the pruned checkpoint.** `TrainableOnlySave` deletes the full FSDP artifacts and leaves a trainable-only `pytorch_model_fsdp.bin`/`model.safetensors` (`code/qlora_train_qwen4.py:1220-1253`). Transformers’ FSDP `_load_best_model` uses `load_fsdp_model`, not this file’s custom `strict=False` loader (`:1682-1706`); the partial checkpoint either fails or leaves frozen weights unreconstructed at finalize.
+- **Cooldown soup still admits stable-phase checkpoints.** Both trainers tag “cooldown” by step range only: `cooldown_start < step <= cooldown_start + num_decay` (`code/qlora_train_qwen4.py:2902`; `code/lora_train_27b_v100.py:601`). A checkpoint saved at peak LR after `best` but inside the range is averaged into `soup_delta_w`. For the 35B default (`save=100`, `num_decay=120`) this is readily reachable.
+- **Frozen-suite guard fails open on missing input files.** `FrozenSuiteEvalCallback` silently leaves `gsm8k_val=[]` when the path is missing (`code/qlora_train_qwen4.py:1727-1733`) and silently skips the suite when `frozen_suite_dir` is not a directory (`:1734-1748`). `K10` checks only that the flags were supplied, not that the files exist (`:2093-2097`). A typo disables both the GSM8K guard and the suite while training proceeds.
+- **New L4 content gate blocks the documented T1 prefiltered path.** `assert_merge_complete` hashes `args.corpus` against the sentinel whenever the path exists (`code/qlora_train_qwen4.py:638-654`), even when `--corpus-prefiltered` is set (`:2304-2307`). The shipped sentinel hashes the full 30.5 GB merged corpus; running with `--corpus v3_train.jsonl --corpus-prefiltered` always aborts.
+- **Latent L3 KeyError:** `_src_map` assumes every manifest component has `"file"` (`:1859-1860`); `enrich_cwe --update-manifest` can add a component with `"path"` instead, which makes `_src_map` raise at save time.
+- **`--fsdp-layer-cls` is validated after AC wrapping.** `apply_ac_wrappers` replaces each layer with a checkpoint wrapper (`:693-710`), then `fsdp2_wrap` compares `type(m).__name__` to `Qwen4MoeTextDecoderLayer` (`:733-739`). Supplying the documented flag aborts with “discovered wrap classes=CheckpointWrapper”.
+
+**Launch Blockers, Ranked**
+- **27B (imminent):** cooldown-resume optimizer crash; `on_train_end` judge fan-out/race/fail-open.
+- **35B (held):** PLE rank-1..N-1 key mismatch; `--time-step` rank-0 FSDP deadlock; full_ft pruned best-reload.
+- **Both:** cooldown soup includes stable checkpoints; frozen-suite constructor fail-open; L4 breaks T1 prefiltered runs.
+- **Gate items still outstanding:** N10 Heretic re-baseline is still a literal TODO at `scripts/pluto-pilot.sh:63-64`.
+
+**Code Defects vs. Declared Gate-Time Live-Verify**
+- Code defects: 27B cooldown crash, `on_train_end` rank/race/fail-open, PLE shard-key mismatch, 35B time-step deadlock, full_ft best reload, cooldown phase tagging, frozen-suite fail-open, L4/T1 conflict.
+- Live-verify, correctly deferred: `fsdp2_load_full_state_dict` signature/gloo group, fla backend attribute, ExportableState two-step resume, `StopStringCriteria` availability in 5.27.1, mixed fp32/bf16 FSDP2 sharding. NF4 sm70 and fp16 overflow are recorded CLOSED/PASS; Heretic re-baseline remains an unmet gate, not a code fix.

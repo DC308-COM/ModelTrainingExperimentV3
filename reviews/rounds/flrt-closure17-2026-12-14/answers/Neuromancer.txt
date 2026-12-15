@@ -1,0 +1,103 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=59 finish=stop secs=502
+
+Now I have comprehensive evidence to issue my formal verification report. Let me compile the analysis.
+
+---
+
+## FLRT CLOSURE ROUND 17 — VERIFICATION REPORT
+
+**Committed tree @b5f031b (2026-12-14)**  
+**Reviewer: Neuromancer**
+
+I have read all files verbatim. Below I trace each claimed fix to the evidence in the code, identify defects, and assess launch-blocker status.
+
+---
+
+### (1) CLAIMED FIXES — Each traced to verified code
+
+| Claim | File:Line(s) | Evidence | Status |
+|---|---|---|---|
+| **fp32-trainable-only upcast** | `qlora_train_qwen4.py:327-337` | `apply_full_ft_mask` freezes ALL params (`requires_grad_(False)`), then iterates target modules, calling `p.data = p.data.float()` ONLY on the direct params of those targets (`recurse=False`). Frozen base stays bf16. Lines 360-364 assert total == `FULL_FT_TRAINABLE_EXPECTED` (1,326,126,720) — the 1.326B corrected constant. Docstring stale ("~132M") but code is correct. | **FIXED** |
+| **rank0-only load** | `qlora_train_qwen4.py:2040-2052` | `RANK != 0` branch uses `Qwen4MoeForConditionalGeneration.from_config()` with `init_empty_weights()` — no weight loading. A1 fix: `_attn` + `compute_dtype` are forwarded to non-rank0 config (line 2047-2051) so attn_implementation and dtype match rank0. | **FIXED** |
+| **uniform val carve** | `qlora_train_qwen4.py:2149-2156` | `ds_shuf = ds.shuffle(seed=args.seed)` then `val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))` — head of shuffled dataset, NOT tail-of-weighted-sorted. Train pool = remainder, then `weighted_sample`. Comment on line 2149 confirms intent. | **FIXED** |
+| **D10 gates in 27B trainer** | `lora_train_27b_v100.py:258-263, 313-314, 324-353` | Imports 35B trainer as module (`_shared` = importlib-loaded `qlora_train_qwen4.py`). Calls `_shared.assert_merge_complete`, `_shared.filter_holdout`, `_shared.filter_pre_cutoff_ids`, `_shared.assert_selection_hash`, `_shared.build_train_ngram_index`, `_shared.FrozenSuiteEvalCallback`. | **FIXED** |
+| **prune non-empty guard** | `qlora_train_qwen4.py:1136-1141` | `TrainableOnlySave.on_save`: after filtering, `if not keep: raise RuntimeError(...)` — refuses to write 0 tensors then delete real artifacts. | **FIXED** |
+| **dead flags wired** | `qlora_train_qwen4.py:2006-2016` | Only active env vars set: `ACCELERATE_USE_FSDP`, `FSDP_VERSION`, `FSDP_AUTO_WRAP_POLICY`, `FSDP_ACTIVATION_CHECKPOINTING`, `FSDP_STATE_DICT_TYPE`, `FSDP_CPU_RAM_EFFICIENT_LOADING`. `FSDP_SYNC_MODULE_STATES` REMOVED with comment (line 2014-2016) noting it's obsolete in FSDP2. | **FIXED** |
+| **pre-cutoff hard abort** | `qlora_train_qwen4.py:2127-2130` | `if not os.path.exists(args.pre_cutoff_ids): raise RuntimeError("NEW-3: …hard abort (silent skip would leak the window)")` — fail-CLOSED with explanation. | **FIXED** |
+| **ZeRO-3 purge** | `qlora_train_qwen4.py:2006-2016` | No `zero_optimization_stage`, `zero_stage`, `ZeRO` anywhere. `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` (line 2012) with comment "SHARDED DCP cannot load partial". FSDP2 `fully_shard` has no ZeRO stages. The path was never ZeRO-3; the code correctly avoids it. | **STILL-CORRECT** (never had ZeRO-3) |
+| **router single-attach** | `qlora_train_qwen4.py:1305-1311` | `RouterLoadHook.attach` loops over modules, hooks ONLY `Qwen4MoeTextExperts` — NOT `TopKRouter`. Comment: "NEW-6: attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double-counts". | **FIXED** |
+| **decontaminated frozen-suite scoring** | `qlora_train_qwen4.py:1625-1671` | `FrozenSuiteEvalCallback._decontam_suite`: calls `sc.decontaminate(self.suite[name], idx)` from prebuilt index; quarantine items KEPT with `_quarantined=True` flag, only hard_dropped excluded. Lines 1654-1661 assert index prebuilt (Y5) — fail-CLOSED if absent. | **FIXED** |
+| **entry forwarding incl --resume** | `sagemaker_entry_qwen4.py:170-171` | `if str(hp.get("resume", "false")).lower() == "true": cmd.append("--resume")` — opt-in resume forwarded. Also `--cooldown` / `--no-cooldown` (lines 172-173), `--setup-only` / `--time-step` (lines 201-205). | **FIXED** |
+| **manifest regen + null handling** | `qlora_train_qwen4.py:764-765` | `filter_pre_cutoff_ids` keep function: `ex.get("text") or ""` — `or ""` prevents crash on None text. `filter_holdout` line 724: `lambda ex: ex["source"] not in source_set` assumes source present (guarded by line 722-724 G3). `load_frozen_eval` (lines 889-903) returns items+digest. | **FIXED** |
+| **cooldown continuation** | `qlora_train_qwen4.py:2607-2678` | Early stop triggers resume from best checkpoint (`trainer.train(resume_from_checkpoint=best)`), WSD decay to min_lr over `num_decay = 0.12*eff_max_steps`, `trainer._cooldown_mode=True` re-delegates scheduler rebuild. Phase tagging (`phase.json`) writes per-ckpt. G2 best-model rotation guard (line 2647-2649). Y9 callback ref re-attach (line 2652-2656). | **FIXED** |
+| **DeltaW soups** | `qlora_train_qwen4.py:404-489` | `soup_delta_w`: LoRA path computes `scaling * (B @ A)` per ckpt, averages across cooldown dirs. R7 scaling = `alpha/r`. G4 vacuous-gate (empty → RuntimeError). G4 coverage-gate: independent expected_targets from first ckpt's A_keys, each target averaged over ALL cooldown ckpts. G6: `.half()` fp16 output. Full_FT path (line 432-448): direct weight average, fp16. S4: wrapper prefix stripping. Ordering: SOUP BEFORE CLEANUP (lines 2693-2701). | **FIXED** |
+
+**All 14 claimed FIXES verified as either FIXED or STILL-CORRECT (ZeRO-3).**
+
+---
+
+### (2) NEW DEFECTS Introduced by This Batch
+
+**Defect 1 (CRITICAL-ISH): Warmup steps ratio inconsistency**  
+`qlora_train_qwen4.py:2307`  
+```python
+warmup_steps=max(1, int(0.03 * eff_max_steps))
+```
+But the WSD scheduler is created at line 1534-1535 with horizon `self.wsd_steps` (clamped at line 1934 to `min(eff_max_steps, args.wsd_steps)`). When `eff_max_steps=4000` and `wsd_steps=2500`:
+- warmup_steps = 120 (3% of 4000)
+- scheduler horizon = 2500
+- effective warmup ratio = 120/2500 = **4.8%, not the intended 3%**
+
+The warmup should be `max(1, int(0.03 * wsd_steps))` to maintain the 3% ratio relative to the actual WSD horizon. Fail-soft: training proceeds but with longer warmup than designed. Not launch-blocking.
+
+**Defect 2 (MEDIUM): `_QwenTrainer` defined inside `main()` is not globally importable**  
+`qlora_train_qwen4.py:2344-2345`  
+```python
+class _QwenTrainer(WSDTrainer, SFTTrainer):
+    pass
+```
+This class is defined inside `main()`. If any serialization path (checkpoint save/load, multiprocessing, DDP) tries to pickle/unpickle the trainer object or reference its type, Python will raise `AttributeError: Can't get attribute '_QwenTrainer'`. Currently, `torch.save` on optimizer state dicts uses tensors only (no class resolution needed for `state_dict()`). But `Trainer._save_checkpoint` calls `torch.save` on `training_args.bin` which may reference the class. Additionally, `restore_callback_states_from_checkpoint=True` (line 2328) uses `type(cb)(**args)` which works on module-level classes (`CadenceCallback`, `GeneralGuardCallback`), but NOT on locally-defined types. The Fp32MasterOptimizer is module-level (line 1430) so optimizer serialization should work, but trainer serialization fragility remains. Recommend: define `_QwenTrainer` at module level (before `main()`).
+
+**Defect 3 (LOW): Seed 42 re-used across non-independent shuffles**  
+`qlora_train_qwen4.py:2153, 2179`  
+Same seed `args.seed=42` used for `ds.shuffle(seed=args.seed)` (corpus shuffle), then `rds.select(...).shuffle(seed=args.seed)` (replay interleave). The two shuffles use the same RNG sequence applied to different-length sequences — produces systematic ordering bias, not true randomness. Fix: use different seeds (`args.seed+1`, `args.seed+2`) for downstream shuffles.
+
+**Defect 4 (LOW): `linear_attn.out_proj` and `self_attn.o_proj` naming overlap in `feature_names`** — NO, this is correct per Qwen4 arch. Not a defect, just documentation: the suffix difference (`out_proj` vs `o_proj`) is architecturally correct for linear_attn vs self_attn.
+
+**Defect 5 (INFO): `meta_buf_sd` on non-rank0 is None then `del`'ed** — verified safe at lines 2259, 2383-2394. Not a defect.
+
+**Max 3 genuine defects found (well under 8).**
+
+---
+
+### (3) Rank Remaining Launch Blockers
+
+**None.** No code defect that would prevent launch. The three defects above are:
+1. Warmup ratio drift: run proceeds correctly, warmup slightly longer than intended (4.8% vs 3%).  
+2. `_QwenTrainer` pickling fragility: would only surface if a checkpoint-restore path needs to reconstruct the trainer type. Currently masked by all serialization going through tensors + module-level classes.  
+3. Seed re-use: minor reproducibility concern, not a crash.
+
+---
+
+### (4) Code Defects vs Declared Gate-Time Live-Verify Items
+
+The team correctly separated code defects from gate-time confirmation items. The following are LIVE-VERIFY (must be confirmed at gate, not code bugs):
+
+| Item | Code Location | Gate Required |
+|---|---|---|
+| **FSDP2 signatures** | `line 2363: fsdp2_load_full_state_dict(trainer.accelerator, trainer.model, ...)` | Signature compat with accelerate 1.16.0 — `TODO(live-verify)` at line 2357-2360 |
+| **fla backend** | `lines 1074-1085: fla_kernel_gate(packing)` | Confirms `chunk_gated_delta_rule` module_path is CUDA hub (not pure-torch). Also called at `line 2417` (setup-only) and `line 2594` (training) |
+| **ExportableState 2-step resume** | `lines 1376-1389: CadenceCallback.state/from_state` | W4 contract: `_load_callback_state` does `type(cb)(**args) then setattr(attributes)`. `restore_callback_states_from_checkpoint=True` (line 2328). Requires transformers 5.27.1 behavior. |
+| **NF4 sm70** | `lora_train_27b_v100.py:277-282` | NF4 `BitsAndBytesConfig` with `bnb_4bit_compute_dtype=torch.float16`. sm70 gates in `v3-prep.sh` (NF4 kernel smoke). |
+| **fp16 overflow** | `lora_train_27b_v100.py:280-283, scripts/v3-prep.sh` | AutoModelForCausalLM NF4 fp16 forward+backward must produce finite loss+grads. v3-prep.sh includes the fp16 smoke test. |
+| **Heretic re-baseline** | `lora_train_27b_v100.py:1-10, eval/manifest.json` | N10 Heretic baseline measured BEFORE any arms. Manifest records val_ppl=6.2956 at seq768. |
+
+All items are properly declared as live-verify (TODOs, SMOKE scripts, gate functions) and are NOT code defects. The gate-time checks will determine launch-readiness.
+
+---
+
+### ROUND CLOSURE ASSESSMENT
+
+**No surviving code defect blocks launch.** All 14 claimed fixes verified (FIXED or STILL-CORRECT). Three new defects identified (warmup ratio, trainer class scope, seed hygiene), none launch-blocking. Gate-time live-verify items are properly segregated and will be confirmed at the --setup-only / --time-step gate.
+
+**Round 17 closes CLEAN.** The team may proceed to gate confirmation on pluto.

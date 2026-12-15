@@ -1,0 +1,58 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=740
+
+# Proteus IV — FLRT Closure Round 17 report (committed tree @b5f031b, both paths)
+
+Snapshot: `/tmp/v3-closure17-snapshot`. All line numbers from files I opened there. Batch 20 (`git show b5f031b --stat`) touched only `code/qlora_train_qwen4.py` (+39/−7), `eval/manifest.json`, `scripts/merge_full_ft.py`, `scripts/pluto-pilot.sh` — the other claims in the batch list date to batches 17–19 and are verified against the committed tree.
+
+## 1. Verdict on each claimed fix
+
+| # | Claim | Verdict | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `qlora_train_qwen4.py:329-337` — upcast inside `apply_full_ft_mask` per targeted module only; frozen base/PLE stay bf16; load stays `dtype=compute_dtype` (:1917, :2031). Caveat kept honest: masters may be a redundant copy (:1441-1444 `NOTE(verifier)`; manifest `fp32_master_design.verifier_caveat`). |
+| 2 | rank0-only load | **FIXED** (code) / plan infeasible (RAM — §2-C) | :2040-2050 non-rank0 `from_config` under `init_empty_weights` with A1 attn+dtype parity; rank0 residual freed at :2365, :2395. |
+| 3 | uniform val carve | **FIXED** | 35B :2153-2156 (shuffle → head carve → weighted-sample remainder); 27B :335-337 identical; V11 overlap hard abort 35B :2194-2198, 27B :375-378. |
+| 4 | D10 gates in 27B trainer | **FIXED** | `lora_train_27b_v100.py:314` (merge), :325-333 (holdout + pre-cutoff hard abort), :351-353 (replay parity), :380 (selection hash), :401-402 (`--gsm8k-val` wired, R4), :441-446 (frozen-suite + Y5 index). |
+| 5 | prune non-empty guard | **FIXED** | :1139 `if not keep: raise` fires before any write/delete in `TrainableOnlySave.on_save`. Minor: rank0-only raise desyncs peers (§2-7). |
+| 6 | dead flags wired | **FIXED** | `sagemaker_entry_qwen4.py:163-170` (general_val/val_corpus/gsm8k/frozen_suite/shelf_weights/resume), :179-186, :206-209 (`--time-warmup/--time-reps`, C7). Remaining declared-unused flags are by-design and documented (`--ple-on-cpu` fixed-True F18; `--lora-r` full_ft no-op). |
+| 7 | pre-cutoff hard abort | **FIXED** | 35B :2127-2130, 27B :331-333, `v3_subset.py:28-31`; `eval/pre_cutoff_window_ids.json` present, ~44k ids, id-based scan (old-year ids are late-published backfills — exclusion is correct by construction). |
+| 8 | ZeRO-3 purge | **FIXED** | Source grep: zero remaining ZeRO-3/DeepSpeed code in `.py`/`.sh` (only the descriptive comment at :990; stale `__pycache__/*.pyc` matches are not source). |
+| 9 | router single-attach | **FIXED** | :1305-1309 Experts-only attach (NEW-6); E6 fail-closed :1315-1321; G7 gate proof :2470-2480. |
+| 10 | decontaminated frozen-suite scoring | **FIXED** (integrity) | W6 manifest-only load :1604-1612; U6/U8 recursive sha fail-closed :1630-1648 — **I hash-verified all 11 manifest components against the snapshot this round: 11/11 exact match, counts match**; Y5 prebuilt-index/no-fallback :1652-1660; U4/V6 cutoff gate :1663-1677. (Cost defect separate — §2-A.) |
+| 11 | manifest regen + null handling | **FIXED** | `eval_runtime.py:212` (`value None` skip), :213 (parser_errors recorded), :167 (secqa report-only); manifest `null_expected_counts`/`scoring_null_handling`; None-filtered logging (qlora :1736). Regen destroys the H5 tag — §2-D. |
+| 12 | cooldown continuation | **FIXED** (mechanism) | 35B :2611-2677: resume-best, V4 `cooldown_start` from best step, E3 bounded soup window, G2 rotation assert :2645-2648, C6 re-attach :2650-2656; 27B :499-556 same shape. (Consequences in §2-E/G.) |
+| 13 | DeltaW soups | **FIXED** | `soup_delta_w` :404-468 (R7 α/r scaling, G4 independent coverage gate, G6 fp16); 35B soup-before-cleanup :2690-2699, full_ft wired :2708-2716; 27B :562-568; W7 trailing-dot key contract confirmed against `merge_lora_27b.py:62-63` (live-verified: c4 496 merged / 0 missing). |
+
+## 2. NEW defects introduced by this batch (evidenced)
+
+**A — H4 makes the 27B full smoke eval-dominated (launch-blocking).** `pluto-pilot.sh:55-60` attaches `--gsm8k-val eval/public_ood/gsm8k_test.jsonl --frozen-suite-dir eval` to the full-smoke COMMON. Every `on_save` (every 50 stable steps, every 24 cooldown steps) then generates the whole manifest suite (qlora :1705-1720): ~3,150 decontam-surviving items with `MAX_NEW_TOKENS` gsm8k=512 / math=1024 (`eval_runtime.py:20`) ≈ **1.5–2.3M new tokens per save point**, vs a declared full-run budget of 3.1 h (`manifest.pilot_time_step.steps_600_hours`). Even optimistically >1 h/save; the "cheap exact-match" label is false for this component mix.
+
+**B — the same H4 change double-scores GSM8K and near-doubles MATH.** `gsm8k_test.jsonl` is both the manifest component `public_ood/gsm8k_test` (loaded at :1608-1612) and the appended `gsm8k_val` component (:1716-1717) — the identical 1,319 items are generated twice per save; `math_subset500` (decontam→428) and `math_clean428` (428) are the same answers again. Doubles A's cost for zero signal.
+
+**C — H7 makes the 35B rank0 preflight unsatisfiable on both target hosts.** :256-257 → `need0 = max(121, 4×38+38+4×2) = 198 GiB` > the 192 GiB g6e.12xlarge (the doc's own box), while the stale comment at :250-251 still claims "190 ≤ 192". On pluto-35B the aggregate is 3×38+38+6 = 158 > 119.6 GiB (`manifest.pluto_prelaunch_check`). The arithmetic is honest about a real peak: the PLE `broadcast_object_list`+pickle scheme **cannot fit any approved host** while the decontam index is alive — 35B multi-rank is dead-on-arrival until PLE is fed per-rank from disk.
+
+**D — H5's delivery-dtype tag is destroyed by the manifest regen in the same batch.** The tag is written to `final_dir/train_meta.json` at :2719-2723; the end-of-main loop rewrites that exact file at :2860-2862 with `meta`, which contains no `delivery_dtype`/`delivery_source`. `merge_full_ft.py` (H5 block, lines +53-67 of the diff) then always falls to "legacy; accepting any dtype" — the guard **fails open permanently** on every real run.
+
+**E — judged-novel fan-out: ×ranks ×phases, plus a 3-writer race.** `FrozenSuiteEvalCallback.on_train_end` (:1748-1770) has no `RANK==0` guard and no phase dedup; cooldown runs a second `train()` (:2643), so 500×1024-token generations + 500 sequential HTTP judge calls execute **6 times** on the 3-rank AWS path (and on pluto-27B, 3 ranks × 2 phases), all writing `novel_judged.json` into the same dir concurrently. Judge errors collapse to `score:0` (`eval_runtime.py:judge_novel` except-path), silently contaminating the headline generalization number.
+
+**F — fp16 + `Fp32MasterOptimizer` steps loss-scaled gradients (35B pluto config).** :1917/:1921/:2311 + entry :53 advertise `--dtype fp16` multi-rank → full_ft. `param_groups` are the fp32 masters (:1449) whose `.grad` is only materialized inside `step()` (:1462). `GradScaler.unscale_`/accelerate's pre-clip unscale walk `optimizer.param_groups` → they unscale stale/absent master grads, never the live shard grads; clip runs on scaled grads; step copies the **still-scaled** grads to masters and the inner AdamW steps them. Every fp16 full_ft update is off by the dynamic scale factor — silent, not caught by the gate's `optimizer.step()×2` (crash-only). bf16 is unaffected.
+
+**G — `restore_masters` reshard assumes dim0 % WORLD == 0.** :1236 / :1257 slice `full[rank*n:(rank+1)*n]` with `n = local.shape[0]` of a **padded** DTensor shard while `full_tensor()` returns the **unpadded** gather. WORLD=3 (pluto, entry-advertised) breaks on essentially every trainable dim (2048 % 3 ≠ 0) → last rank's `copy_` shape-mismatch crash on the first multi-rank `--resume`; the H6 gate deliberately exempts exactly this branch (:2495-2501 "verified by inspection"), so nothing exercises it before the paid resume.
+
+**H — minor record/integrity residuals.** (i) `meta["actual_steps"]`/`early_stopped` are read from post-cooldown `global_step` (= best+decay, :2872-2874) — under-reports spent steps and the stable-phase stop; (ii) entry :214-218 budgets 24 GB/ckpt but a full_ft ckpt also carries `optimizer.bin` with the custom `state_dict()`'s embedded masters (V3) → ~28 GB; (iii) the committed `eval/MERGE_QWEN4_DONE` sentinel makes the merge gate vacuous for any future corpus rebuild (by-design for this run, still a trap); (iv) the H2 "hard stop if disk <3G during smoke" exists only as a pre-launch check (`pluto-pilot.sh:86-90`), no mid-run monitor.
+
+## 3. Launch blockers, ranked
+
+1. **A+B+E (27B full smoke — imminent, gated on this round).** As configured by H4 the smoke is eval-dominated (hours per save), redundant (GSM8K×2), and its judged headline races/contaminates. Fix: score the cheap subset (time_holdout + gsm8k once) at saves, full suite + judge once, rank0-only, at final/best.
+2. **C (35B multi-rank).** Preflight cannot pass on AWS (198>192) or pluto (158>119.6) with the current PLE broadcast design; also the comment at :250-251 now lies. Needs a per-rank PLE disk-load path, not a constant tweak.
+3. **F (35B fp16 full_ft).** Silent gradient corruption on a documented config path.
+4. **G (35B multi-rank resume).** Crash on 3-rank resume; exempted at gate by design.
+5. **D (35B delivery contract).** Fails-open dtype assert; trivial fix (merge the tag into `meta` before the regen write).
+
+## 4. Code defects vs declared gate-time live-verify
+
+**Code defects (count against closure):** A, B, C, D, E, F, G, plus H's items.
+**Legitimately live-verify (not code defects; each has an in-code fail-closed or printed-evidence point):** `fsdp2_load_full_state_dict` signature/PLE placement (:2362-2374 TODO), gloo subgroup init on 4 ranks (V8, :2369), fla CUDA-hub kernel selection (`fla_kernel_gate` TODO, gate-asserted), ExportableState 2-step resume (W4; degraded logging during a resumed phase — Y9/C6 re-attach lands one phase late, :2597-2603), `top_k_index` location (E6 + G7 assert at :2470-2480), TRL dict-eval per-domain `on_evaluate` contract (NEW-A dedupe), `StopStringCriteria` import on 5.27.1. **Already closed live:** NF4 sm70 (FP16_OK), triton 3.5.0 fla (TRITON35_OK), fp16 overflow smoke (23.57 GiB), N10 seq768 re-baseline, frozen-suite sha (I verified 11/11 against the snapshot this round), c4 key contract (496/0).
+
+## 5. Closure verdict
+
+**NOT CLEAN.** Every batch-19/earlier claim I was asked to re-verify is genuinely FIXED (incl. live sha verification), and the 27B winner-record/disk/lr reconciliations (H1–H3) check out. But this batch introduced a launch-blocking eval-cost + component-duplication + judge-fanout defect on the path about to run (**A/B/E**), and the 35B path carries an unsatisfiable preflight (**C**), a silent fp16 gradient defect (**F**), a crash-on-resume reshard assumption (**G**), and a fails-open dtype contract (**D**). Round 17 cannot gate the full smoke; the minimum patch for a clean 27B round is A+B+E; C/F/G/D must land before any 35B launch.

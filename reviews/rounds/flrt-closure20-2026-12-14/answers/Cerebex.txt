@@ -1,0 +1,71 @@
+# Cerebex (glm-5.3-flash, cli) status=ok tool_calls=None finish=stop secs=1417
+
+**FLRT CLOSURE ROUND 20 — BATCH 23 AUDIT** (tree @ab9977c; all cites from files opened in `/tmp/v3-closure20-snapshot`)
+
+**Overall Grade: C- — The L-list is largely real code this time, which is almost novel, but the batch ships a launch-blocking NameError in the *authorized* compute path, one unevidenced fix claim, and two contradictions between this batch's own fixes.**
+
+---
+
+## §1 — Claimed-fix verdicts
+
+**Batch-23 L-list:**
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| L1 NaN/Inf hard stop | **FIXED (35B) / BROKEN WIRING (27B)** — see ND-1 | 35B: `NanInfGuardCallback` qlora_train_qwen4.py:1366, `check_finite_loss` :1382, per-step override :1664, wired :2790; 27B wired :452 — but the 27B call target is unresolvable (ND-1) |
+| L2 all-rank suite scoring | **FIXED** | qlora:1882 (`score_exact_components` unguarded, rank0-only branch deleted per :1874); log via `trainer.log` is world-zero-gated by `args.should_log` internally |
+| L3 dedupe by source path | **FIXED** | qlora:1723 stores `gsm8k_val_path`; :1867 realpath dedupe |
+| L4 merge-gate content sha | **FIXED** | qlora:651 fail-closed sha256(corpus)==sentinel; JSON-parse failure degrades to existence-only (declared) |
+| L5 27B `--resume` | **FIXED** | 27B:255 flag, :531-537 opt-in latest-checkpoint, threaded to `train()` |
+| L6 ddp_timeout=7200 | **FIXED** | qlora:2524, 27B:444 |
+| L7 rank0 PLE from ple_sd | **FIXED** | qlora:2561-2574: rank0 `_ple_src` from captured `ple_sd`, ranks 1..N-1 disk-stream, `_matched==0` abort, `del ple_sd` |
+| L8 rank-consistent systemic error | **FIXED** (partial coverage — see nit) | qlora:1887-1891 `all_gather_object` on the default group |
+
+**Carried fixes spot-verified:** fp32-trainable-only upcast :354 (frozen base stays bf16); rank0-only load :2224 with A1 attn/dtype parity; uniform val carve :2337 + 27B:351 + v3_subset shuffle-then-carve; D10 gates in 27B :330-396/:452-463; prune non-empty guard :1222; dead flags wired (entry :138-186 incl. `--resume` :171); pre-cutoff hard abort qlora:2313 + 27B:349 + v3_subset R8; router single-attach :1424 + E6 fail-closed :1438 + F14 reset :1449; decontaminated suite scoring :1802/:1816-1824 (+U6/U8 fail-closed); manifest regen :3096 + delivery-tag carry :2955; cooldown continuation :2845/:2905 both trainers; DeltaW soup :421 with R7 scaling :473 and G4 coverage gates :500-506 (full_ft gates :455-462). Selection hash is consistent across trainer :669, scoring.py:306, v3_subset — same sorted-text/`\n` scheme; decontam constants and blake2b 8-byte hashing identical in both modules, so the shared index is sound.
+
+**Claim with NO evidence in the tree: "ZeRO-3 purge."** Repo-wide grep for ZeRO/DeepSpeed returns hits only in `NEON-UPDATED-FILES/` reference prose (e.g. NEON-UPDATED-FILES/code/lora_train_27b_v100.py:12) — zero ZeRO-handling code in `code/` or the entry script. Either the fix lives in a file you did not declare, or the claim is fabricated. This is the same disease as prior batches: announcing a fix that exists only in prose.
+
+---
+
+## §2 — New defects introduced by this batch
+
+**ND-1 (CONFIRMED, LAUNCH BLOCKER): `lora_train_27b_v100.py:181` — `_shared` is a `main()`-local, referenced from a module-level class.** `LoRAPlusWSDTrainer` (line 135) sits at module scope; `_shared` is bound at line 278 *inside* `def main()` (line 203) with no `global`. Python resolves `training_step`'s `_shared` via module globals → **NameError on the first `training_step` call**. Failure scenario: the *mandatory* 27B `--time-step` gate calls `trainer.training_step(...)` in its warmup loop → instant NameError; any real 27B run dies at step 1. The authorized compute pick is pluto running *this file*. L1's "unit-tested injected NaN/Inf" claim is therefore untested as wired — a unit test on `check_finite_loss` does not exercise this call site. Introduced by this batch's L1 wiring.
+
+**ND-2 (evidenced, gate-path): L2's all-rank doctrine contradicts the gate's rank0-only I4 measurement — `qlora:2754` (`if _fcb is not None and RANK == 0 and _fcb.suite`).** On the 35B FSDP2 multi-rank `--time-step` gate with `--frozen-suite-dir`, rank0 runs `score_exact_components` → `model.generate` → FSDP2 forward all-gathers, while ranks 1..3 skip the block entirely → collective mismatch/hang (NCCL timeout ~30 min, then crash). The rank0-only guard predates batch 22 (K3), but L2/L3 *touched this exact block* ("gate measurement includes gsm8k_val+suite") and left it inconsistent with the all-rank design this batch canonized. The 27B DDP variant is empirically fine (pilot measured 1146.2 s rank0-only).
+
+**ND-3 (claim integrity): "ZeRO-3 purge" unevidenced** — see §1. No code, no cite, no fix.
+
+**PLAUSIBLE (must verify, not asserted): EarlyStopping construction signature.** `EarlyStopOnceCallback(early_stopping_patience=..., early_stopping_threshold=...)` (qlora:2792) and `EarlyStopOnGeneral(...)` (27B:454) pass **no `args` positional**. On every transformers version I can name, `EarlyStoppingCallback.__init__(self, args, ...)` requires it → TypeError/AttributeError at `add_callback`, killing both trainers before step 0. The pilots passing is the only counter-evidence — pilots ran pre-batch-23 code. Produce the pinned 5.27.1 `trainer_callback.py` signature or fix the construction.
+
+**PLAUSIBLE (multi-rank only): `Fp32MasterOptimizer.state_dict`** saves `[m.detach().cpu().clone() for m in self.masters]` where post-shard masters are DTensors; `.cpu()` on a Shard(0) DTensor is not a defined-safe op on torch 2.8. Single-card gate (G7 roundtrip) exercises plain tensors only; the multi-rank roundtrip is declared exempt (k8_H6_exemption). If `.cpu()` raises, the multi-rank 35B gate dies — loudly. Verify or route through `full_tensor()`.
+
+---
+
+## §3 — Remaining launch blockers, ranked
+
+1. **ND-1** — blocks the *currently authorized* pluto 27B gate/run; loud, unambiguous, one-line fix (`global _shared` or module-level import).
+2. **ND-2** — blocks the mandatory 35B multi-rank `--time-step` gate whenever the frozen suite is wired (which the entry script forwards by design).
+3. **EarlyStop `args` signature (PLAUSIBLE)** — if real, both trainers die at callback registration; trivially caught, but must be resolved before "clean."
+4. **ND-3** — not a code blocker; a credibility blocker. A round that claims unevidenced fixes does not close clean on principle.
+
+**Non-blocking defects of record:** 27B defaults encode the *falsified* arm — `--nora` default True, `--loraplus-ratio` default 4.0, `--lora-r` default 64 (27B:420-421 takes them verbatim), while G1/rank_deviation/lr_decision mandate vanilla, ratio 1, r=32, lr 2e-4. Launching on defaults silently re-runs the falsified NoRA arm. The pluto-pilot script may pin these; it was not provided, so the claim is unverifiable — supply it. Minor: `on_save`/gate inconsistency of cutoff date comparison (`date[:10]` at :1053 vs full-string `pub > cutoff` at :1820 — a same-day-timestamped item leaks into "post"); `on_train_end` posts suite responses to the Tencent endpoint from the training host where `pass` may not exist (caught, non-fatal, declared).
+
+---
+
+## §4 — Code defects vs declared gate-time live-verify
+
+**Code defects (this audit):** ND-1, ND-2, ZeRO-3 unevidenced, 27B defaults-vs-winner, cutoff-string nit.
+
+**Correctly declared gate-time live-verify (not defects):** FSDP2 `fsdp2_load_full_state_dict` signature; fla backend-kernel attribute; ExportableState 2-step resume; NF4 sm70 (prep smoke exists and exits non-zero — v3-prep.sh, both smokes wired); fp16 overflow (smoke passed, 23.57 GiB); Heretic re-baseline (N10 recorded, seq-matched 768 baseline present); TRL dict-eval mechanics; EarlyStop `args` signature (pending, see §2); DTensor `.cpu()` state_dict; `restore_callback_states_from_checkpoint`/callback state contract; `transformers#51981` PLE-concat arithmetic (preflight :224 satisfiability math is internally consistent: 4×38+4×2=160 ≤ 192).
+
+---
+
+## Citation audit & mandatory revisions
+
+1. **Produce the transformers 5.27.1 `EarlyStoppingCallback.__init__` source line** — the entire early-stop machinery hangs on a signature I cannot verify from the tree.
+2. **Evidence the ZeRO-3 purge or retract it from the fix list.**
+3. **Fix ND-1 and ND-2 and re-commit**; a round cannot close CLEAN with a NameError in the authorized path and a rank0-only collective at the mandatory gate.
+4. **Provide `scripts/pluto-pilot.sh`** — the winner-verbatim config (vanilla/ratio1/r32/lr2e-4) is currently asserted only in prose.
+5. State the suite item schema for MCQ/`answer` fields; `score_exact_components` (eval_runtime.py:154) silently scores 0 against a wrong gold key — record a schema check or a sample-item assertion in the gate.
+
+**Closure verdict: NOT CLEAN.** One confirmed code defect in the mandated 27B path (ND-1), one gate-path defect (ND-2), one unevidenced claim (ND-3). Fix the two, verify the signature, retract or evidence the purge — then re-submit. Until then, the "all code-fixable items fixed" assertion is, charitably, premature; uncharitably, it is exactly the optimism I am paid to disinfect.

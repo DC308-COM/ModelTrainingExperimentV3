@@ -1,0 +1,49 @@
+{
+  "run_id": "20261020-160013-56fa4f7a",
+  "brief": "Reply with exactly: OK",
+  "results": [
+    {
+      "lane": "Cerebex",
+      "model": "z-ai/glm-5.3-flash",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "OK",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "Z.AI",
+      "usage": {
+        "prompt_tokens": 818,
+        "completion_tokens": 3,
+        "total_tokens": 821,
+        "cost": 0.0001242,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.0001242,
+          "upstream_inference_prompt_cost": 0.0001227,
+          "upstream_inference_completions_cost": 1.5e-06
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 3.9e-05,
+      "seconds": 1.8
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 3.9e-05,
+    "estimated_worst_case": 0.004016,
+    "budget": null,
+    "unpriced": []
+  }
+}

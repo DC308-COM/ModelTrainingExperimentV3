@@ -1,0 +1,44 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=191
+
+Runtime: `deepseek-v4.1-flash` via Alibaba Model Studio Token Plan through Codex CLI (per HARD RULE 2).
+
+## Verdict: NOT CLEAN (35B-path blockers survive), pluto-27B GO-conditional
+
+I re-read both trainers, the entry, the pilot script, the eval runtime, and checked the frozen-suite files against `eval/manifest.json`. The "all code-fixable items fixed" claim is mostly true, but two real code defects survive on the 35B path and one footgun sits on the 27B path. Details below.
+
+## 1. Claimed-fix verification
+- FIXED — fp32-trainable-only upcast: `code/qlora_train_qwen4.py:307` `apply_full_ft_mask` upcasts only trainable modules (`p.data.float()` per target, frozen base stays bf16). Caveat: under FSDP2 `MixedPrecisionPolicy(param_dtype=bf16)` the stored shard is recast to bf16, so the *real* fp32 master is `Fp32MasterOptimizer` (`:1427`), not this upcast — as the manifest `verifier_caveat` already admits. Functionally OK.
+- FIXED — rank0-only load: `code/qlora_train_qwen4.py:2037-2052` (non-rank0 `from_config` meta-init; rank0 `from_pretrained`).
+- FIXED — uniform val carve: `code/qlora_train_qwen4.py:2150-2153` and `code/lora_train_27b_v100.py:335-339` (shuffle → contiguous val, then weighted-sample from remainder; V11 overlap abort follows).
+- FIXED — D10 gates in 27B trainer: `code/lora_train_27b_v100.py:331` (NEW-3 pre-cutoff abort), `~329` merge gate via `_shared.assert_merge_complete`, `~360` `assert_selection_hash`, plus holdout/pre-cutoff replay filters.
+- FIXED — prune non-empty guard: `code/qlora_train_qwen4.py:1134-1137` (F5 raises before deleting on a 0-tensor match).
+- FIXED — dead flags wired: `code/sagemaker_entry_qwen4.py` forwards `general_val_corpus,val_corpus,gsm8k_val,frozen_suite_dir,shelf_weights,resume,time_warmup,time_reps`.
+- FIXED — pre-cutoff hard abort: `code/qlora_train_qwen4.py:2124-2126`, `code/lora_train_27b_v100.py:331`, `scripts/v3_subset.py` R8.
+- FIXED — ZeRO-3 purge: `code/qlora_train_qwen4.py:1156-1166` (deletes `*.safetensors/.distcp/.bin`/`model*`, keeps optimizer/scheduler/rng/state + pruned artifacts).
+- FIXED — router single-attach: `code/qlora_train_qwen4.py:1302-1308` (Experts only, not TopKRouter).
+- FIXED — decontaminated frozen-suite scoring: `FrozenSuiteEvalCallback._decontam_suite` (`~1640`) sha-verifies then re-decontaminates; scores via `eval_runtime.score_exact_components` keyed by manifest kinds.
+- FIXED — entry forwarding incl `--resume`: present.
+- FIXED — manifest regen + null handling: `eval/manifest.json` `null_expected_counts` + `eval_runtime.field_recall` returns None and `score_exact_components` skips None. I verified the manifest sha256s match the on-disk suite (secqa/gsm8k/math_clean428/general_val/time_holdout_post/novel all byte-identical).
+- FIXED — cooldown continuation: `code/qlora_train_qwen4.py:2611-2626`, `code/lora_train_27b_v100.py:508-523` (resume best + WSD decay; G2 best-survives-rotation assert).
+- FIXED — DeltaW soups: `soup_delta_w` (`:401`) averages `(alpha/r)*B@A`, full_ft path averages trainable weights with G4 coverage gates.
+
+## 2. New defects introduced by this batch (evidenced)
+1. Checkpointing-kwarg drift — likely a hard 35B crash. `code/qlora_train_qwen4.py:2317-2318` now passes `activation_checkpointing` / `activation_checkpointing_kwargs` to `SFTConfig` (comment says the old names were "removed v6"), but `code/lora_train_27b_v100.py:417` still passes `gradient_checkpointing` / `gradient_checkpointing_kwargs` — and the recorded pilot completed with that form on the same pinned `transformers==5.27.1`. At least one of the two must be a `TypeError` at `SFTConfig(...)`; the empirical pilot evidence points at the 35B `activation_checkpointing` form. Failure: 35B trainer dies before model load. One-line unit test (construct SFTConfig with each name on the pin) settles it.
+2. Host-RAM preflight under-budgets the decontam index during the PLE/broadcast phase. `code/qlora_train_qwen4.py:227-232` sets non-rank0 `need = 38*WORLD` and rank0 `_phase2 = WORLD*38 + 38`, but the 13-gram index is built on *every* rank in `main()` (`~2218`) before the wrap and is held through the `broadcast_object_list` at `:2370`. On the 4-rank/192 GiB box that is ~198 GiB real vs `need0=190` — preflight goes green, then the broadcast OOMs. The non-rank0 branch omits the index entirely.
+3. Winner-config footgun in the 27B trainer defaults. `code/lora_train_27b_v100.py:212` (`--loraplus-ratio default=4.0`) and `:219-221` (`--nora default=True`) encode the *falsified* NoRA+LoRA+ arm; the manifest's winner is vanilla ratio 1.0. Only `scripts/pluto-pilot.sh` (`WINNER_FLAGS=--no-nora --loraplus-ratio 1.0`) overrides it. Any direct/hp launch trains the 30%-forgetting config and ships the wrong artifact.
+4. Best-model reload against a pruned checkpoint. `TrainableOnlySave` writes `model.safetensors` = trainable-only plus a matching index (`code/qlora_train_qwen4.py:1142-1149`), but `WSDTrainer._load_best_model` (`:1518`) only frees the optimizer then calls `super()`. For FSDP full_ft a strict reload of a partial index can raise missing-key errors (frozen base isn't in that file). Gate-time for the 35B path.
+5. 27B now hard-imports the 35B module at startup (`code/lora_train_27b_v100.py` `exec_module` of `qlora_train_qwen4.py` for `_shared`). Any 35B top-level import/env failure (e.g. `Qwen4MoeForConditionalGeneration`) kills the 27B smoke before load. Coupling introduced by ND-6.
+6. `soup_delta_w` silently defaults LoRA scaling to `2.0` when `adapter_config.json` is absent (`code/qlora_train_qwen4.py:455`), mis-scaling a soup if config is dropped from a checkpoint.
+
+## 3. Remaining launch blockers (ranked)
+- P0 (35B): activation_checkpointing kwarg (#1) and RAM-preflight under-budget (#2) — both block a clean 35B multi-rank launch.
+- P0 (27B, scripted): none certain — the scripted `scripts/pluto-pilot.sh` path overrides the loser defaults (#3) and doesn't wire frozen-suite eval, so the smoke can launch. But #3 is a standing trap for any non-script launch.
+- P1 (both): cooldown horizon vs restored `state.max_steps` — setting `trainer.args.max_steps = cooldown_start + num_decay` then `train(resume_from_checkpoint=best)` (qwen4 `:2613/2626`, 27B `:510/523`); if the checkpoint's `trainer_state.json` `max_steps` wins, cooldown runs the full remaining horizon instead of `num_decay`. Verify at gate.
+- P2: best-model reload vs pruned checkpoint (#4) on full_ft.
+
+## 4. Code defects vs declared gate-time live-verify
+- Code defects (fix before launch): #1 checkpointing kwarg, #2 preflight budget, #3 winner defaults, #6 soup scaling.
+- Gate-time live-verify (as declared): FSDP2 `fsdp2_load_full_state_dict` signature + PLE device after broadcast, gloo subgroup init, fla hub-kernel backend attribute, ExportableState 2-step resume (state/from_state vs state_dict/load_state_dict contract), cooldown `max_steps` restore (#5/#3-P1).
+- Already CLOSED by manifest evidence (not blockers): NF4 sm70 (`NF4_SM70 FP16_OK`), fla sm70 (`TRITON35_OK`), fp16 overflow (`FP16_27B_SMOKE_OK loss=2.6929`), Heretic re-baseline (`n10_seq768_rebaseline`, general_val PPL 6.176).
+
+Bottom line: pluto 27B is closeable if you (a) confirm the cooldown `max_steps` behavior at the gate and (b) always launch with explicit `--no-nora --loraplus-ratio 1.0`; the frozen-suite digests are intact. The 35B path is not clean until the `activation_checkpointing` vs `gradient_checkpointing` contradiction and the preflight arithmetic are fixed.

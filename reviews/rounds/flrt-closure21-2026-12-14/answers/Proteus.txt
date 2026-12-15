@@ -1,0 +1,68 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=914
+
+# Proteus IV — FLRT closure round 21 (batch 24 @12d011b)
+
+## Verdict — **DIRTY** (2 surviving code defects: one touches the authorized pluto 27B smoke's primary deliverable, one keeps the 35B resume-fidelity machinery dead + its manifest evidence false-passed)
+
+The disk tree matches the brief verbatim (I diffed `main()` line-for-line against the paste; `code/qlora_train_qwen4.py` = 3122 lines, all cited below are opened disk lines). Batch 24 fixed the one fatal round-20 item (N1 `_shared` NameError) and its M2/M5 claims are genuine. But the batch's own thesis — "EXECUTED evidence" — repeats the exact failure species that produced N1 and N2: **the executed gate exercises a private, pre-`prepare()` view of the world, and the manifest records that as production verification.**
+
+---
+
+## 1. Claim-by-claim verification
+
+| Claim | Verdict | Evidence (disk lines) |
+|---|---|---|
+| fp32-trainable-only upcast | **FIXED** | `apply_full_ft_mask` upcasts only `requires_grad` params (`qlora_train_qwen4.py:344-354`), frozen base bf16; dim + `FULL_FT_TRAINABLE_EXPECTED` asserts `:376-381,1187`; mask runs before SD capture `:2259 → :2462` so rank0 broadcast carries fp32 trainables to all shards. |
+| rank0-only load | **FIXED** | non-rank0 meta-init `from_config` with A1 attn/dtype parity (`:2230-2243`); `from_pretrained` only rank0/single (`:2245`). |
+| uniform val carve | **FIXED** | shuffle-then-head before weighted sampling (`:2342-2346`; 27B `lora_train_27b_v100.py:359-364`); V11 overlap hard abort after (`:2384-2388`; 27B `:400-404`). |
+| D10 gates in 27B | **FIXED (N1 genuinely closed)** | module-scope `_shared` import (`lora_train_27b_v100.py:49-53`) — `training_step:190` now resolves; merge gate `:339`, holdout/pre-cutoff `:347-378`, selection hash `:405`, V1 guard `:410-423`, I3 eval dict `:427`, NaN guard `:461`, suite wiring `:468-474`. |
+| prune non-empty guard | **FIXED** | `if not keep: raise` before any write/delete (`qlora:1219-1224`); deletion block after (`:1237-1251`); rank0-only after collective gather (`:1213-1218`). |
+| dead flags wired | **FIXED** | entry forwards eval/save, general/val/gsm8k/suite/shelf-weights, resume, cooldown, marker, pre-cutoff, no-pre-cutoff, train-guard, hash, tokens/step, packing, time-warmup/reps (`sagemaker_entry_qwen4.py:146-209`); consumed in trainer (`qlora:2423,2482-2497,2724-2727`). |
+| pre-cutoff hard abort | **FIXED** | `qlora:2316-2322`, 27B `:355-358`, `scripts/v3_subset.py:27-32` (R8), sentinel committed (`eval/MERGE_QWEN4_DONE` = JSON w/ sha256, read); S2 source-guardless text scan + F4 null tolerance `qlora:839-848`. |
+| ZeRO-3 purge | **FIXED** | independent grep over `code/` + `scripts/`: zero hits for deepspeed/zero_optimization/stage3. Sharding is FSDP2 `torch fully_shard` (`qlora:720,744-748`). |
+| router single-attach | **FIXED** | Experts-only hook (`qlora:1424-1428`), E6 fail-closed `:1434-1441`, F14 per-eval reset `:1449`, G7 gate proof `:2676-2689`. |
+| decontaminated frozen-suite scoring | **FIXED, with one leak** | `_decontam_suite` (U8 recursive sha + U6 fail-closed `:1781-1786`, ALL-KEEP quarantine+flag `:1804-1809`, V6 per-item suite tag `:1819-1827`) runs before scoring (`:1851`); trainer/`scoring.py` normalizers are byte-identical (`qlora:888-916` vs `eval/scoring.py` `_dc_normalize/_hash_gram/_grams`); realpath dedupe L3 `:1861-1878`. Leak: `on_train_end` below. |
+| entry forwarding incl `--resume` | **FIXED** | `entry:170-171` (+`172-173`, `181-182`); 27B `--resume` parity `:264-265,542-548`. |
+| manifest regen + null handling | **FIXED** | K6 carries delivery tags before final regen (`qlora:3102-3114`); consumer contract fail-closed both ways (`scripts/merge_full_ft.py:53-77`, J4 rejects untagged, K6 rejects untagged-meta); `field_recall` None skip + log filter (`qlora:1909-1910`; `eval/eval_runtime.py:194-200`). |
+| cooldown continuation | **CODE PRESENT — production fidelity dead (see D2)** | horizon/warmup0/`last_epoch=0`/F2 eval=save/G2 best-assert/E3 bounded window/phase.json+barrier all wired (`qlora:2849-2921`; 27B `:559-620`), but the masters restore inside it never runs on FSDP2 (`:1694,1700,1708` receive the `AcceleratedOptimizer`). |
+| DeltaW soups | **FIXED** | R7 `(alpha/r)*B@A` (`:475-493`), G4 independent coverage (`:496-507`), G6 fp16 (`:509`), full_ft branch gated (`:449-465`), soup-before-cleanup (`:2936-2948` vs `:2974-2978`; 27B `:622-633` + W7 prefix strip). |
+
+---
+
+## 2. New / surviving defects (ranked, evidenced)
+
+**D1 — Important, hits the AUTHORIZED pluto path: `FrozenSuiteEvalCallback.on_train_end` has no rank guard and fires per `train()` call.** `qlora:1934-1955`: every rank runs the full 500-problem `batch_generate` (max_new_tokens=1024), every rank shells `pass show tencent/api-key` (`:1946`) and fires 500 hy4 judge HTTP calls (`:1947`), and every rank concurrently truncates-and-writes the **same** `novel_judged.json` (`:1952-1953`) — last-writer/interleave race on the manifest's *primary* generalization artifact (`claim_hierarchy.PRIMARY_generalization[0]`). Worse, in both trainers the cooldown is a second `trainer.train()` (27B `:587`; 35B `:2886`), so on early stop the entire judged sweep runs **again** — 2×W sweeps (6× on pluto, 8× on the 4-rank AWS box). Failure scenario: pluto full smoke ends at step ~300 → 3 ranks × 2 finals = 3000 judge API calls (~$45-60 unplanned external spend, money-adjacent on a "no money spend" boundary) and a possibly-corrupt `novel_judged.json` that the manifest will then cite. The L2 refactor correctly all-ranked the *on_save* path and even left the vestigial `_is_main` at `:1884` — but the train-end path was never given the same discipline. One-line fix + barrier; must land before the authorized run.
+
+**D2 — Important, 35B (HELD path): round-20 N2 is UNFIXED — batch 24 fixed the wrong instance of it.** "DTensor-safe masters" (M4) hardened `state_dict` (`:1596-1605`), but the reachability bug survives: `MastersSaveCallback.on_save` bails unless `isinstance(self.trainer.optimizer, Fp32MasterOptimizer)` (`:1269-1271`) and `restore_masters` bails identically (`:1305`), both fed `self.optimizer` (`:1700,1708`) — which after `accelerator.prepare()` is `AcceleratedOptimizer(Fp32MasterOptimizer)`. Consequence: `masters.pt`/`inner_state.pt` are never written on the FSDP2 full_ft path, the gather at `:1273-1289` never executes, and every cooldown-from-best resume takes the silent "rebuilt masters from restored shards" fallback (`:1357-1363`) — **AdamW momentum is lost on the exact path Y4/Z1/Z3/J3 were built for**. The G7 roundtrip (`:2692-2712`) still passes only because the gate instantiates the raw optimizer before train (`:2635`), so `process_change_executed_evidence.b`-era claims and `manifest.k8_H6_exemption` remain **false-passes dressed as exemptions** — and M3 ("signature verified by EXECUTING") extended the same pre-prepare-only verification habit. Fix: `opt = getattr(self.trainer.optimizer, "optimizer", self.trainer.optimizer)` in both checks.
+
+**D3 — Important, 35B: checkpoint arithmetic vs. the volume the entry tells you to buy.** A4 added a *third* copy of the same `keep` dict (`:1225` trainable_only + `:1226` fsdp.bin + `:1230` model.safetensors ≈ 3×5.3 GB) plus `masters.pt` + `inner_state.pt` (`:1294-1295`, ≈5.3+10.6 GB) ⇒ ~30 GB+ per full_ft checkpoint, not the 24 GB the entry still prints (`entry:211-218`; 6 ckpts ⇒ ~206 GB vs recommended 164 GB). And by the callback's own docstring, the Trainer first writes the **full** FSDP model artifact that `on_save` then deletes (`:1197-1199`, delete loop `:1243-1251`) — a ~113 GB disk and rank0 host-RAM transient *per save* that `ram_preflight`'s phase model never budgets (`:249-285` accounts load + PLE-stream only). Failure: on g6e.12xlarge at step 100 — ENOSPC on the checkpoint volume or OOM-kill during the full gather, mid-paid-run. Either prune upstream (accelerate-level ignore_frozen) or price the transient + true steady size; A4's `model.safetensors` copy is redundant against `:1693-1697` which already reads `pytorch_model_fsdp.bin` first.
+
+**D4 — Medium (surviving N3): the NaN guard's eval key is still dead.** `NanInfGuardCallback` checks `"loss","grad_norm","eval_loss"` (`:1375`) but dict-eval emits `eval_val_*_loss` only; a NaN eval loss → `math.exp(nan)=nan` → `ppl < best_general` False, `regress > 0.02` False (`:1534-1552`) → the >2% guard silently abstains; only patience's comparison-False path eventually stops the run. `grad_norm` lags up to 10 steps. 27B inherits the identical hole (`lora:461`, `:116-130`).
+
+**D5 — Medium (surviving N4): L4 binds the file the run may never read.** `assert_merge_complete(args.corpus, …)` (`qlora:2173`) content-verifies `--corpus` (`:638-655`), but on the audited path the training consumes `--train-texts/--val-texts`, whose sha256 is *printed* only (`:2293-2297`); 27B same (`lora:339,341-346`). A stale/partial `train_texts.jsonl` passes L4; only `selection_hash` (`:2390`) can catch it — a single hash gate between stale-artifact and trained-on-unaudited-data.
+
+**D6 — Low: the re-price omits the cooldown's suite sweeps.** F2 sets cooldown `save_steps=eval_steps=max(1,num_decay//3)` (`qlora:2871-2872`; 27B `:575-576`) and `FrozenSuiteEvalCallback.on_save` runs at every save (`:1845`) — 3 extra ~1160 s generation sweeps in cooldown that `manifest.full_smoke_reprice_cadence100` (6 evals) does not count (~+1 h pluto, +$12-45 AWS). D1's double fire compounds this.
+
+**D7 — Low (hygiene, N1's species): qlora module is `exec_module`'d twice in 27B** — `lora:49-53` (module scope, M1) and `lora:284-288` (re-add in `main()`, pre-M1 vestige). Two distinct class-identity sets (`_shared.FrozenSuiteEvalCallback` from instance ≠ another instance) currently cross only stateless functions, so it works — this exact "two copies, one isinstance away from a silent miss" shape is what killed L1 last round. Delete `:283-288`.
+
+**D8 — Low (record integrity):** `manifest.selection_gate.gate_list` still says "host-RAM>=76.3GiB" while the code aborts at need0=160 (`qlora:257-285`); `meta["soup_method"]` says "top cooldown ckpts" while E3/V4 soups ALL in-window ckpts (`:2900-2917`). Stale claims in the frozen record next to live gates will be cited as evidence by a future round.
+
+---
+
+## 3. Launch blockers, ranked
+
+1. **D1** — fix before the authorized pluto full smoke: it will corrupt/overspend the primary generalization artifact every run it executes. Trivial guard + barrier; re-run is otherwise clean.
+2. **D2** — 35B (currently HELD): do not launch full_ft on AWS with masters-persistence dead *and* its exemption claim misfiled as verified. One-line unwrap in two checks; then the gate must construct a post-prepare-like path or the manifest record must be downgraded to "unexercised".
+3. **D3** — 35B: re-price `VolumeSizeInGB` (~32 GB/ckpt + pre-prune full-write transient) or the step-100 save dies on the 164 GB recommendation; corrects C5/A4 record while at it.
+4. **D4/D5** — batch 25 hygiene; fail-open-by-omission, both cheap.
+5. External, non-code: g6e quotas still PENDING (plan doc §Stage-0.1); AWS account is free-tier $197.60 with denied precedent — do not plan the 35B spend around approval.
+
+The pluto run's own gate chain is otherwise satisfied by executed evidence (M1 fix; triton 3.5.0 + NF4 fp16 + fp16-overflow + N10 seq768 re-baseline + vanilla winner + cadence 100/100 + `save_total_limit=3` at the reconciled 2.5 GB LoRA sizes; `pluto-pilot.sh:24-47,85-90` enforces earlyoom/RAM/disk/Y1-disjoint before launch).
+
+## 4. Code defects vs. declared gate-time live-verify
+
+- **Code defects (must change):** D1-D5; D7/D8 hygiene.
+- **Legitimate gate-time items (correctly fail-closed if wrong):** `fsdp2_load_full_state_dict` signature/PLE-device (`qlora:2550-2555` TODO), gloo CPU subgroup on the 4-rank AWS path (`:2560`), `MixedPrecisionPolicy`/`fully_shard` accepted-kwarg signatures + accelerate-prepare non-re-wrap (`:721-748`, `:2441-2445` scaffold), `ExportableState` 2-step resume restore of `best_general`/patience (never exercised — the executed evidence stops at the pre-prepare gate; becomes *load-bearing* once D2 is fixed), fused-head `_fused_forward` co_name under FSDP2 root (with F10's abort-every-paths at `:1148-1153`, a false NO-GO now hard-blocks full_ft launch — safe direction, but must be proven at the paid setup-only gate), fla hub-kernel attribute (`:1157-1177`), L7 PLE FQN match (`:2571-2579` guarded), J3 uniform-shard (only meaningful post-D2), flash-attn source build on the SageMaker image (`entry` MAX_JOBS=4), L4's channel-copy-sha-equals-sentinel assumption, `Qwen4Moe*` class names on the AWS image (verified only in venv-v3).
+- **Closed empirically, not re-litigated:** NF4 sm70, fp16 overflow 23.57 GiB, triton/fla pairing, N10 re-baseline, NoRA-vs-vanilla winner, M5 ZeRO-3 purge (re-verified by my grep).
+
+**The pattern, unsentimentally:** round 20's lesson was "a check that passes against an idealized object governs nothing in production." Batch 24 answered it by *executing the gate* — and then certifying the same idealized object at the gate. The executed-evidence process change is real progress (M1's NameError would have survived any amount of reading), but an executed gate on a pre-`prepare()` proxy is still a gate on a proxy. Until at least one multi-rank FSDP2 run executes a real save→resume cycle with the prepared optimizer, treat `process_change_executed_evidence`, `k8_H6_exemption`, and M3-M5 as evidence about the *gate environment*, not the *production path* — D2 is exactly where that gap pays out.

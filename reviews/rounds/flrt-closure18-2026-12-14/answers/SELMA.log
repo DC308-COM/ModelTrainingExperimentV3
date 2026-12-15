@@ -1,0 +1,29 @@
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "fp32-trainable-only upcast"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "rank0-only load"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "uniform val carve"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "D10 gates in 27B trainer"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "prune non-empty guard"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "dead flags wired"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "pre-cutoff hard abort"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "ZeRO-3 purge"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "router single-attach"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "decontaminated frozen-suite scoring"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "entry forwarding incl --resume"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "manifest regen + null handling"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "cooldown continuation"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "DeltaW soups"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "apply_full_ft_mask"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 326, "end_line": 380}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "use_fsdp and multi and RANK != 0"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2090, "end_line": 2110}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "carve val UNIFORMLY first"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2195, "end_line": 2210}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py"}
+  [SELMA] tool grep {"path": "code/lora_train_27b_v100.py", "pattern": "ND-6"}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 260, "end_line": 280}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 315, "end_line": 335}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "F5: ASSERT non-empty"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1150, "end_line": 1170}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "ple-on-cpu"}
+  [SELMA] tool grep {"path": "code/qlora_train_qwen4.py", "pattern": "NEW-3: supplied-but-missing must HARD abort"}

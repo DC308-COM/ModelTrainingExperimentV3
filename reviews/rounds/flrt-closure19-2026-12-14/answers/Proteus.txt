@@ -1,0 +1,75 @@
+# Proteus (qwen3.8-flash, cli) status=ok tool_calls=None finish=stop secs=978
+
+# Proteus IV — FLRT Closure Round 19 (batch 22, @a4521c8)
+
+Verdict up front: **this round cannot close CLEAN for both paths.** The 27B/pluto path is launchable (defects below are cost/wall-time errors and first-save risks, not correctness stoppers on free compute). The 35B/AWS path carries **three surviving launch-blocking code defects, two of which were introduced by this batch itself** — including one that makes the headline claim "PLE streaming satisfiable (160 ≤ 192)" arithmetically false as committed.
+
+---
+
+## 1. Claimed fixes — verification
+
+All line cites are from the on-disk tree @a4521c8 (I verified the brief is genuinely verbatim against `code/qlora_train_qwen4.py` = 3050 lines, `code/lora_train_27b_v100.py` = 608, `code/sagemaker_entry_qwen4.py` = 222).
+
+| # | Claim | Status | Evidence |
+|---|---|---|---|
+| 1 | fp32-trainable-only upcast | **FIXED** | `qlora_train_qwen4.py:351-355` — `p.data = p.data.float()` only inside the target-module loop; frozen base stays bf16. |
+| 2 | rank0-only load | **FIXED** | `qlora:2168-2185` — non-rank0 `from_config` under `init_empty_weights()` with A1 attn/dtype parity (2174-2183); preflight split 229-247. |
+| 3 | uniform val carve | **FIXED** | `qlora:2283-2285` (shuffle → head carve → weighted sample from remainder); `lora_train_27b_v100.py:343-345` same. |
+| 4 | D10 gates in 27B trainer | **FIXED** (code) | `lora_train_27b_v100.py:268-270` shared-module import; merge gate 322; holdout 335/359; pre-cutoff hard-abort 339-342; E4 replay filters 355-361; V11 overlap 383-387; selection-hash 388-389. |
+| 5 | prune non-empty guard | **FIXED** | `qlora:1198-1203` — assert `keep` non-empty **before** any write/delete; deletes gated by `keep_names` 1216-1231. |
+| 6 | dead flags wired (incl. --resume) | **FIXED** | entry `sagemaker_entry_qwen4.py:163-209` (general_val/val/gsm8k/suite/shelf 164-169, resume 170-171, cooldown 172-173, marker/pre-cutoff/hash 174-186, tokens 187-188, time-warmup/reps 205-209); K10 both trainers `qlora:2039-2042`, `27B:261-264`. |
+| 7 | pre-cutoff hard abort | **FIXED** | `qlora:2256-2260`; `27B:339-342`; `scripts/v3_subset.py:28-31` (R8). |
+| 8 | ZeRO-3 purge | **VERIFIED** | repo-wide grep: no zero3/DeepSpeed config anywhere; only a prose mention in a docstring (`qlora:1052`). |
+| 9 | router single-attach | **FIXED** | `qlora:1377-1382` — Experts only, TopKRouter unhooked; E6 fail-closed 1394-1401; per-window reset 1393. |
+| 10 | decontaminated frozen-suite scoring | **STILL DEFECTIVE (cost, not correctness)** | Mechanism FIXED: `_decontam_suite` at `qlora:1705-1763` (U6/U8 sha fail-closed 1713-1726, quarantine-kept 1745-1750, U4/V6 cutoff gate 1749-1760), invoked at 1791. But K4 dedupe can never fire (finding C3) and the gate measurement omits a component production scores (C4). |
+| 11 | manifest regen + null handling | **FIXED** | K6 carry-in `qlora:3030-3041`; `value is not None` filter 1849-1850; `merge_full_ft.py:53-77` fail-closed dtype contract (K6 untagged-meta reject 58-63, J4 legacy reject 73-77). |
+| 12 | cooldown continuation | **FIXED (code) / live-verify (LR endpoint)** | 35B `qlora:2777-2859`; 27B `27B:530-589`; G2 best-rotation asserts `qlora:2817-2821`, `27B:561-563`; E3 bounded phase 2837-2838 / 579-581; I5 live refs 2811-2812 / 554. Cooldown endpoint == min_lr is self-declared TODO at `qlora:2799-2802`. |
+| 13 | DeltaW soup | **FIXED for the two shipping paths** | `qlora:421-511` — R7 `(alpha/r)*B@A` 472-479, K5 dual key format 481-487, independent G4 coverage gates 499-508, G6 fp16 511; wired lora `2867-2872`, full_ft `2880-2896`; 27B shared soup `594-602`. **Broken for the non-shipping multi-rank lora path** (finding C8). |
+
+---
+
+## 2. New defects (batch 22), ranked
+
+**C1 — K9 PLE streaming is NOT satisfiable on g6e.12xlarge as committed: true phase-2 peak is 198 GiB > 192.**
+`ple_sd` (rank0's loaded 38 GiB table, `qlora:2411-2412`) is kept alive *through* the disk stream — `del ple_sd` only runs at 2516-2517, *after* `load_ple_from_disk` materializes a second 38 GiB copy at 2505. Aggregate host at that moment: rank0 38(ple_sd)+38(ple_disk)+2 + 3×(38+2) = **198 GiB**, while the preflight budget (`258-263`) passes anything ≥160. Failure scenario: quota-approved 4×L40S launch loads fine, passes the (now under-counting) preflight, then the OOM killer takes a rank mid-PLE-phase — not a clean fail-closed abort. Aggravating absurdity: rank0 already *owns* the table in `ple_sd`; the disk reload on rank0 is a pure duplicate. One-line fix: `del ple_sd` immediately after the broadcast at 2495, or source rank0's assignment from `ple_sd` and disk-stream only ranks 1..N-1. The commit message's "160 ≤ 192 SATISFIABLE (J1 option b implemented)" is false against its own code.
+
+**C2 — K3/I4 gate measurement deadlocks the paid multi-rank gate; the batch's own K2 reasoning was applied everywhere except where it matters.**
+`qlora:2695-2701`: `if _fcb is not None and RANK == 0 and _fcb.suite: rt.score_exact_components(trainer.model, ...)` — rank0-only `model.generate`. Under `use_fsdp and multi` the model was wrapped **in place** by `fsdp2_wrap` at 2418 *before* the trainer exists, so `trainer.model` is an FSDP2 module; generate issues per-layer all-gather collectives. Ranks 1-3 skip the block and `return` at 2716. Result: first `--time-step --frozen-suite-dir …` on 4 ranks hangs rank0 until the NCCL watchdog kills the job ~30 min into paid time. This is *exactly* the bug the K2 comment at 1810-1812 says "rank0-only would DEADLOCK on collective mismatch" — fixed at production saves (1818-1826, all-rank FSDP branch) but reintroduced at the gate the AWS path must pass first. (The pluto gate ran clean because the 27B model is *unwrapped* pre-train and DDP forwards from `trainer.model` don't require peers.)
+
+**C3 — K4 dedupe cannot ever fire for its stated purpose, so GSM8K is still double-scored every save point.**
+The dedupe (`qlora:1798-1808`) runs **after** `_decontam_suite` (1791), which rewrites suite items as `dict(item, _overlap_rate=…, _max_run=…, _decontam=…)` (906-957). `suite["gsm8k_val"] = self.gsm8k_val` (1795-1796) holds the *raw* records of the same file. Different key sets → different `json.dumps` → different sha256 → the pair the commit message names as the motivating example is never deduped. Failure scenario: every save point scores gsm8k twice (two 100-item caps), and the K1 Wilson log reads the manifest-id component while the "one component, one cap" claim quietly doesn't hold. Dedupe must run on raw loaded content (in `__init__`/W6 load), not post-enrichment.
+
+**C4 — The recorded re-price (1146.2 s → 6.16 h) under-counts production eval: the I4 measurement suite is not the production suite.**
+Both I4 blocks (`qlora:2698`, `27B:498-503`) time `dict(_fcb.suite)` **without** the `gsm8k_val` injection production `on_save` adds at 1795-1797 — and with C3, production actually runs ~100 extra generations *plus* the missed dedupe. Recorded manifest number `gate_measured_eval.save_point_eval_s: 1146.2` is therefore biased low on both trainers. On pluto 27B this is only wall-time (~+2 h over 12 saves on free compute), but it also erodes the K1 noise rationale's cost framing and squeezes C6's timeout margin.
+
+**C5 — K7 "REAL fp32-gradient protection" is another tautology.**
+`qlora:700-706`: `mp = MixedPrecisionPolicy(param_dtype=…, reduce_dtype=torch.float32)` then `if mp.reduce_dtype != torch.float32: raise`. The assert reads back the constant constructed one line above; it is dead code and can never fire. The commit's claim that the tautological J2 assert was replaced with a "real" one is not true — the protection is the constructor argument itself; nothing verifies the *effective* per-module policy or the actual reduce dtype. (Not launch-blocking; integrity-of-claims defect.) Fix would be `layer._mp_policy.reduce_dtype` post-wrap, or a gate-time grad-dtype observation.
+
+**C6 — K2 DDP branch works but is one suite-growth away from a watchdog kill, and rests on an unverified `trainer.model` identity assumption.**
+At production saves on 27B: ranks 1-2 block in `broadcast_object_list` (`qlora:1837-1840`, NCCL, no group) for the full rank0 generation (~19 min measured at 1146 s, ~23+ min with C3/C4 overhead) against the trainer's default `ddp_timeout` 1800 s. Margin is <30%. Additionally, `self.trainer.model` at `on_save` is whatever accelerate's `prepare()` bound — if transformers 5.27.1 keeps the DDP wrapper there, a rank0-only forward does `_sync_buffers()`-style collectives and hangs (the *gate* escaped this only because the model is unwrapped pre-train). Not proven defect, but the backend test at 1816 uses `accelerator.state.fsdp_plugin` which is a proxy, not the truth, of how `prepare()` wrapped the model. First save (step 50) of the smoke is the arbiter — acceptable on free compute, must be watched.
+
+**C7 — The merge gate is now permanently open, and it is the gate that exists to stop training on a half-written corpus.**
+`assert_merge_complete` (619-636) checks only *existence*. The default marker is the repo path (1998-2001), and `eval/MERGE_QWEN4_DONE` is **committed** (2,374-byte JSON, `completed_utc 2026-12-14T15:06:32Z`, with a corpus sha256 field). The entry even advertises this ("repo eval/MERGE_QWEN4_DONE which SHIPS WITH CODE"). Failure scenario: the sentinel content — including `sha256` — is never compared against the actual `--corpus` file; any re-merge in progress, swapped path, or edited corpus passes the gate on every future run. The gate fails in the wrong direction by construction now. Minimum fix: verify `sha256(corpus) == sentinel["sha256"]` when the sentinel is JSON.
+
+**C8 — Multi-rank LoRA delivery soup reads artifacts that don't exist on that path.**
+`soup_delta_w._load` (441-450) accepts only `adapter_model.safetensors` or `trainable_only.safetensors`. `TrainableOnlySave` is added **only** for `param_path == "full_ft"` (2737-2745); on multi-rank lora the per-checkpoint files come from accelerate's FSDP save (`model.safetensors`, possibly sharded), and `adapter_model.safetensors` is written by `save_pretrained` only at final delivery. Failure scenario: 35B `--param-path lora --no-fsdp=false` + early stop → post-train soup raises `FileNotFoundError` at 2868 after a full paid run. Related survivor: single-card full_ft advertises `adamw_bnb_8bit` (2075-2078 → 2453) but `WSDTrainer.create_optimizer` (1584-1596) unconditionally builds `Fp32MasterOptimizer(..., torch.optim.AdamW, ...)`, ignoring `args.optim` — the "selectable only with 8-bit" claim is code-false (still fail-closed at the <75 gate, so harmless on the shipping path).
+
+Surviving (pre-batch-22, unlisted in the K-list, still fatal for 35B): **save-time host/disk arithmetic.** `MastersSaveCallback` materializes full masters **and** full inner momentum on **every rank's host** (1251-1268): 4×(5.3+10.6) ≈ 63.6 GiB on top of the steady PLE 4×38 + index ≈ 160 → **≈224 GiB > 192 at the first checkpoint save**. Disk: three pruned copies per ckpt (1204/1205/1209, ~15.9 GB) + masters+inner (~15.9) ≈ **32 GB/ckpt**, plus HF's full-state save transient (~113 GB) before the prune deletes it — vs the entry's volume formula `24×6+20 = 164 GB` (entry 210-217). The 35B run dies with ENOSPC around the third save. Neither was budgeted by the K9 preflight rebase.
+
+---
+
+## 3. Launch blockers, ranked
+
+1. **35B/AWS — C1 (PLE 198>192), C2 (gate deadlock), + masters/inner save-time gather & volume ENOSPC (survivor).** 35B must remain HELD; the batch's "K9 satisfiable, pending closure clean" precondition is not met.
+2. **27B/pluto — none hard.** C3/C4 misstate eval cost (~+15-25% on the eval line, free compute); C6 is the first-save-watch item; pluto smoke itself is the cheap verifier. The launch is scientifically sound: selection-hash gate, held-out general guard, report-only GSM8K, cooldown+soup all verifiably in code.
+3. **Evidence-integrity blockers for the record:** C5 and C7 are gates that assert nothing; C8's claims ("unit-tested K9 PASS", "160 ≤ 192") are contradicted by the code they tested.
+
+## 4. Code defects vs. declared live-verify
+
+- **Code (fix before respective launch):** C1, C2, C3, C4, C5, C7 (cheap fixes; C1/C3 are ≤5-line changes), C8, save-time gather/volume survivor.
+- **Legitimately live-verify (already declared, keep at gate):** `fsdp2_load_full_state_dict` signature + PLE device (`qlora:2490-2494`), gloo subgroup init (2496-2499), accelerate double-wrap TODO(codex) (2383-2385), WSD cooldown endpoint == min_lr (2799-2802), ExportableState two-step resume reconstruction (W4/Y9, first resume cycle), fla kernel-backend attribute (1136-1157).
+- **Closed by evidence, no longer open items:** NF4 sm70 and fp16-overflow smokes (manifest `sm70_kernel_finding.results`, `FP16_27B_SMOKE_OK`), Heretic re-baseline (n10 + n10_seq768), StopStringCriteria/generation path (the 1146.2 s gate measurement executed `batch_generate` end-to-end on the pluto venv).
+
+## 5. Round result
+
+**NOT CLEAN** on the "both paths" claim: the 35B path enters round 20 with three defects of this batch's own making, one of which (C1) falsifies the headline fix it shipped under. The 27B path is cleared to run the full smoke on pluto — the first `on_save` (step 50) is the empirical gate for C6, and the soup/delivery chain is verified code-correct on that path.

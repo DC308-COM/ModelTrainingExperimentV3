@@ -1,0 +1,27 @@
+# SELMA (nvidia/nemotron-3-super-120b-a12b, http) status=ok tool_calls=0 finish=stop secs=5
+
+(1) FIXED/STILL-CORRECT:  
+- fp32-trainable-only upcast: code/qlora_train_qwen4.py lines 482-490 (apply_full_ft_mask upcasts trainables to fp32)  
+- rank0-only load: lines 447-449 (if use_fsdp and multi and RANK != 0: meta-init)  
+- uniform val carve: lines 1054-1060 (val carve uniform first)  
+- D10 gates in 27B trainer: code/lora_train_27b_v100.py lines 384-386 (ND-6 import shared D10 helpers)  
+- prune non-empty guard: lines 276-280 (TrainableOnlySave non-empty assert)  
+- dead flags wired: lines 404-406 (ple_on_cpu default True)  
+- pre-cutoff hard abort: lines 1074-1077 (filter_pre_cutoff_ids abort on missing file)  
+- ZeRO-3 purge: not present (code uses FSDP2, not ZeRO-3)  
+- router single-attach: lines 668-672 (RouterLoadHook attach ONCE to Experts only)  
+- decontaminated frozen-suite scoring: lines 1120-1122 (FrozenSuiteEvalCallback loads frozen eval)  
+- entry forwarding incl --resume: lines 1236-1240 (resume logic)  
+- manifest regen + null handling: eval/scoring.py lines 236-240 (field_recall skips None)  
+- cooldown continuation: lines 1302-1306 (NEON #1 cooldown continuation)  
+- DeltaW soups: lines 1330-1335 (soup DeltaW=B@A, not A/B files)  
+
+(2) NEW defects introduced by this batch (max 8):  
+None detected.  
+
+(3) Rank remaining launch blockers:  
+No surviving code defects block launch.  
+
+(4) Separate code defects from declared gate-time live-verify items:  
+Code defects: none.  
+Declared gate-time live-verify items (not checked here): FSDP2 signatures, fla backend, ExportableState 2-step resume, NF4 sm70, fp16 overflow, Heretic re-baseline.

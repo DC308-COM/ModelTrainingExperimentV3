@@ -1,0 +1,49 @@
+{
+  "run_id": "20261021-160212-3ff9695e",
+  "brief": "Which model are you? One line.",
+  "results": [
+    {
+      "lane": "SELMA",
+      "model": "nvidia/nemotron-3-super-120b-a12b",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "nvidia/nemotron-3-super-120b-a12b",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "DekaLLM",
+      "usage": {
+        "prompt_tokens": 1064,
+        "completion_tokens": 19,
+        "total_tokens": 1083,
+        "cost": 9.367e-05,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 9.367e-05,
+          "upstream_inference_prompt_cost": 8.512e-05,
+          "upstream_inference_completions_cost": 8.55e-06
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.000365,
+      "seconds": 1.8
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.000365,
+    "estimated_worst_case": 0.058938,
+    "budget": null,
+    "unpriced": []
+  }
+}

@@ -1,0 +1,41 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=281
+
+**Runtime:** deepseek-v4.1-flash via the Alibaba Model Studio Token Plan through Codex. (OMI MCP was unreachable in this exec mode — `search-vault`/`recall-note` both cancelled; I proceeded from the committed tree and said so.)
+
+**Verdict: NOT CLEAN.** Two batch-20 regressions survive in `qlora_train_qwen4.py` and both block the 35B path; the 27B full-smoke line has no hard code blocker but ships a gate-integrity defect that mis-measures the arm it's about to run.
+
+**Claimed fixes — verified**
+- `FIXED` fp32-trainable-only upcast: `apply_full_ft_mask` upcasts only `LORA_TARGETS` modules (`code/qlora_train_qwen4.py:337`); frozen base stays bf16. Redundant with `Fp32MasterOptimizer` but not a defect.
+- `FIXED` rank0-only load: non-rank0 `from_config` meta-init with A1 attn/dtype parity (`:2045-2053`); broadcast `:2364`.
+- `FIXED` uniform val carve: `ds_shuf` head→val, rest→train pool (`:2153`; 27B `lora_train_27b_v100.py:335`).
+- `FIXED` D10 in 27B trainer: merge/holdout/pre-cutoff/selection-hash/ngram index all wired (`lora_train_27b_v100.py:314,327,333,351,353,380,442`).
+- `FIXED` prune non-empty guard: `if not keep: raise F5` (`:1139`).
+- `FIXED` dead flags wired: entry forwards time_warmup/reps, general/val/gsm8k/frozen/shelf, no_pre_cutoff, resume.
+- `FIXED` pre-cutoff hard abort: `:2127` + `v3_subset.py` R8; default `eval/pre_cutoff_window_ids.json` exists.
+- `FIXED` router single-attach: hooks only `Qwen4MoeTextExperts` (`:1308`).
+- `FIXED` decontaminated frozen-suite scoring: all 11 manifest components present and **sha256-match**; `time_holdout_*` items carry `published>2026-11-19` and correct `suite` tags, so the gate won't empty them.
+- `FIXED` entry forwarding incl `--resume`; `FIXED` manifest null-handling (`field_recall` returns None, skipped).
+- `PRESENT-but-live` cooldown continuation (`:2620-2644`): `create_scheduler` **ignores its `num_training_steps` arg** and always uses `self.wsd_steps` (`:1534-1535`) — works only because cooldown sets `trainer.wsd_steps=num_decay`; brittle, verify endpoint.
+- `FIXED` DeltaW soups (`soup_delta_w` `:404`).
+- ZeRO-3 purge: no deepspeed/zero remnants in the entry — nothing contradicts it.
+
+**New defects introduced by this batch (regressions)**
+- **N1 — blocker, 35B:** H7 pushed the rank0 RAM preflight to `phase2 = 4*38 + 38 + 4*2 = 198 GiB` (`:253-256`). The designated 4×L40S `ml.g6e.12xlarge` has **192 GiB**, so `need0=198 > 192` → guaranteed `HOST-RAM PREFLIGHT ABORT` at startup. The comment still claims "190 ≤ 192." Either the forecast over-counts (the all-ranks index coexisting with PLE+picker) or the 4-rank design is infeasible on the box — either way it cannot pass its own gate.
+- **N2 — blocker, 35B delivery:** H5 writes `delivery_dtype`/`delivery_source` into `final_dir/train_meta.json` (`:2719-2723`), but the late `meta = {...}` dump (`:2757`) overwrites that **same file** (`:2861-2862`) with a dict that lacks `delivery_dtype`. So `merge_full_ft.py:53-66` finds no tag and silently takes the "legacy; accepting any dtype" branch — the assert H5 was added to provide never fires. The tag is destroyed before merge reads it.
+
+**Surviving (pre-existing) defects the "all fixed" claim misses**
+- **S1 — gate integrity, 27B:** `scripts/pluto-pilot.sh:67-68` `--time-step` omits `WINNER_FLAGS`, so it benchmarks the **falsified NoRA + bnb AdamW8bit** arm (argparse defaults `nora=True`, `loraplus_ratio=4.0` at `lora_train_27b_v100.py:212,219`) instead of the vanilla + `adamw_torch` delivery. fp32 AdamW uses more VRAM than 8bit, so the tok/s + VRAM numbers that price the run are optimistic. The full-smoke line (`:91-93`) does pass `--no-nora --loraplus-ratio 1.0`.
+- **S2 — cost/time:** H4 wires the whole frozen suite into `on_save` every 50 steps — `gsm8k_test` 1319 + duplicate `gsm8k_val` 1319 + cybermetric/math/mmlu/time_holdout ≈ 4k generations × ~12 saves. "Cheap exact-match at saves" is not cheap here, and the `--time-step` pilot never exercises this eval phase despite the comment.
+- **S3 — latent:** 35B single-card full-FT sets `optim="adamw_bnb_8bit"` but `create_optimizer` always builds `Fp32MasterOptimizer(AdamW)` for `_full_ft` (`:1503-1516`), so the "8-bit single-card" path never actually uses 8-bit (moot only because single-card full-FT is documented NO-GO).
+- **S4 — doc drift:** `pluto-pilot.sh:79-80` still says "non-paged AdamW8bit (F1 unified)", contradicting the just-corrected H1 winner; `manifest "hard_stop"` string says `<3G` while `disk_config.hard_stop_threshold_gib=12` and the pilot enforces 12.
+
+**Launch blockers, ranked**
+1. 27B smoke (authorized): no hard code blocker on the full-smoke line, but fix **S1** before trusting its `--time-step` VRAM/tok-s, and confirm **S2** eval cost fits the ~2h/19G budget (raise `--save-steps` or subset the suite).
+2. 35B (HELD): **N1** must be resolved (recount, or build the ngram index rank0-only + broadcast / broadcast PLE in chunks) — as written it aborts on 192 GiB. **N2** must be fixed (fold `delivery_dtype` into the final `meta` dict, or write the tag after the meta dump).
+
+**Code defects vs gate-time live-verify**
+- Real code defects: N1, N2, S1, S3 (above).
+- Declared live-verify (not code defects): `fsdp2_load_full_state_dict` signature/PLE device (`:2360`), gloo CPU subgroup init, fla hub-kernel attribute, ExportableState 2-step resume, `restore_masters` multi-rank DTensor reshard (H6 documented exemption), cooldown decay-endpoint==min_lr.
+- Already closed per manifest (do not re-block): NF4 sm70, fla sm70 (triton 3.5.0), fp16 overflow smoke (23.57 GiB finite), N10 Heretic seq768 re-baseline.
+
+Net: batch 20 fixed most items and its H1/H3/H4 records are correct, but **H7 and H5 are self-defeating** (one aborts the run its budget is meant to gate, the other deletes the tag it writes) — the round does not close clean while those two plus the S1 gate-integrity mismatch remain.

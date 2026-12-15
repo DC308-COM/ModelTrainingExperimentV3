@@ -1,0 +1,49 @@
+{
+  "run_id": "20261214-195708-20c25c3f",
+  "brief": "brief.md",
+  "results": [
+    {
+      "lane": "Multivac",
+      "model": "nousresearch/hermes-4-405b",
+      "vendor": "openrouter",
+      "harness": "http",
+      "answer": "Here is my attempt at answering the question while being explicit about the uncertainties and limitations:\n\nTo be certain of the best way to summarize the \"brief.md\" document, I would need to know more about the purpose and audience for the summary. Key information that would help me craft an appropriate summary:\n\n- What is the main goal or purpose of the original brief.md document? Understanding the core objectives would allow me to focus the summary on the most important points.\n\n- Who is the intended audience for the summary? The background and interests of the readers would influence which aspects of the brief to emphasize. \n\n- How long should the summary be? The desired length would determine how much detail to include.\n\n- Is there a particular format or structure the summary should follow? Any requirements on style or organization would need to be taken into account.\n\nWithout having access to the actual content of the brief.md document, I can only speculate in very general terms about what a summary might entail:\n\nA summary of a brief would likely focus on concisely conveying the key points, such as the main topic or issue, the background context, the central arguments or recommendations, and the overall conclusions. The summary would aim to distill the essence of the full brief down to the most essential elements for the reader.\n\nHowever, without knowing the specific subject matter covered in the brief.md document, I cannot say anything definitive about what the actual summary would include. The tone and style of the summary would also depend heavily on the nature of the original document.\n\nIn summary, while I can outline a general approach to summarizing a brief, the specifics of the summary would be highly dependent on the content and purpose of the original brief.md document, as well as the needs of the intended audience for the summary. More context about the document itself would be needed to provide a more complete and useful response.",
+      "error": null,
+      "finish_reason": "stop",
+      "served_by": "Nebius",
+      "usage": {
+        "prompt_tokens": 77,
+        "completion_tokens": 372,
+        "total_tokens": 449,
+        "cost": 0.0011418,
+        "is_byok": false,
+        "prompt_tokens_details": {
+          "cached_tokens": 64,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0,
+          "video_tokens": 0
+        },
+        "cost_details": {
+          "upstream_inference_cost": 0.0011418,
+          "upstream_inference_prompt_cost": 2.58e-05,
+          "upstream_inference_completions_cost": 0.001116
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "image_tokens": 0,
+          "audio_tokens": 0
+        }
+      },
+      "cost": 0.001193,
+      "seconds": 10.1
+    }
+  ],
+  "synthesis": null,
+  "collisions": [],
+  "spend": {
+    "actual": 0.001193,
+    "estimated_worst_case": 0.048345,
+    "budget": null,
+    "unpriced": []
+  }
+}

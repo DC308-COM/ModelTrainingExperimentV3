@@ -1,0 +1,47 @@
+# SHODAN (deepseek-v4.1-flash, cli) status=ok tool_calls=None finish=stop secs=411
+
+**SHODAN — FLRT closure round 21 (batch 24 @ `12d011b`)**
+Runtime: deepseek-v4.1-flash (Alibaba Model Studio Token Plan) via Codex.
+
+Verdict: **NOT CLEAN.** The three M-items are wired, but the batch-only diff (`git diff ab9977c 12d011b`) touches just 3 files, and the 35B FSDP path still carries surviving code defects. The 27B DDP smoke is the only path I can call code-clean.
+
+**Claimed fixes — verified**
+
+- `fp32-trainable-only upcast` — **FIXED** at code/qlora_train_qwen4.py:351-354. Caveat: `fsdp2_wrap` pins `param_dtype=bf16` (code/qlora_train_qwen4.py:716), so the upcast is re-cast on shard; only `Fp32MasterOptimizer`'s fp32 accumulation actually preserves precision. The docstring's "belt-and-braces" note is the truthful reading.
+- `rank0-only load` — **FIXED** intent: non-rank0 meta-init at code/qlora_train_qwen4.py:2230-2242. New bug introduced there → D3 below.
+- `uniform val carve` — **FIXED**: shuffle-then-head carve at code/qlora_train_qwen4.py:2343-2346 before `weighted_sample`.
+- `D10 gates in 27B` — **FIXED**: merge gate code/lora_train_27b_v100.py:339, holdout/pre-cutoff 349-358, selection hash 405, frozen-suite wiring 465-472.
+- `prune non-empty guard` — **FIXED**: code/qlora_train_qwen4.py:1222-1225.
+- `dead flags wired` — **FIXED**: `--resume` at code/sagemaker_entry_qwen4.py:170, plus time-warmup/reps 206-207, holdout/selection-hash/no-pre-cutoff 155-186.
+- `pre-cutoff hard abort` — **FIXED**: code/qlora_train_qwen4.py:2318-2322 and 356-358; `scripts/v3_subset.py` R8.
+- `ZeRO-3 purge` — **FIXED**: grep finds no `deepspeed`/`zero_optimization`/`stage3` in either trainer or the entry.
+- `router single-attach` — **FIXED**: only `Qwen4MoeTextExperts` hooked (code/qlora_train_qwen4.py:1427-1428), E6 fail-closed at 1438.
+- `decontaminated frozen-suite scoring` — **FIXED**: sha-verify + 13-gram decontam in `_decontam_suite` (code/qlora_train_qwen4.py:1715+). I confirmed the two `_hash_gram`/`_normalize` implementations in `qlora_train_qwen4.py` and eval/scoring.py are byte-identical, so set membership is consistent.
+- `entry forwarding incl --resume` — **FIXED** (see above).
+- `manifest regen + null handling` — **FIXED**: K6 carry block preserves delivery tag; `field_recall` returns None and `score_exact_components` skips None. Confirmed `eval/time_holdout_*.jsonl` use `published`/`expected` keys, which the gating code reads correctly.
+- `cooldown continuation` — **FIXED**: 35B code/qlora_train_qwen4.py:2851-2887; 27B code/lora_train_27b_v100.py:563-588.
+- `DeltaW soups` — **FIXED**: `soup_delta_w` averages `(alpha/r)·B@A` with independent-coverage gates (code/qlora_train_qwen4.py:421+); 27B strips `base_model.model.` at 628-631.
+
+**New defects (evidenced, ≤8)**
+
+- **D1 (blocker, introduced by M4) — masters save/load are asymmetric.** `state_dict()` now gathers each master with collective `full_tensor()` (code/qlora_train_qwen4.py:1601-1608), but `load_state_dict()` still does `m.copy_(saved.to(m.device))` where `m` is a DTensor **shard** and `saved` is **full** (code/qlora_train_qwen4.py:1611-1620). On world>1 this is a shape-mismatch `RuntimeError`; `state_dict()` being a collective also deadlocks any rank0-only consumer. The non-standard `{"opt","masters"}` schema (vs `{"state","param_groups"}`) also breaks accelerate's FSDP optimizer serializer. The G7 roundtrip is world-1, so it passes and hides all three.
+- **D2 (blocker) — AC-before-wrap kills the wrap-class gate.** `apply_ac_wrappers` replaces each decoder layer with a `CheckpointWrapper` (code/qlora_train_qwen4.py:703-711); `fsdp2_wrap` then computes `cls_names={"CheckpointWrapper"}` (733) and, if the documented `--fsdp-layer-cls Qwen4MoeTextDecoderLayer` is passed (the entry forwards `fsdp_layer_cls`), `cls_names != {expected_cls}` → hard abort (737-739). Without the flag the "wrap ONLY Qwen4MoeTextDecoderLayer" invariant is never verified and the log line is false.
+- **D3 (blocker, uncertain by static read) — `from_config(..., dtype=...)` is not valid.** `Qwen4MoeForConditionalGeneration.from_config(_cfg, attn_implementation=_attn, dtype=compute_dtype)` (code/qlora_train_qwen4.py:2240-2242): `dtype` is a `from_pretrained` kwarg; `from_config` forwards unknown kwargs to the model `__init__`, which is `(self, config)`. Ranks 1..N-1 would `TypeError` at meta-init unless the class accepts `**kwargs` — I could not import transformers in this sandbox to confirm, but this is the standard contract.
+- **D4 (claim gap) — L4 content gate is open on the primary path.** `assert_merge_complete` only sha-checks when the `--corpus` file exists locally (code/qlora_train_qwen4.py:641-657, call at 2173). The audited/`--train-texts` runs pass the default `/opt/ml/.../combined_qwen4_corpus.jsonl` which is absent on pluto → falls back to existence-only, exactly the "permanently-open" hole L4 claimed to close (partly covered by the `selection_hash` gate, not by corpus binding).
+- **D5 (medium) — double PLE hook.** `apply_ple_cpu_hook` runs at code/qlora_train_qwen4.py:2253 (pre-wrap) and again at 2583 (`append=False`) on modules that already hold `_hf_hook`; `add_hook_to_module(append=False)` on an already-hooked module nests/over-wraps `forward` (or raises by accelerate version), and `fused_head_gate`'s `isinstance(m.forward, partial)` check can then mis-read the hook. Version-dependent — verify.
+- **D6 (medium, 27B footgun) — trainer defaults are the falsified arm.** `--nora` default True and `--loraplus-ratio 4.0` (code/lora_train_27b_v100.py argparse) launch the NoRA arm the paired pilot **falsified** (general_512 PPL 12.41 vs vanilla 5.098). Only `scripts/pluto-pilot.sh` overrides with `--no-nora --loraplus-ratio 1.0`; a direct invocation re-runs the loser.
+- **D7 (low) — module double-exec.** code/lora_train_27b_v100.py:51-53 execs `qlora_train_qwen4.py` at import and again at 286-288; two `qwen4_shared` instances/classes. Benign because `isinstance` checks use the main-local one, but fragile.
+
+**Launch-blocker ranking**
+
+- **Blocks 35B (AWS 4×L40S, FSDP2/full_ft):** D1, D2, D3 — all on the `use_fsdp and multi` path. Plus the declared-but-open double-wrap (`ACCELERATE_USE_FSDP=true` at code/qlora_train_qwen4.py:2196 with a manually `fully_shard`ed model, prepared again by accelerate) and `fsdp2_load_full_state_dict` signature.
+- **Blocks 27B (pluto DDP smoke):** none of D1-D3 (they are FSDP-only; 27B uses DDP/NF4). Residual risk is D6 (defaults) — neutralized only if you launch via `pluto-pilot.sh` — and D5 is N/A.
+- **Non-blocking:** D4 (selection_hash still binds), D7.
+
+**Code defects vs declared live-verify**
+
+- Code defects to fix before any 35B launch: **D1, D2, D3** (and confirm D5).
+- Already **closed** by executed evidence (manifest `sm70_kernel_finding`, `fp16_overflow_smoke`, `n10_seq768_rebaseline`): fla triton==3.5.0 sm70 gated-delta, NF4 sm70, fp16 overflow, Heretic seq768 re-baseline.
+- Still **open live-verify** (not code bugs, but not proven): `fsdp2_load_full_state_dict` signature + gloo CPU subgroup init on the 4-rank box; accelerate must not re-wrap the manual `fully_shard`; `ExportableState` 2-step resume contract on transformers 5.27.1; TRL 1.20 dict-`eval_dataset`; `top_k_index` location for the router hook; `_load_from_checkpoint` override dropping `trainer_state` restore if 5.27.1 loads it inside the base method.
+
+Bottom line: the batch fixed what it claimed, but M4 introduced a real multi-rank save/load break, and the AC/wrap-class and meta-init paths keep the 35B FSDP launch blocked. **Round 21 does not close CLEAN** — the 27B smoke may proceed only via `pluto-pilot.sh` after the live-verify items; the 35B path needs D1-D3 patched and re-audited.

@@ -1,0 +1,29 @@
+  [SELMA] tool git {"args": ["['log', '--oneline', '-1']"]}
+  [SELMA] tool git {"args": ["log", "--oneline", "-1"]}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool grep {"pattern": "fp32-trainable-only upcast"}
+  [SELMA] tool grep {"pattern": "apply_full_ft_mask", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 327, "end_line": 380}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 378, "end_line": 390}
+  [SELMA] tool grep {"pattern": "rank0-only load"}
+  [SELMA] tool grep {"pattern": "\"use_fsdp and multi and RANK != 0\"", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool grep {"pattern": "use_fsdp.*multi.*RANK", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2220, "end_line": 2240}
+  [SELMA] tool grep {"pattern": "uniform val carve"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2020, "end_line": 2030}
+  [SELMA] tool grep {"pattern": "ds_shuf.*shuffle.*seed", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 2335, "end_line": 2345}
+  [SELMA] tool grep {"pattern": "uniform val carve BEFORE weighted training sampling", "path": "code/lora_train_27b_v100.py"}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 345, "end_line": 355}
+  [SELMA] tool grep {"pattern": "D10 gates in 27B trainer"}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 285, "end_line": 310}
+  [SELMA] tool grep {"pattern": "assert_merge_complete\\|assert_selection_hash", "path": "code/lora_train_27b_v100.py"}
+  [SELMA] tool grep {"pattern": "_shared\\.", "path": "code/lora_train_27b_v100.py"}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 330, "end_line": 340}
+  [SELMA] tool read_file {"path": "code/lora_train_27b_v100.py", "start_line": 390, "end_line": 400}
+  [SELMA] tool grep {"pattern": "prune non-empty guard"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1075, "end_line": 1090}
+  [SELMA] tool grep {"pattern": "TrainableOnlySave", "path": "code/qlora_train_qwen4.py"}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1196, "end_line": 1220}
+  [SELMA] tool read_file {"path": "code/qlora_train_qwen4.py", "start_line": 1220, "end_line": 1230}
+  [SELMA] tool grep {"pattern": "dead flags wired"}

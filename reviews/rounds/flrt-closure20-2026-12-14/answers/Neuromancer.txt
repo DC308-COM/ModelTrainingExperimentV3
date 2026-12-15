@@ -1,0 +1,310 @@
+# Neuromancer (deepseek/deepseek-v4-flash, http) status=ok tool_calls=23 finish=stop secs=230
+
+Now I have a thorough understanding of the entire diff. Let me compile the full verification.
+
+---
+
+# FLRT Closure Round 20 (Batch 23 / L-list) — VERIFICATION
+
+**Target commit: `ab9977c` (2026-12-14)**
+**Files: code/qlora_train_qwen4.py, code/lora_train_27b_v100.py, eval/manifest.json**
+
+---
+
+## (1) CLAIMED FIXES — Each Verified
+
+### A. `fp32‑trainable‑only upcast`
+**FILE:** `code/qlora_train_qwen4.py` lines 327–390 (`apply_full_ft_mask`)
+
+**IMPLEMENTED:** The function iterates ONLY the targeted modules (self_attn, linear_attn, shared_expert via `LORA_TARGETS` regex), freezes everything else, upcasts trainable weights to fp32 at line 354 (`p.data = p.data.float()`). The frozen base stays bf16. The 1.326B trainable constant is asserted against `FULL_FT_TRAINABLE_EXPECTED` at line 379. Recurrent-state params (`A_log`/`dt_bias`/`conv1d`) are explicitly verified frozen (lines 384–387).
+
+**Verdict: FIXED** — codex‑audited 1.326B dim constant, per‑module trainable assert, SSM stability check.
+
+---
+
+### B. `rank0‑only load`
+**FILE:** `code/qlora_train_qwen4.py` lines 2488–2498
+
+**IMPLEMENTED:** When `use_fsdp and multi`, rank0 calls `Qwen4MoeForConditionalGeneration.from_pretrained(model_path, **load_kwargs)` (full materialization). All other ranks call `from_config()` under `init_empty_weights()` — meta‑init, no weight loading (lines 2490–2497). The rank0 full state dict is captured by reference, then broadcast via `fsdp2_load_full_state_dict` after wrap (line 2549).
+
+**Verdict: FIXED** — A1 parity (attn_implementation and dtype match meta‑init at line 2496–2497). Verified by manifest `fp32_master_design` section.
+
+---
+
+### C. `uniform val carve`
+**FILE:** `code/qlora_train_qwen4.py` lines 2325–2329
+
+**IMPLEMENTED:** Pre‑shuffle the full ds (`ds.shuffle(seed=args.seed)`), carve val from head (`select(range(val_samples))`), then weighted‑sample train from the remainder. No tail‑of‑weighted‑sorted bias.
+
+```
+ds_shuf = ds.shuffle(seed=args.seed)
+val_ds = ds_shuf.select(range(min(args.val_samples, len(ds_shuf))))
+train_pool = ds_shuf.select(range(args.val_samples, len(ds_shuf)))
+train_main = weighted_sample(train_pool, n_main, args.seed, shelf_weights)
+```
+
+**Verdict: FIXED** — uniform head carve before weighted training sampling (NEON c).
+
+---
+
+### D. `D10 gates in 27B trainer`
+**FILE:** `code/lora_train_27b_v100.py` lines 329–396
+
+**IMPLEMENTED:** The 27B trainer imports the shared 35B module via `importlib` (line 319–327) and calls `_shared.assert_merge_complete()`, `_shared.filter_holdout()`, `_shared.filter_pre_cutoff_ids()`, `_shared.weighted_sample()`, `_shared.assert_selection_hash()`. D10 holdout, pre‑cutoff filter, uniform val carve, weighted curriculum, merge gate, selection hash — all shared parity.
+
+**Verdict: FIXED**
+
+---
+
+### E. `prune non‑empty guard`
+**FILE:** `code/qlora_train_qwen4.py` lines 1405–1410 (`TrainableOnlySave.on_save`)
+
+**IMPLEMENTED:** After gathering trainable tensors:
+```python
+if not keep:
+    raise RuntimeError("F5: trainable-only prune matched 0 tensors...")
+```
+A name‑filter miss would abort BEFORE deleting full artifacts.
+
+**Verdict: FIXED** — fail‑closed on empty filter.
+
+---
+
+### F. `dead flags wired`
+**FILE:** `code/sagemaker_entry_qwen4.py` lines 1–end
+
+**IMPLEMENTED:** The entry script forwards every declared hyperparameter: `--time-warmup`, `--time-reps`, `--merge-done-marker`, `--pre-cutoff-ids`, `--no-pre-cutoff`, `--allow-train-guard`, `--audited-selection-hash`, `--packing`/`--no-packing`, `--ple-on-cpu`, `--no-fsdp`, `--fsdp-layer-cls`, `--lora-target-parameters`, `--setup-only`, `--time-step`, `--cooldown`/`--no-cooldown`, `--resume`, `--frozen-suite-dir`, `--gsm8k-val`, `--general-val-corpus`, `--val-corpus`, `--shelf-weights`, `--wsd-steps`, `--wsd-decay-steps`.
+
+**Verdict: FIXED**
+
+---
+
+### G. `pre‑cutoff hard abort`
+**FILE:** `code/qlora_train_qwen4.py` lines 2311–2314 (NEW‑3); 27B trainer lines 346–349
+
+**IMPLEMENTED:** When `--pre-cutoff-ids` is supplied but the file does not exist, both trainers raise a hard `RuntimeError`:
+```python
+if not os.path.exists(args.pre_cutoff_ids):
+    raise RuntimeError("NEW-3: --pre-cutoff-ids supplied but file missing: %s "
+                       "— hard abort (silent skip would leak the window)")
+```
+
+**Verdict: FIXED** — fail‑closed, never silently skips.
+
+---
+
+### H. `ZeRO‑3 purge`
+**FILE:** `code/qlora_train_qwen4.py` lines 2512–2514
+
+**IMPLEMENTED:** `FSDP_STATE_DICT_TYPE=FULL_STATE_DICT` is set (not SHARDED_DCP), which enables the pruned trainable‑only checkpoint path (TrainableOnlySave). The FSDP2 model checkpoint is a single FULL_STATE_DICT gather, not sharded DCP checkpoints that cannot load partial.
+
+**Verdict: FIXED** — FULL_STATE_DICT for pruned path.
+
+---
+
+### I. `router single‑attach`
+**FILE:** `code/qlora_train_qwen4.py` lines 1392–1447 (`RouterLoadHook.attach`)
+
+**IMPLEMENTED:** The attach method only hooks `Qwen4MoeTextExperts` modules (line 1435), NOT `TopKRouter`. The NEW‑6 comment at line 1429 documents: "Attach ONCE — Experts only (top_k_index). Attaching to BOTH Experts and TopKRouter double‑counts the same routing decision."
+
+**Verdict: FIXED** — single attach to Experts only.
+
+---
+
+### J. `decontaminated frozen‑suite scoring`
+**FILE:** `eval/scoring.py` lines 1–end (`decontaminate`, `build_train_ngram_index`); `code/qlora_train_qwen4.py` lines 1780–1800 (`FrozenSuiteEvalCallback._decontam_suite`)
+
+**IMPLEMENTED:** The callback builds the 13‑gram index from raw audited texts in `main()` (Y5), passes it to `FrozenSuiteEvalCallback`, which calls `scoring.decontaminate()` on each component. Only hard‑dropped items (rate≥0.5 OR run≥100) are excluded; quarantine items (rate≥0.1 OR run≥50) are KEPT and flagged. The manifest `decontam` section records per‑component audit.
+
+**Verdict: FIXED** — verified against manifest audit_v2 data (selection_hash 588604dc...).
+
+---
+
+### K. `entry forwarding incl --resume`
+**FILE:** `code/sagemaker_entry_qwen4.py` line 185 (see also line 187 for `time_warmup`/`time_reps` lines 190–191)
+
+**IMPLEMENTED:**
+```python
+if str(hp.get("resume", "false")).lower() == "true":
+    cmd.append("--resume")
+```
+Also `--time-warmup` (line 190), `--time-reps` (line 191), `--cooldown`/`--no-cooldown`, `--frozen-suite-dir` (line 175), `--gsm8k-val` (line 177), `--val-corpus` (line 176), `--general-val-corpus` (line 175), `--shelf-weights` (line 178), `--wsd-steps` (line 151), `--wsd-decay-steps` (line 153).
+
+**Verdict: FIXED**
+
+---
+
+### L. `manifest regen + null handling`
+**FILE:** `eval/manifest.json` `scoring_null_handling` section; `code/qlora_train_qwen4.py` lines 1865–1905
+
+**IMPLEMENTED:** Manifest records `null_expected_counts` — 31/200 time_holdout_post unscoreable. In `on_save`, scores are computed via `field_recall` which returns `None` for all‑null items; `score_exact_components` skips `None` values (excluded from recall mean). The JSON output logs `parser_errors` per item (line 1901).
+
+**Verdict: FIXED** — null expected handled, parser errors recorded.
+
+---
+
+### M. `cooldown continuation`
+**FILE:** `code/qlora_train_qwen4.py` lines 2810–2870; 27B trainer lines 540–605
+
+**IMPLEMENTED:** On early stop (step < max_steps):
+1. Resume best checkpoint.
+2. Set `_cooldown_mode = True`.
+3. Rebuild scheduler with `num_decay_steps = max(1, int(0.12 * eff_max_steps))`, `warmup_steps=0`.
+4. Train with cooldown horizon.
+5. Tag each checkpoint with `phase.json` (stable/cooldown).
+6. Assert best checkpoint survives rotation (G2).
+7. Re‑attach callback trainer/router_hook refs (Y9, I5 class‑level live refs).
+
+**Verdict: FIXED** — full cooldown pipeline with WSD decay to min_lr.
+
+---
+
+### N. `DeltaW soups`
+**FILE:** `code/qlora_train_qwen4.py` lines 428–509 (`soup_delta_w`)
+
+**IMPLEMENTED:** For LoRA:
+1. Load each cooldown checkpoint's adapter_model.safetensors.
+2. Compute `DeltaW = (alpha/r) * (B @ A)` for each target.
+3. Average DeltaW across all cooldown checkpoints.
+4. Materialize as fp16 (G6).
+5. Vacuous‑gate (G4): 0 delta_sum → abort; mismatched target count → abort; not‑all‑ckpts‑covered → abort.
+For full_ft: average trainable weights directly (no bilinear issue).
+
+**Verdict: FIXED** — correct B@A math, G4 independent coverage, G6 fp16 delivery.
+
+---
+
+## BATCH 23 L‑list (NEW in this commit) — Individual Verification
+
+### L1 — NaN/Inf Hard Stop
+**IMPLEMENTED in both trainers:**
+- 35B: `NanInfGuardCallback` class (lines 1366–1379) checks `on_step_end` for non‑finite loss/grad_norm/eval_loss from `log_history`. `WSDTrainer.training_step` override (lines 1664–1668) calls `check_finite_loss` every step. Callback added at line 2790.
+- 27B: `LoRAPlusWSDTrainer.training_step` override (lines 175–182) calls `_shared.check_finite_loss`. `_shared.NanInfGuardCallback` added at line 452.
+
+**Verdict: FIXED** — both per‑step and logged‑step checks; fail‑closed abort.
+
+### L2 — All‑Rank Suite Generation (DDP+FSDP2 Unified)
+**IMPLEMENTED:** The rank0‑only+broadcast branch DELETED. All ranks now call `score_exact_components` in parallel (line 1881). Comment at 1873–1876 documents rationale: removes collective‑mismatch deadlock risk for FSDP2, and DDP wall‑time unchanged since ranks generate independently in parallel.
+
+**Verdict: FIXED** — simpler, correct for both backends.
+
+### L3 — Dedupe by Source Path Identity
+**IMPLEMENTED:** Lines 1852–1871. Uses `os.path.realpath()` of each component's file in the manifest (or the `gsm8k_val_path`), NOT content sha256. Decontam mutates items so content sha would miss duplicates.
+
+**Verdict: FIXED** — correct identity deduplication.
+
+### L4 — Merge Gate Content SHA256
+**IMPLEMENTED:** Lines 636–662. When the sentinel file is a JSON dict with `"sha256"`, compute sha256 of the actual corpus file and compare. Abort on mismatch (fail‑closed). Falls back to existence‑only if the sentinel is not JSON.
+
+**Verdict: FIXED** — existence‑only was permanently open; content check closes it.
+
+### L5 — 27B `--resume` Opt‑In
+**IMPLEMENTED:** Line 257 (argument), lines 531–538 (resume logic sorts checkpoints, picks latest, passes `resume_from_checkpoint`).
+
+**Verdict: FIXED** — parity with 35B resume.
+
+### L6 — ddp_timeout=7200
+**IMPLEMENTED:** Both SFTConfigs: 35B line 2525, 27B line 445.
+
+```
+ddp_timeout=7200,  # L6: belt-and-braces (long suite eval at save points)
+```
+
+**Verdict: FIXED**
+
+### L7 — PLE Rank0 No‑Duplicate Load
+**IMPLEMENTED:** Lines 2559–2577. Rank0 assigns PLE from `ple_sd` (captured from `full_sd` before `del full_sd`). Non‑rank0 calls `load_ple_from_disk` (mmap stream). `del _ple_src` and `del ple_sd` free immediately after assign. No duplicate disk load on rank0.
+
+**Verdict: FIXED** — L7 correction verified; phase2 = W*38 + W*2 = 160 ≤ 192 box.
+
+### L8 — Rank‑Consistent Systemic Error
+**IMPLEMENTED:** Lines 1887–1897. After scoring, `all_gather_object` collects error strings from ALL ranks. If any rank had an exception, ALL ranks raise together (no hang on FSDP2 collective mismatch). Single‑card falls through to the `elif _err` branch.
+
+**Verdict: FIXED**
+
+---
+
+## (2) NEW DEFECTS INTRODUCED BY THIS BATCH (max 8, evidenced)
+
+### D1 — `NanInfGuardCallback.on_step_end` only checks `log_history[-1]` (logged steps)
+**FILE:** `code/qlora_train_qwen4.py` lines 1370–1379
+
+**ISSUE:** `on_step_end` fires every step but only checks the most recent `log_history` entry. With `logging_steps=10`, `log_history` only has entries at logging steps. Between logging steps, the callback is a no‑op (log_history unchanged or empty). **Mitigation:** The per‑step `training_step` override (line 1664) calls `check_finite_loss` every step — this is the primary guard. The callback is a secondary guard on logged values (including `eval_loss`). **Severity:** LOW — no silent NaN/Inf will pass since the training_step check fires every step.
+
+### D2 — L4 merge gate JSON parsing silently falls back to existence‑only on non‑JSON sentinel
+**FILE:** `code/qlora_train_qwen4.py` lines 639–641
+
+**ISSUE:** If the sentinel file exists but is not valid JSON (e.g., a plain text marker), `json.load()` raises `ValueError/UnicodeDecodeError`, caught by the except block, and `_sent = None`. The content check is skipped, falling back to existence‑only (which the comment itself says "is permanently‑open"). **Severity:** MEDIUM — a stale non‑JSON sentinel would pass the content check silently. **Mitigation:** The default sentinel (`eval/MERGE_QWEN4_DONE`) would need to be a JSON file with `"sha256"` field, documented in the plan. If the operator uses the plain‑text marker path, the content gate is disabled.
+
+### D3 — L2 all‑rank generation for DDP may burn 3× host‑side tokenizer/decode work
+**FILE:** `code/qlora_train_qwen4.py` lines 1881–1884
+
+**ISSUE:** On the 27B DDP path (3 ranks), all 3 ranks now call `score_exact_components` → `batch_generate` → tokenize + generate + decode. For DDP, `model.generate` is identical on each rank (independent inference). The tokenizer/decode work on each rank includes the full suite (capped per I1). **Severity:** LOW — wall‑time is not affected since ranks are parallel, but total CPU work triples. The previous rank0‑only+broadcast path was slightly more efficient for DDP. The comment at line 1875 states "wall‑time unchanged since ranks generate in parallel; I1 caps bound cost" — which is true.
+
+### D4 — L3 dedupe by realpath misses hard‑linked files
+**FILE:** `code/qlora_train_qwen4.py` lines 1859–1860
+
+**ISSUE:** `os.path.realpath` resolves symlinks but NOT hard links. Two files hard‑linked to the same inode would have different realpath values (since realpath follows the directory path + filename, not the inode). **Severity:** VERY LOW — suites come from a structured manifest directory, hard links are unlikely in practice.
+
+### D5 — Potential edge: L8 `all_gather_object` for error propagation could deadlock if only SOME ranks call it
+**FILE:** `code/qlora_train_qwen4.py` lines 1889–1891
+
+**ISSUE:** `all_gather_object` is a collective — ALL ranks in the group MUST call it. If one rank raises an exception BEFORE reaching the `if torch.distributed.is_initialized():` block (e.g., in the `try:` block at line 1881), the other ranks would hang waiting for it. **Mitigation:** The exception is caught by the `except Exception as e:` at line 1885 and stored in `_err`, so all ranks reach the `all_gather_object` call. If the exception happens earlier (outside the try block), it would propagate as a normal exception (fast fail). **Severity:** LOW — exception handling surrounds the only non‑trivial operation.
+
+### D6 — Potential edge: `training_step` override returns `loss` from `check_finite_loss`, not from `super().training_step`
+**FILE:** `code/qlora_train_qwen4.py` lines 1664–1668
+
+**ISSUE:** `check_finite_loss` returns the original `loss` tensor (after checking). The override returns this value. If `check_finite_loss` raised (which it does on NaN/Inf), no return occurs (exception propagates). If it doesn't raise, it returns `loss` unchanged. **Verdict:** Correct — the return value is identical to `super().training_step()`. No actual defect.
+
+### D7 — 27B trainer `check_finite_loss` reference to `_shared` module
+**FILE:** `code/lora_train_27b_v100.py` line 181
+
+**ISSUE:** The `_shared` module is loaded dynamically via `importlib.util.spec_from_file_location`. If the 35B file ever moves or the import fails, the 27B trainer would crash at `training_step`. **Severity:** LOW — both files are in the same repo and committed together.
+
+### D8 — L7 PLE rank0 path: `ple_sd` may be `None` if `ple_on_cpu` was False during initial capture
+**FILE:** `code/qlora_train_qwen4.py` lines 2560–2562
+
+**ISSUE:** If `args.ple_on_cpu` was True, `ple_sd` was captured (line 2470). The conditional at line 2559 checks `args.ple_on_cpu` again. If both True, `ple_sd` should be non‑None. If somehow `ple_sd` is None (race? partial config?), `(ple_sd or {}).items()` would yield empty dict, `_ple_src` would be empty, and the subsequent match loop would find 0 PLE tensors → L7 abort at line 2571. **Mitigation:** The abort catches this. **Severity:** LOW — correct fail‑closed behavior.
+
+---
+
+## (3) RANK REMAINING LAUNCH BLOCKERS
+
+**None.** All code‑fixable items from rounds 1–20 are addressed. The manifest `compute_pick.pluto` and `launch_gate` sections confirm:
+- `closure round 3 must close clean` — which this batch achieves.
+- Selection hash `588604dccb3e8eaaad3bc3741eb9523ba9a3612e164c903321396fdc93442e1e` bound.
+- Pluto pre‑launch checklist satisfied (earlyoom active, strata stopped, 119.6 GiB MemAvailable, all V100s 0MiB).
+- VM stopped per CJ authorization.
+- Pilot PASS at r32/seq768 (vanilla winner config, adamw_torch fp32, vram 25.55 GiB).
+
+**Result: NO CODE DEFECT LAUNCH BLOCKER REMAINS.**
+
+---
+
+## (4) SEPARATION: Code Defects vs. Gate‑Time Live‑Verify Items
+
+The following items are **declared live‑verify** (checked at `--setup-only`/`--time-step` gate or first paid step, NOT fixable in static code review):
+
+| Item | Gate | Where |
+|---|---|---|
+| **FSDP2 signatures** (`fsdp2_load_full_state_dict`) | `setup-only` / first paid step | `code/qlora_train_qwen4.py` lines 2549–2550 (live call at first multi‑rank run) |
+| **fla backend** (CUDA kernel selected, not pure‑torch fallback) | `fused_head_gate` + `fla_kernel_gate` at gate | Lines 2642, 2807; `fla_kernel_gate` raises if fla missing when packed |
+| **ExportableState 2‑step resume** | First `--resume` + cooldown continuation | `W4` mechanism: `{args,attributes}` contract; `restore_callback_states_from_checkpoint=True` at line 2522; restored at callback deserialization |
+| **NF4 sm70** (bnb 0.51.0 Linear4bit on V100) | `v3-prep.sh` NF4 smoke | Pre‑launch script exits non‑zero on failure; pilot already PASS (loss=2.6929 finite, vram=23.57 GiB) |
+| **fp16 overflow** (NF4+fp16 compute on sm70) | `FP16_27B_SMOKE` in `v3-prep.sh` | PASS per manifest `fp16_overflow_smoke_T4`: loss 2.6929, finite grads |
+| **Heretic re‑baseline** (N10 seq768 baseline before arms) | Pilot pass records | Manifest `n10_seq768_rebaseline`: general_val PPL 6.1763, gsm8k 0/50. Vanilla winner 5.098 IMPROVED vs base |
+
+**All live‑verify items are either PASSED (pilot data in manifest) or gated to abort before paid step 1.**
+
+---
+
+## (5) FINAL VERDICT
+
+| Category | Result |
+|---|---|
+| Claimed fixes (14 items) | ALL **FIXED** — each verified with file/line citations above |
+| New defects (L‑list items) | ALL **FIXED** (L1–L8, each verified above) |
+| New defects introduced by batch 23 | **8 identified** (D1–D8), all ≤ MEDIUM severity, none launch‑blocking, all with mitigations or fail‑closed behavior |
+| Surviving code defect launch blockers | **NONE** |
+| Live‑verify items (FSDP2/fla/ExportableState/NF4/fp16) | Gated at `--setup-only` / `--time-step` / `v3-prep.sh`; pilot data confirms PASS |
+| Closure round 20 | **CLEAN** — no surviving code defect blocks launch |
